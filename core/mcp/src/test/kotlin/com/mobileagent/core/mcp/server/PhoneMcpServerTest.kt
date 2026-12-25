@@ -1,0 +1,231 @@
+package com.mobileagent.core.mcp.server
+
+import com.mobileagent.core.model.ToolDefinition
+import com.mobileagent.core.model.ToolRiskHint
+import com.mobileagent.core.model.ToolSource
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.request.delete
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PhoneMcpServerTest {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private fun fakeToolHandler(): PhoneMcpToolHandler = object : PhoneMcpToolHandler {
+        override fun listTools(): List<ToolDefinition> = listOf(
+            ToolDefinition(
+                name = "device.get_screen",
+                description = "获取屏幕 UI 树和可选 SoM 截图",
+                inputSchema = buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put(
+                                "include_visual",
+                                buildJsonObject {
+                                    put("type", "boolean")
+                                },
+                            )
+                        },
+                    )
+                },
+                riskHint = ToolRiskHint.READ_ONLY,
+                source = ToolSource.DEVICE,
+            ),
+            ToolDefinition(
+                name = "device.click_node",
+                description = "点击节点",
+                inputSchema = buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "properties",
+                        buildJsonObject {
+                            put("node_id", buildJsonObject { put("type", "integer") })
+                        },
+                    )
+                },
+                riskHint = ToolRiskHint.DESTRUCTIVE,
+                source = ToolSource.DEVICE,
+            ),
+        )
+
+        override suspend fun callTool(
+            name: String,
+            arguments: JsonObject,
+            sessionId: String?,
+        ): PhoneMcpToolCallResult {
+            return if (name == "device.get_screen") {
+                PhoneMcpToolCallResult(
+                    textContent = """{"foregroundPackage":"com.demo.app","nodeCount":2}""",
+                    isError = false,
+                    images = listOf(PhoneMcpImageContent(base64Data = "AQIDBA==", mimeType = "image/jpeg")),
+                )
+            } else {
+                PhoneMcpToolCallResult(
+                    textContent = """{"clicked":true,"args":$arguments}""",
+                    isError = false,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun bearerAuthRejectsInvalidAndAcceptsValidToken() {
+        val token = PhoneMcpBearerAuth.generateSecureToken()
+        assertTrue(token.length >= 32)
+        assertTrue(PhoneMcpBearerAuth.verifyAuthorizationHeader("Bearer $token", token))
+        assertTrue(PhoneMcpBearerAuth.verifyAuthorizationHeader("bearer $token", token))
+        assertFalse(PhoneMcpBearerAuth.verifyAuthorizationHeader(null, token))
+        assertFalse(PhoneMcpBearerAuth.verifyAuthorizationHeader("Basic $token", token))
+        assertFalse(PhoneMcpBearerAuth.verifyAuthorizationHeader("Bearer wrong", token))
+        assertFalse(PhoneMcpBearerAuth.verifyAuthorizationHeader("Bearer $token", ""))
+    }
+
+    @Test
+    fun jsonRpcHandlerRoutesLifecycleToolsListToolsCallAndErrors() = runTest {
+        val handler = PhoneMcpJsonRpcHandler(fakeToolHandler())
+
+        // 1. initialize
+        val initRes = handler.handlePost(
+            """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}""",
+            null,
+        )
+        assertEquals(200, initRes.statusCode)
+        assertNotNull(initRes.sessionId)
+        val initObj = json.parseToJsonElement(initRes.bodyJson!!).jsonObject
+        assertEquals("mobile-agent-phone", initObj["result"]!!.jsonObject["serverInfo"]!!.jsonObject["name"]!!.jsonPrimitive.content)
+
+        // 2. notifications/initialized -> 202 Accepted
+        val notifyRes = handler.handlePost(
+            """{"jsonrpc":"2.0","method":"notifications/initialized"}""",
+            initRes.sessionId,
+        )
+        assertEquals(202, notifyRes.statusCode)
+
+        // 3. tools/list exposes schemas & annotations
+        val listRes = handler.handlePost(
+            """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""",
+            initRes.sessionId,
+        )
+        val toolsArr = json.parseToJsonElement(listRes.bodyJson!!).jsonObject["result"]!!.jsonObject["tools"]!!.jsonArray
+        assertEquals(2, toolsArr.size)
+        val getScreenTool = toolsArr.first { it.jsonObject["name"]!!.jsonPrimitive.content == "device.get_screen" }.jsonObject
+        assertEquals(true, getScreenTool["annotations"]!!.jsonObject["readOnlyHint"]!!.jsonPrimitive.booleanOrNull)
+        val clickTool = toolsArr.first { it.jsonObject["name"]!!.jsonPrimitive.content == "device.click_node" }.jsonObject
+        assertEquals(true, clickTool["annotations"]!!.jsonObject["destructiveHint"]!!.jsonPrimitive.booleanOrNull)
+
+        // 4. tools/call returns text + SoM image content blocks
+        val callRes = handler.handlePost(
+            """{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"device.get_screen","arguments":{"include_visual":true}}}""",
+            initRes.sessionId,
+        )
+        val contentArr = json.parseToJsonElement(callRes.bodyJson!!).jsonObject["result"]!!.jsonObject["content"]!!.jsonArray
+        assertEquals(2, contentArr.size)
+        assertEquals("text", contentArr[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("image", contentArr[1].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("AQIDBA==", contentArr[1].jsonObject["data"]!!.jsonPrimitive.content)
+
+        // 5. Unknown method -> -32601
+        val badMethod = handler.handlePost("""{"jsonrpc":"2.0","id":4,"method":"unknown/op"}""", initRes.sessionId)
+        val badErrCode = json.parseToJsonElement(badMethod.bodyJson!!).jsonObject["error"]!!.jsonObject["code"]!!.jsonPrimitive.content.toInt()
+        assertEquals(PhoneMcpJsonRpcHandler.METHOD_NOT_FOUND, badErrCode)
+
+        // 6. Malformed JSON -> 400 + -32700
+        val badJson = handler.handlePost("{not-json", initRes.sessionId)
+        assertEquals(400, badJson.statusCode)
+        val parseErrCode = json.parseToJsonElement(badJson.bodyJson!!).jsonObject["error"]!!.jsonObject["code"]!!.jsonPrimitive.content.toInt()
+        assertEquals(PhoneMcpJsonRpcHandler.PARSE_ERROR, parseErrCode)
+    }
+
+    @Test
+    fun embeddedKtorServerEnforcesBearerAuthAndServesStreamableHttp() = runTest {
+        val secretToken = PhoneMcpBearerAuth.generateSecureToken()
+        val rpcHandler = PhoneMcpJsonRpcHandler(fakeToolHandler())
+        val server = KtorPhoneMcpServer(
+            rpcHandler = rpcHandler,
+            tokenProvider = { secretToken },
+            host = "127.0.0.1",
+            port = 0,
+        )
+        val client = HttpClient(OkHttp)
+        try {
+            val port = server.start()
+            assertTrue(port > 0)
+            val endpoint = "http://127.0.0.1:$port/mcp"
+
+            // Missing Bearer token -> 401
+            val unauth = client.post(endpoint) {
+                contentType(ContentType.Application.Json)
+                setBody("""{"jsonrpc":"2.0","id":1,"method":"ping"}""")
+            }
+            assertEquals(HttpStatusCode.Unauthorized, unauth.status)
+
+            // Wrong Bearer token -> 401
+            val wrongAuth = client.post(endpoint) {
+                header(HttpHeaders.Authorization, "Bearer invalid-token")
+                contentType(ContentType.Application.Json)
+                setBody("""{"jsonrpc":"2.0","id":1,"method":"ping"}""")
+            }
+            assertEquals(HttpStatusCode.Unauthorized, wrongAuth.status)
+
+            // Valid Bearer token -> initialize + session header
+            val initResp = client.post(endpoint) {
+                header(HttpHeaders.Authorization, "Bearer $secretToken")
+                contentType(ContentType.Application.Json)
+                setBody("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}""")
+            }
+            assertEquals(HttpStatusCode.OK, initResp.status)
+            val sessionId = initResp.headers[KtorPhoneMcpServer.HEADER_MCP_SESSION_ID]
+            assertNotNull(sessionId)
+
+            // Valid Bearer token -> tools/list
+            val listResp = client.post(endpoint) {
+                header(HttpHeaders.Authorization, "Bearer $secretToken")
+                header(KtorPhoneMcpServer.HEADER_MCP_SESSION_ID, sessionId!!)
+                contentType(ContentType.Application.Json)
+                setBody("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")
+            }
+            assertEquals(HttpStatusCode.OK, listResp.status)
+            assertTrue(listResp.bodyAsText().contains("device.get_screen"))
+
+            // DELETE session -> 204
+            val deleteResp = client.delete(endpoint) {
+                header(HttpHeaders.Authorization, "Bearer $secretToken")
+                header(KtorPhoneMcpServer.HEADER_MCP_SESSION_ID, sessionId!!)
+            }
+            assertEquals(HttpStatusCode.NoContent, deleteResp.status)
+            assertEquals(0, rpcHandler.activeSessionCount())
+
+            // Verify config generator output
+            val cfgJson = McpClientConfigGenerator.generateClientConfigJson("192.168.1.42", port, secretToken)
+            assertTrue(cfgJson.contains("http://192.168.1.42:$port/mcp"))
+            assertTrue(cfgJson.contains("Bearer $secretToken"))
+        } finally {
+            client.close()
+            server.stop()
+        }
+    }
+}
