@@ -39,6 +39,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -332,7 +333,14 @@ class PhoneMcpServerManager(
                     _status.update {
                         it.copy(lastCallSummary = "等待本机审批远程高危操作：$name")
                     }
-                    val resp = approvalHandler.requestApproval(approvalReq)
+                    val resp = withTimeoutOrNull(REMOTE_APPROVAL_TIMEOUT_MS) {
+                        approvalHandler.requestApproval(approvalReq)
+                    }
+                    if (resp == null) {
+                        val timeoutMsg = "本机审批超时（${REMOTE_APPROVAL_TIMEOUT_MS / 1000}s 未确认），已自动拒绝远程 MCP 高危操作：$name"
+                        _status.update { it.copy(lastCallSummary = timeoutMsg) }
+                        return@withLock PhoneMcpToolCallResult(timeoutMsg, isError = true)
+                    }
                     if (!resp.approved) {
                         val denyMsg = resp.reason?.takeIf { it.isNotBlank() }
                             ?: "本机用户已拒绝远程 MCP 高危操作：$name"
@@ -463,5 +471,6 @@ class PhoneMcpServerManager(
 
     companion object {
         private const val MDNS_SERVICE_TYPE = "_mcp._tcp."
+        private const val REMOTE_APPROVAL_TIMEOUT_MS = 120_000L
     }
 }
