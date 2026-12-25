@@ -9,7 +9,11 @@ import com.mobileagent.core.model.ModelRoutingConfig
 import com.mobileagent.core.model.ProviderType
 import com.mobileagent.core.model.ResolvedModelConfig
 import io.ktor.client.HttpClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import java.io.IOException
 
 interface LlmGateway {
     fun resolveTargetModel(
@@ -36,6 +40,9 @@ interface LlmGateway {
 
 class LlmRouter(
     providers: List<LlmProvider>,
+    private val maxTransientRetries: Int = DEFAULT_MAX_TRANSIENT_RETRIES,
+    private val retryDelaysMs: LongArray = DEFAULT_RETRY_DELAYS_MS,
+    private val delayFn: suspend (Long) -> Unit = { delay(it) },
 ) : LlmGateway {
 
     private val providerMap: Map<ProviderType, LlmProvider> = providers.associateBy { it.providerType }
@@ -66,16 +73,45 @@ class LlmRouter(
     ): LlmResponse {
         val target = resolveTargetModel(routing, request)
         val provider = requireProvider(target.profile.providerType)
-        return provider.complete(target, request)
+        var attempt = 0
+        while (true) {
+            try {
+                return provider.complete(target, request)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (!shouldRetry(t, attempt)) throw t
+                delayFn(retryDelayForAttempt(attempt))
+                attempt++
+            }
+        }
     }
 
     override fun stream(
         routing: ModelRoutingConfig,
         request: LlmRequest,
-    ): Flow<LlmStreamEvent> {
+    ): Flow<LlmStreamEvent> = flow {
         val target = resolveTargetModel(routing, request)
         val provider = requireProvider(target.profile.providerType)
-        return provider.stream(target, request)
+        var attempt = 0
+        while (true) {
+            var emittedAnyDelta = false
+            try {
+                provider.stream(target, request).collect { event ->
+                    if (event is LlmStreamEvent.TextDelta) {
+                        emittedAnyDelta = true
+                    }
+                    emit(event)
+                }
+                return@flow
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                if (emittedAnyDelta || !shouldRetry(t, attempt)) throw t
+                delayFn(retryDelayForAttempt(attempt))
+                attempt++
+            }
+        }
     }
 
     override suspend fun testConnection(
@@ -89,4 +125,27 @@ class LlmRouter(
 
     private fun requireProvider(type: ProviderType): LlmProvider =
         providerMap[type] ?: throw LlmException("未注册供应商适配器: $type", providerType = type)
+
+    private fun shouldRetry(error: Throwable, attempt: Int): Boolean {
+        if (attempt >= maxTransientRetries.coerceAtLeast(0)) return false
+        return isRetryableError(error)
+    }
+
+    private fun retryDelayForAttempt(attempt: Int): Long {
+        if (retryDelaysMs.isEmpty()) return 0L
+        return retryDelaysMs[attempt.coerceIn(0, retryDelaysMs.lastIndex)]
+    }
+
+    companion object {
+        const val DEFAULT_MAX_TRANSIENT_RETRIES = 2
+        val DEFAULT_RETRY_DELAYS_MS = longArrayOf(600L, 1_500L)
+        private val RETRYABLE_HTTP_STATUSES = setOf(408, 429, 500, 502, 503, 504)
+
+        internal fun isRetryableError(error: Throwable): Boolean = when (error) {
+            is CancellationException -> false
+            is LlmException -> error.httpStatus in RETRYABLE_HTTP_STATUSES
+            is IOException -> true
+            else -> error.cause?.let { it !== error && isRetryableError(it) } == true
+        }
+    }
 }

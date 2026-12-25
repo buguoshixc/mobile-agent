@@ -1267,4 +1267,106 @@ class DeviceToolsAndStateMachineTest {
             events.filterIsInstance<AgentRunEvent.RunFinished>().single().run.status,
         )
     }
+
+    @Test
+    fun multiToolCallTurnDefersSomUserMessageUntilAfterAllToolResultsAndAcceptsFloatInts() = runTest {
+        val somScreen = screen(
+            packageName = "mark.via",
+            appName = "Via",
+            signature = "sig-via-som",
+            compactTreeText = "[1] btn \"搜索\"",
+            compactNodes = listOf(compactNode(1, "搜索")),
+            somBase64 = FAKE_SOM_BASE64,
+        )
+        val gateway = FakeDeviceAutomationGateway(somScreen)
+        val registry = ToolRegistry()
+        registry.registerAll(DeviceToolFactory.createAll(gateway))
+
+        val llm = ScriptedLlmGateway(
+            ArrayDeque(
+                listOf(
+                    LlmResponse(
+                        text = "同时截屏并点击坐标",
+                        toolCalls = listOf(
+                            ToolCall("c1", DeviceToolNames.GET_SCREEN, buildJsonObject { put("include_visual", true) }),
+                            ToolCall(
+                                "c2",
+                                DeviceToolNames.CLICK_POINT,
+                                buildJsonObject {
+                                    put("x", 500.0)
+                                    put("y", 300.0)
+                                },
+                            ),
+                        ),
+                    ),
+                    LlmResponse(text = "完成", toolCalls = emptyList()),
+                ),
+            ),
+        )
+
+        val orchestrator = AgentOrchestrator(llm, registry)
+        val events = orchestrator.run(
+            runId = "run-multi-som",
+            sessionId = "sess-1",
+            history = emptyList(),
+            userMessage = LlmMessage.user("执行多工具测试"),
+            routing = routing,
+            approvalHandler = FlowApprovalHandler(),
+            deviceGateway = gateway,
+        ).toList()
+
+        assertEquals(listOf(500 to 300), gateway.clickPointCalls)
+        val turn2Messages = llm.capturedRequests[1].messages
+        val assistantIdx = turn2Messages.indexOfLast { it.role == MessageRole.ASSISTANT }
+        assertTrue(assistantIdx >= 0)
+        // Both TOOL results must immediately follow the ASSISTANT message before any USER SoM message.
+        assertEquals(MessageRole.TOOL, turn2Messages[assistantIdx + 1].role)
+        assertEquals("c1", turn2Messages[assistantIdx + 1].toolCallId)
+        assertEquals(MessageRole.TOOL, turn2Messages[assistantIdx + 2].role)
+        assertEquals("c2", turn2Messages[assistantIdx + 2].toolCallId)
+        assertEquals(MessageRole.USER, turn2Messages[assistantIdx + 3].role)
+        assertTrue(turn2Messages[assistantIdx + 3].hasImages)
+        assertEquals(
+            AgentState.COMPLETED,
+            events.filterIsInstance<AgentRunEvent.RunFinished>().single().run.status,
+        )
+    }
+
+    @Test
+    fun listAppsDoesNotInheritStaleSomScreenshotInTraceSteps() = runTest {
+        val somScreen = screen(
+            packageName = "com.mobileagent.app",
+            signature = "sig-stale",
+            somBase64 = FAKE_SOM_BASE64,
+        )
+        val gateway = FakeDeviceAutomationGateway(somScreen)
+        val registry = ToolRegistry()
+        registry.registerAll(DeviceToolFactory.createAll(gateway))
+        val llm = ScriptedLlmGateway(
+            ArrayDeque(
+                listOf(
+                    LlmResponse(
+                        text = "列出应用",
+                        toolCalls = listOf(ToolCall("c1", DeviceToolNames.LIST_APPS, buildJsonObject {})),
+                    ),
+                    LlmResponse(text = "完成", toolCalls = emptyList()),
+                ),
+            ),
+        )
+        val events = AgentOrchestrator(llm, registry).run(
+            runId = "run-list-apps",
+            sessionId = "sess-1",
+            history = emptyList(),
+            userMessage = LlmMessage.user("查看应用"),
+            routing = routing,
+            approvalHandler = FlowApprovalHandler(),
+            deviceGateway = gateway,
+        ).toList()
+
+        val listStep = events.filterIsInstance<AgentRunEvent.StepRecorded>()
+            .map { it.step }
+            .first { it.toolName == DeviceToolNames.LIST_APPS }
+        assertEquals(null, listStep.screenshotPath)
+        assertFalse(llm.capturedRequests[1].messages.any { it.hasImages })
+    }
 }

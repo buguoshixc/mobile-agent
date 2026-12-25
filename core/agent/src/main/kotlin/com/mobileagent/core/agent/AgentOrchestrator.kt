@@ -83,6 +83,18 @@ sealed interface AgentRunEvent {
     ) : AgentRunEvent
 }
 
+private val screenProducingGuiToolNames = setOf(
+    DeviceToolNames.GET_SCREEN,
+    DeviceToolNames.OPEN_APP,
+    DeviceToolNames.CLICK_NODE,
+    DeviceToolNames.CLICK_POINT,
+    DeviceToolNames.LONG_PRESS,
+    DeviceToolNames.INPUT_TEXT,
+    DeviceToolNames.SWIPE,
+    DeviceToolNames.NAVIGATE,
+    DeviceToolNames.WAIT,
+)
+
 private val mutatingGuiToolNames = setOf(
     DeviceToolNames.OPEN_APP,
     DeviceToolNames.CLICK_NODE,
@@ -165,6 +177,7 @@ class AgentOrchestrator(
             screen: ScreenState?,
             force: Boolean = false,
             textOverride: String? = null,
+            sink: MutableList<LlmMessage> = workingMessages,
         ) {
             if (screen == null) return
             val base64 = screen.somImageBase64?.takeIf { it.isNotBlank() } ?: return
@@ -173,7 +186,7 @@ class AgentOrchestrator(
             lastAppendedSomKey = imageKey
             val text = textOverride
                 ?: "[SoM 视觉截图观测] 当前应用: ${screen.foregroundApp?.packageName ?: "unknown"}。编号角标与 UI 树 node_id 一致，坐标空间为归一化 [0, 1000]。"
-            workingMessages.add(
+            sink.add(
                 LlmMessage.user(
                     text = text,
                     images = listOf(
@@ -189,6 +202,7 @@ class AgentOrchestrator(
         fun injectMatchedAppHints(
             toolCall: ToolCall,
             postScreen: ScreenState?,
+            sink: MutableList<LlmMessage> = workingMessages,
         ) {
             val candidatePackages = buildList {
                 postScreen?.foregroundApp?.packageName
@@ -223,7 +237,7 @@ class AgentOrchestrator(
             injectedAppHintIds.addAll(newHints.map { it.id })
             val blockPackage = matchedPackage ?: candidatePackages.first()
             val block = MemoryPromptInjector.renderAppHintsBlock(newHints, blockPackage) ?: return
-            workingMessages.add(LlmMessage.user(block))
+            sink.add(LlmMessage.user(block))
         }
 
         suspend fun awaitPauseIfNeeded() {
@@ -256,6 +270,7 @@ class AgentOrchestrator(
             toolCall: ToolCall,
             argsJson: String,
             latestScreen: ScreenState?,
+            followUpSink: MutableList<LlmMessage> = workingMessages,
         ): Boolean {
             val foregroundPackage = latestScreen?.foregroundApp?.packageName
             val request = TakeoverRequest(
@@ -334,7 +349,7 @@ class AgentOrchestrator(
                 }
                 workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, resumedPayload))
                 if (recapturedScreen?.hasSomImage == true) {
-                    appendSomObservation(recapturedScreen, force = true)
+                    appendSomObservation(recapturedScreen, force = true, sink = followUpSink)
                 }
                 emitEvent(
                     AgentRunEvent.StateChanged(
@@ -472,6 +487,11 @@ class AgentOrchestrator(
                     }
                 }
 
+                // Queue follow-up user messages (SoM screenshots, App hints, stuck recovery hints)
+                // until AFTER every tool_result for this assistant turn has been appended, so
+                // OpenAI / Gemini / Anthropic never see a user message interleaved between tool results.
+                val deferredFollowUpMessages = mutableListOf<LlmMessage>()
+
                 toolLoop@ for ((toolIdx, toolCall) in response.toolCalls.withIndex()) {
                     currentCoroutineContext().ensureActive()
                     if (stepIndex >= config.maxSteps) {
@@ -553,6 +573,7 @@ class AgentOrchestrator(
                             toolCall = toolCall,
                             argsJson = argsJson,
                             latestScreen = latestScreen,
+                            followUpSink = deferredFollowUpMessages,
                         )
                         stepIndex++
                         if (resumed) {
@@ -634,6 +655,9 @@ class AgentOrchestrator(
                         ),
                     )
                     val toolStart = System.currentTimeMillis()
+                    if (isDeviceTool) {
+                        deviceGateway?.updateRunContext(runId = runId, stepIndex = stepIndex)
+                    }
                     val result = try {
                         agentTool.execute(toolCall.id, toolCall.arguments)
                     } catch (ce: CancellationException) {
@@ -648,7 +672,8 @@ class AgentOrchestrator(
                     }
                     val toolDuration = (System.currentTimeMillis() - toolStart).coerceAtLeast(1)
 
-                    val postScreen = if (isDeviceTool) deviceGateway?.getLatestScreenState() else null
+                    val capturesScreen = isDeviceTool && toolCall.name in screenProducingGuiToolNames
+                    val postScreen = if (capturesScreen) deviceGateway?.getLatestScreenState() else null
                     val step = ExecutionStep(
                         id = UUID.randomUUID().toString(),
                         runId = runId,
@@ -666,7 +691,7 @@ class AgentOrchestrator(
                     )
                     emit(AgentRunEvent.StepRecorded(step))
 
-                    if (isDeviceTool) {
+                    if (capturesScreen) {
                         if (postScreen?.isSecureScreen == true) {
                             stepIndex++
                             val resumed = performHumanTakeover(
@@ -676,6 +701,7 @@ class AgentOrchestrator(
                                 toolCall = toolCall,
                                 argsJson = argsJson,
                                 latestScreen = postScreen,
+                                followUpSink = deferredFollowUpMessages,
                             )
                             stepIndex++
                             if (resumed) {
@@ -686,12 +712,13 @@ class AgentOrchestrator(
                         }
 
                         workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, result.content))
-                        injectMatchedAppHints(toolCall, postScreen)
+                        injectMatchedAppHints(toolCall, postScreen, sink = deferredFollowUpMessages)
 
                         if (postScreen?.hasSomImage == true) {
                             appendSomObservation(
                                 screen = postScreen,
                                 force = toolCall.name == DeviceToolNames.GET_SCREEN,
+                                sink = deferredFollowUpMessages,
                             )
                         }
 
@@ -721,6 +748,7 @@ class AgentOrchestrator(
                                                     toolCall = toolCall,
                                                     argsJson = argsJson,
                                                     latestScreen = somScreen,
+                                                    followUpSink = deferredFollowUpMessages,
                                                 )
                                                 stepIndex++
                                                 if (resumed) {
@@ -733,12 +761,13 @@ class AgentOrchestrator(
                                                 screen = somScreen,
                                                 force = true,
                                                 textOverride = "[SoM 视觉截图观测] 当前应用: ${somScreen.foregroundApp?.packageName ?: "unknown"}。连续 ${config.stuckThreshold} 次操作后屏幕仍未发生变化，已自动采集 Set-of-Mark 标注截图辅助视觉定位。编号角标与 UI 树 node_id 一致，坐标空间为归一化 [0, 1000]。",
+                                                sink = deferredFollowUpMessages,
                                             )
                                         }
                                     }
 
                                     StuckEscalation.INJECT_RECOVERY_HINT -> {
-                                        workingMessages.add(
+                                        deferredFollowUpMessages.add(
                                             LlmMessage.user(
                                                 "系统观察提示：当前屏幕在连续 ${config.stuckThreshold} 次操作后仍未发生变化。请尝试调用 device.navigate(action=\"back\") 返回上一页、使用 device.swipe 滚动页面、切换其他执行路径，或调用 device.request_human_takeover 请求人工接管；请勿继续重复相同的无效操作。",
                                             ),
@@ -754,6 +783,9 @@ class AgentOrchestrator(
                         workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, result.content))
                         stepIndex++
                     }
+                }
+                if (deferredFollowUpMessages.isNotEmpty()) {
+                    workingMessages.addAll(deferredFollowUpMessages)
                 }
             }
         } catch (ce: CancellationException) {
@@ -788,6 +820,8 @@ class AgentOrchestrator(
                     finalAnswer = null,
                 ),
             )
+        } finally {
+            deviceGateway?.updateRunContext(runId = null, stepIndex = null)
         }
     }
 
@@ -818,7 +852,7 @@ class AgentOrchestrator(
             请严格遵循以下执行原则：
             1. 工具优先策略（Tool/MCP First）：如果已连接的远程 MCP 工具（命名空间 mcp.<serverId>.<toolName>）能够直接查询信息或完成任务，必须优先调用 mcp.* 工具。
             2. 操屏兜底策略（GUI Automation Fallback）：仅当没有对应 MCP 能力且任务必须操作手机端 App 时，才使用 device.* 操屏工具；先通过 device.get_screen / device.list_apps 理解当前界面，再执行点击、输入、滑动等操作。
-            3. 归一化坐标规则：device.click_point、device.long_press、device.swipe 使用 [0, 1000] 归一化坐标空间（左上角为 (0, 0)，右下角为 (1000, 1000)）。
+            3. 归一化坐标规则：UI 树括号内的 `(left,top,right,bottom)` 是屏幕像素坐标（参考头部 `Screen: WxH`）；点击已知元素优先直接调用 `device.click_node(node_id=...)`，仅当调用 `device.click_point` / `device.long_press` / `device.swipe` 坐标参数时使用 `[0, 1000]` 归一化坐标空间（左上角 `(0, 0)`，右下角 `(1000, 1000)`）。
             4. SoM 视觉定位规则：优先使用 UI 树中的 device.click_node(node_id=...) 点击目标；收到 Set-of-Mark（SoM）编号标注截图时，编号角标与 UI 树 node_id 一致，应优先按 node_id 操作，仅当目标不在任何标注框内时再使用 device.click_point(x, y) 归一化坐标。
             5. 安全与人工接管协作：支付、下单、发送、删除等高风险操作需要用户审批；遇到 FLAG_SECURE 安全界面、密码框、验证码/OTP、指纹/面容验证时系统会自动暂停等待人工接管，不得尝试绕过或重复执行；需要用户手动操作时调用 device.request_human_takeover 并提供清晰原因。高危工具调用被用户拒绝时，尊重用户决定，不得绕过安全确认重复强制执行，应向用户说明情况或提供替代方案；人工接管完成后基于重采屏幕状态继续规划。
             6. 卡死恢复与高效收敛：若系统提示屏幕连续多次未变化，应尝试使用 device.navigate(action="back") 返回、device.swipe 滚动、切换操作路径或调用 device.request_human_takeover，不要重复相同的无效动作；收集到足够信息后，直接给出清晰、简洁、准确的最终回答。
@@ -836,8 +870,14 @@ class AgentOrchestrator(
     }
 }
 
-private fun JsonObject.intArgOrNull(name: String): Int? =
-    (this[name] as? JsonPrimitive)?.contentOrNull?.trim()?.toIntOrNull()
+private fun JsonObject.intArgOrNull(name: String): Int? {
+    val raw = (this[name] as? JsonPrimitive)?.contentOrNull?.trim() ?: return null
+    raw.toIntOrNull()?.let { return it }
+    val doubleVal = raw.toDoubleOrNull() ?: return null
+    if (!doubleVal.isFinite() || doubleVal < Int.MIN_VALUE || doubleVal > Int.MAX_VALUE) return null
+    val rounded = kotlin.math.round(doubleVal)
+    return if (kotlin.math.abs(doubleVal - rounded) < 1e-6) rounded.toInt() else null
+}
 
 private fun JsonObject.stringArgOrNull(name: String): String? =
     (this[name] as? JsonPrimitive)?.contentOrNull

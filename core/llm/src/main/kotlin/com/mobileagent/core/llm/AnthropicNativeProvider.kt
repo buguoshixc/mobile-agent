@@ -173,6 +173,16 @@ class AnthropicNativeProvider(
                         val usage = eventObj["usage"]?.takeIf { it is JsonObject }?.jsonObject
                         usage?.get("output_tokens")?.jsonPrimitive?.intOrNull?.let { outputTokens = it }
                     }
+
+                    "error" -> {
+                        val errObj = eventObj["error"]?.takeIf { it is JsonObject }?.jsonObject
+                        val errMsg = errObj?.get("message")?.jsonPrimitive?.contentOrNull
+                            ?: eventObj.toString()
+                        throw LlmException(
+                            message = "Anthropic 流式响应返回错误: ${errMsg.take(500)}",
+                            providerType = providerType,
+                        )
+                    }
                 }
             }
 
@@ -256,34 +266,20 @@ class AnthropicNativeProvider(
             put("system", systemText)
         }
 
-        // Merge consecutive tool result messages into a single Anthropic user message with tool_result blocks.
+        // Merge consecutive user/tool messages into a single Anthropic user message so tool_result
+        // blocks and follow-up text/image observations never violate Anthropic's alternating-role rule.
         val encodedMessages = mutableListOf<JsonObject>()
         val nonSystem = request.messages.filter { it.role != MessageRole.SYSTEM }
         var i = 0
         while (i < nonSystem.size) {
             val msg = nonSystem[i]
-            if (msg.role == MessageRole.TOOL) {
-                val toolResults = mutableListOf<LlmMessage>()
-                while (i < nonSystem.size && nonSystem[i].role == MessageRole.TOOL) {
-                    toolResults.add(nonSystem[i])
+            if (msg.role != MessageRole.ASSISTANT) {
+                val userGroup = mutableListOf<LlmMessage>()
+                while (i < nonSystem.size && nonSystem[i].role != MessageRole.ASSISTANT) {
+                    userGroup.add(nonSystem[i])
                     i++
                 }
-                encodedMessages.add(
-                    buildJsonObject {
-                        put("role", "user")
-                        put("content", buildJsonArray {
-                            for (tr in toolResults) {
-                                add(
-                                    buildJsonObject {
-                                        put("type", "tool_result")
-                                        put("tool_use_id", tr.toolCallId ?: "")
-                                        put("content", tr.textContent)
-                                    },
-                                )
-                            }
-                        })
-                    },
-                )
+                encodedMessages.add(encodeMergedUserMessage(userGroup))
             } else {
                 encodedMessages.add(encodeStandardMessage(msg, codec))
                 i++
@@ -304,6 +300,48 @@ class AnthropicNativeProvider(
                 }
             })
         }
+    }
+
+    private fun encodeMergedUserMessage(messages: List<LlmMessage>): JsonObject = buildJsonObject {
+        put("role", "user")
+        put("content", buildJsonArray {
+            // Place tool_result blocks before follow-up text/image parts within the same user turn.
+            val ordered = messages.filter { it.role == MessageRole.TOOL } +
+                messages.filter { it.role != MessageRole.TOOL }
+            for (msg in ordered) {
+                if (msg.role == MessageRole.TOOL) {
+                    add(
+                        buildJsonObject {
+                            put("type", "tool_result")
+                            put("tool_use_id", msg.toolCallId ?: "")
+                            put("content", msg.textContent)
+                        },
+                    )
+                } else {
+                    for (part in msg.parts) {
+                        when (part) {
+                            is ContentPart.Text -> add(
+                                buildJsonObject {
+                                    put("type", "text")
+                                    put("text", part.text)
+                                },
+                            )
+
+                            is ContentPart.Image -> add(
+                                buildJsonObject {
+                                    put("type", "image")
+                                    put("source", buildJsonObject {
+                                        put("type", "base64")
+                                        put("media_type", part.mimeType)
+                                        put("data", part.base64Data)
+                                    })
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        })
     }
 
     private fun encodeStandardMessage(msg: LlmMessage, codec: ToolWireNameCodec): JsonObject = buildJsonObject {

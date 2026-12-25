@@ -120,6 +120,16 @@ class GeminiNativeProvider(
                 val data = trimmed.removePrefix("data:").trim()
                 if (data.isEmpty() || data == "[DONE]") continue
 
+                val rootObj = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
+                rootObj["error"]?.let { errorEl ->
+                    val errMsg = (errorEl as? JsonObject)?.get("message")
+                        ?.takeIf { it is kotlinx.serialization.json.JsonPrimitive }?.jsonPrimitive?.contentOrNull
+                        ?: errorEl.toString()
+                    throw LlmException(
+                        message = "Gemini 流式响应返回错误: ${errMsg.take(500)}",
+                        providerType = providerType,
+                    )
+                }
                 val parsed = runCatching { parseResponseChunk(data, codec, config.profile.modelId) }.getOrNull() ?: continue
                 if (parsed.text.isNotEmpty()) {
                     textBuilder.append(parsed.text)
@@ -198,8 +208,22 @@ class GeminiNativeProvider(
         }
 
         put("contents", buildJsonArray {
-            for (msg in request.messages.filter { it.role != MessageRole.SYSTEM }) {
-                add(encodeContent(msg, codec))
+            val nonSystem = request.messages.filter { it.role != MessageRole.SYSTEM }
+            var i = 0
+            while (i < nonSystem.size) {
+                val msg = nonSystem[i]
+                val role = if (msg.role == MessageRole.ASSISTANT) "model" else "user"
+                if (role == "user") {
+                    val userGroup = mutableListOf<LlmMessage>()
+                    while (i < nonSystem.size && nonSystem[i].role != MessageRole.ASSISTANT) {
+                        userGroup.add(nonSystem[i])
+                        i++
+                    }
+                    add(encodeMergedUserContent(userGroup, codec))
+                } else {
+                    add(encodeContent(msg, codec))
+                    i++
+                }
             }
         })
 
@@ -231,6 +255,43 @@ class GeminiNativeProvider(
                 maxTokens?.let { put("maxOutputTokens", it) }
             })
         }
+    }
+
+    private fun encodeMergedUserContent(
+        messages: List<LlmMessage>,
+        codec: ToolWireNameCodec,
+    ): JsonObject = buildJsonObject {
+        put("role", "user")
+        put("parts", buildJsonArray {
+            for (msg in messages) {
+                if (msg.role == MessageRole.TOOL) {
+                    val parsedResult = runCatching { json.parseToJsonElement(msg.textContent).jsonObject }
+                        .getOrElse { buildJsonObject { put("result", msg.textContent) } }
+                    add(
+                        buildJsonObject {
+                            put("functionResponse", buildJsonObject {
+                                put("name", codec.toWire(msg.toolName ?: "tool"))
+                                put("response", parsedResult)
+                            })
+                        },
+                    )
+                } else {
+                    for (part in msg.parts) {
+                        when (part) {
+                            is ContentPart.Text -> add(buildJsonObject { put("text", part.text) })
+                            is ContentPart.Image -> add(
+                                buildJsonObject {
+                                    put("inlineData", buildJsonObject {
+                                        put("mimeType", part.mimeType)
+                                        put("data", part.base64Data)
+                                    })
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        })
     }
 
     private fun encodeContent(msg: LlmMessage, codec: ToolWireNameCodec): JsonObject = buildJsonObject {

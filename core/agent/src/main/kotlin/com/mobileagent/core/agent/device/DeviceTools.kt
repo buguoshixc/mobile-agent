@@ -188,6 +188,7 @@ private class GetScreenTool(gateway: DeviceAutomationGateway) : DeviceAgentTool(
             put("visualIncluded", screen.hasSomImage)
             put("isSecureScreen", screen.isSecureScreen)
             put("coordinateSpace", "[0, 1000]")
+            put("treeBoundsSpace", "pixel")
             put("hasSomImage", screen.hasSomImage)
             put("screenSignature", screen.screenSignature)
             put("screenshotPath", screen.screenshotPath ?: "")
@@ -598,6 +599,7 @@ private fun buildScreenSummary(screen: ScreenState): JsonObject = buildJsonObjec
     put("hasSomImage", screen.hasSomImage)
     put("screenshotPath", screen.screenshotPath ?: "")
     put("coordinateSpace", "[0, 1000]")
+    put("treeBoundsSpace", "pixel")
 }
 
 private fun objectSchema(
@@ -668,11 +670,25 @@ private fun booleanProperty(
 private fun JsonObject.stringOrNull(name: String): String? =
     (this[name] as? JsonPrimitive)?.contentOrNull
 
-private fun JsonObject.intOrNull(name: String): Int? =
-    stringOrNull(name)?.trim()?.toIntOrNull()
+private fun JsonObject.intOrNull(name: String): Int? {
+    val raw = stringOrNull(name)?.trim() ?: return null
+    raw.toIntOrNull()?.let { return it }
+    val doubleVal = raw.toDoubleOrNull() ?: return null
+    if (!doubleVal.isFinite() || doubleVal < Int.MIN_VALUE || doubleVal > Int.MAX_VALUE) return null
+    val rounded = kotlin.math.round(doubleVal)
+    return if (kotlin.math.abs(doubleVal - rounded) < 1e-6) rounded.toInt() else null
+}
 
-private fun JsonObject.longOrNull(name: String): Long? =
-    stringOrNull(name)?.trim()?.toLongOrNull()
+private fun JsonObject.longOrNull(name: String): Long? {
+    val raw = stringOrNull(name)?.trim() ?: return null
+    raw.toLongOrNull()?.let { return it }
+    val doubleVal = raw.toDoubleOrNull() ?: return null
+    if (!doubleVal.isFinite() || doubleVal < Long.MIN_VALUE.toDouble() || doubleVal > Long.MAX_VALUE.toDouble()) {
+        return null
+    }
+    val rounded = kotlin.math.round(doubleVal)
+    return if (kotlin.math.abs(doubleVal - rounded) < 1e-6) rounded.toLong() else null
+}
 
 private fun JsonObject.doubleOrNull(name: String): Double? =
     stringOrNull(name)?.trim()?.toDoubleOrNull()

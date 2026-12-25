@@ -124,37 +124,58 @@ class OpenAiCompatibleProvider(
                 if (data.isEmpty() || data == "[DONE]") continue
 
                 val chunk = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: continue
-                chunk["model"]?.jsonPrimitive?.contentOrNull?.let { responseModel = it }
+                chunk["error"]?.let { errorEl ->
+                    val errMsg = (errorEl as? JsonObject)?.get("message")
+                        ?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull
+                        ?: errorEl.toString()
+                    throw LlmException(
+                        message = "OpenAI-Compatible 流式响应返回错误: ${errMsg.take(500)}",
+                        providerType = providerType,
+                    )
+                }
+                chunk["model"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull?.let { responseModel = it }
 
                 chunk["usage"]?.takeIf { it is JsonObject }?.jsonObject?.let { usageObj ->
                     usage = TokenUsage(
-                        inputTokens = usageObj["prompt_tokens"]?.jsonPrimitive?.intOrNull ?: usage.inputTokens,
-                        outputTokens = usageObj["completion_tokens"]?.jsonPrimitive?.intOrNull ?: usage.outputTokens,
+                        inputTokens = usageObj["prompt_tokens"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.intOrNull ?: usage.inputTokens,
+                        outputTokens = usageObj["completion_tokens"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.intOrNull ?: usage.outputTokens,
                     )
                 }
 
                 val choices = chunk["choices"]?.takeIf { it is JsonArray }?.jsonArray ?: continue
                 val firstChoice = choices.firstOrNull()?.takeIf { it is JsonObject }?.jsonObject ?: continue
-                firstChoice["finish_reason"]?.jsonPrimitive?.contentOrNull?.let { finishReason = it }
+                firstChoice["finish_reason"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull?.let { finishReason = it }
 
                 val delta = firstChoice["delta"]?.takeIf { it is JsonObject }?.jsonObject ?: continue
-                delta["content"]?.jsonPrimitive?.contentOrNull?.let { textDelta ->
-                    if (textDelta.isNotEmpty()) {
-                        textBuilder.append(textDelta)
-                        emit(LlmStreamEvent.TextDelta(textDelta))
-                    }
+                val textDelta = extractContentText(delta["content"])
+                if (textDelta.isNotEmpty()) {
+                    textBuilder.append(textDelta)
+                    emit(LlmStreamEvent.TextDelta(textDelta))
                 }
 
                 val deltaTools = delta["tool_calls"]?.takeIf { it is JsonArray }?.jsonArray
                 if (deltaTools != null) {
                     for (item in deltaTools) {
-                        val tcObj = item.jsonObject
-                        val idx = tcObj["index"]?.jsonPrimitive?.intOrNull ?: toolAccumulators.size
+                        val tcObj = item.takeIf { it is JsonObject }?.jsonObject ?: continue
+                        val tcId = tcObj["id"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull
+                            ?.takeIf { it.isNotBlank() }
+                        val idx = tcObj["index"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.intOrNull
+                            ?: if (tcId == null && toolAccumulators.isNotEmpty()) {
+                                toolAccumulators.lastKey()
+                            } else {
+                                toolAccumulators.size
+                            }
                         val acc = toolAccumulators.getOrPut(idx) { MutableToolCallAccumulator() }
-                        tcObj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }?.let { acc.id = it }
+                        tcId?.let { acc.id = it }
                         val fn = tcObj["function"]?.takeIf { it is JsonObject }?.jsonObject
-                        fn?.get("name")?.jsonPrimitive?.contentOrNull?.let { acc.name.append(it) }
-                        fn?.get("arguments")?.jsonPrimitive?.contentOrNull?.let { acc.arguments.append(it) }
+                        fn?.get("name")?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull?.let { acc.name.append(it) }
+                        fn?.get("arguments")?.let { argEl ->
+                            when (argEl) {
+                                is JsonPrimitive -> argEl.contentOrNull?.let { acc.arguments.append(it) }
+                                is JsonObject -> acc.arguments.append(json.encodeToString(JsonObject.serializer(), argEl))
+                                else -> Unit
+                            }
+                        }
                     }
                 }
             }
@@ -192,7 +213,7 @@ class OpenAiCompatibleProvider(
                 config = ResolvedModelConfig(profile, apiKey, customHeaders),
                 request = LlmRequest(
                     messages = listOf(LlmMessage.user("Reply with OK.")),
-                    maxTokens = 16,
+                    maxTokens = 64,
                 ),
             )
             ConnectionTestResult(
@@ -337,16 +358,21 @@ class OpenAiCompatibleProvider(
             ?: throw LlmException("OpenAI-Compatible 响应缺少 message 字段", providerType = providerType)
 
         val text = extractContentText(message["content"])
-        val toolCalls = message["tool_calls"]?.takeIf { it is JsonArray }?.jsonArray.orEmpty().map { item ->
-            val tcObj = item.jsonObject
-            val id = tcObj["id"]?.jsonPrimitive?.contentOrNull ?: "call_${UUID.randomUUID().toString().take(8)}"
-            val fn = tcObj["function"]?.jsonObject ?: buildJsonObject {}
-            val wireName = fn["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val argsStr = fn["arguments"]?.jsonPrimitive?.contentOrNull ?: "{}"
+        val toolCalls = message["tool_calls"]?.takeIf { it is JsonArray }?.jsonArray.orEmpty().mapNotNull { item ->
+            val tcObj = item.takeIf { it is JsonObject }?.jsonObject ?: return@mapNotNull null
+            val id = tcObj["id"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull
+                ?: "call_${UUID.randomUUID().toString().take(8)}"
+            val fn = tcObj["function"]?.takeIf { it is JsonObject }?.jsonObject ?: buildJsonObject {}
+            val wireName = fn["name"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull.orEmpty()
+            val argsObj = when (val argEl = fn["arguments"]) {
+                is JsonObject -> argEl
+                is JsonPrimitive -> parseArgumentsObject(argEl.contentOrNull ?: "{}")
+                else -> buildJsonObject {}
+            }
             ToolCall(
                 id = id,
                 name = codec.toCanonical(wireName),
-                arguments = parseArgumentsObject(argsStr),
+                arguments = argsObj,
             )
         }
         return LlmResponse(

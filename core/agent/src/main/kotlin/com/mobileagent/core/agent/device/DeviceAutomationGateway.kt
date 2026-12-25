@@ -58,6 +58,8 @@ interface DeviceAutomationGateway {
 
     fun getLatestScreenState(): ScreenState?
 
+    fun updateRunContext(runId: String?, stepIndex: Int?) = Unit
+
     fun resolveNodeById(nodeId: Int): CompactUiNode?
 
     fun resolveNodeAtNormalizedPoint(normX: Int, normY: Int): CompactUiNode?

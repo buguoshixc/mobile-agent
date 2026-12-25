@@ -220,7 +220,7 @@ class AgentExecutionCoordinator(
                     routing = routing,
                     approvalHandler = approvalHandler,
                     config = AgentRunConfig(
-                        maxSteps = 25,
+                        maxSteps = 40,
                         activeMcpServerIds = activeMcpServerIds,
                         memories = memories,
                         initialForegroundPackage = deviceGateway.getLatestScreenState()?.foregroundApp?.packageName,

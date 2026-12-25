@@ -440,4 +440,124 @@ class LlmProvidersTest {
         val fallbackRouting = ModelRoutingConfig(planner = planner, vision = null)
         assertEquals(planner, router.resolveTargetModel(fallbackRouting, LlmRequest(messages = emptyList(), preferVision = true)))
     }
+
+    @Test
+    fun geminiAndAnthropicMergeConsecutiveToolResultsAndFollowUpUserIntoSingleTurn() = runTest {
+        val messages = listOf(
+            LlmMessage.system("sys"),
+            LlmMessage.user("open app"),
+            LlmMessage.assistant(
+                toolCalls = listOf(
+                    ToolCall("c1", "mcp.github.list_issues", buildJsonObject { put("repo", "a/b") }),
+                    ToolCall("c2", "mcp.github.list_issues", buildJsonObject { put("repo", "c/d") }),
+                ),
+            ),
+            LlmMessage.toolResult("c1", "mcp.github.list_issues", """{"ok":1}"""),
+            LlmMessage.toolResult("c2", "mcp.github.list_issues", """{"ok":2}"""),
+            LlmMessage.user("[SoM observation]", listOf(ContentPart.Image("image/jpeg", "AAAA"))),
+        )
+        val req = LlmRequest(messages = messages, tools = listOf(sampleTool))
+        val codec = ToolWireNameCodec(listOf(sampleTool.name))
+
+        val geminiProfile = ModelProfile(
+            id = "g",
+            name = "Gemini",
+            providerType = ProviderType.GEMINI_NATIVE,
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            modelId = "gemini-2.5-flash",
+        )
+        val geminiPayload = GeminiNativeProvider(HttpClient(MockEngine { error("unused") }))
+            .buildRequestPayload(geminiProfile, req, codec)
+        val geminiContents = geminiPayload["contents"]!!.jsonArray
+        assertEquals(3, geminiContents.size)
+        assertEquals("user", geminiContents[2].jsonObject["role"]!!.jsonPrimitive.content)
+        val mergedGeminiParts = geminiContents[2].jsonObject["parts"]!!.jsonArray
+        assertEquals(4, mergedGeminiParts.size)
+        assertTrue(mergedGeminiParts[0].jsonObject.containsKey("functionResponse"))
+        assertTrue(mergedGeminiParts[1].jsonObject.containsKey("functionResponse"))
+        assertTrue(mergedGeminiParts[2].jsonObject.containsKey("text"))
+        assertTrue(mergedGeminiParts[3].jsonObject.containsKey("inlineData"))
+
+        val anthropicProfile = ModelProfile(
+            id = "a",
+            name = "Claude",
+            providerType = ProviderType.ANTHROPIC_NATIVE,
+            baseUrl = "https://api.anthropic.com",
+            modelId = "claude-sonnet-4",
+        )
+        val anthropicPayload = AnthropicNativeProvider(HttpClient(MockEngine { error("unused") }))
+            .buildRequestPayload(anthropicProfile, req, codec, stream = false)
+        val anthropicMessages = anthropicPayload["messages"]!!.jsonArray
+        assertEquals(3, anthropicMessages.size)
+        assertEquals("user", anthropicMessages[2].jsonObject["role"]!!.jsonPrimitive.content)
+        val mergedAnthropicBlocks = anthropicMessages[2].jsonObject["content"]!!.jsonArray
+        assertEquals(4, mergedAnthropicBlocks.size)
+        assertEquals("tool_result", mergedAnthropicBlocks[0].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("tool_result", mergedAnthropicBlocks[1].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("text", mergedAnthropicBlocks[2].jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("image", mergedAnthropicBlocks[3].jsonObject["type"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun openAiStreamSurfacesSseErrorAndRouterRetriesTransient429() = runTest {
+        var attempts = 0
+        val mockEngine = MockEngine {
+            attempts++
+            if (attempts == 1) {
+                respond(
+                    content = """{"error":{"message":"rate limit"}}""",
+                    status = HttpStatusCode.TooManyRequests,
+                    headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+                )
+            } else {
+                respond(
+                    content = """
+                        data: {"id":"1","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"recovered"}}]}
+
+                        data: [DONE]
+
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString()),
+                )
+            }
+        }
+        val profile = ModelProfile(
+            id = "p-openai",
+            name = "OpenAI",
+            providerType = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = "https://api.example.com/v1",
+            modelId = "gpt-4o",
+        )
+        val router = LlmRouter(
+            providers = listOf(OpenAiCompatibleProvider(HttpClient(mockEngine))),
+            delayFn = { },
+        )
+        val events = router.stream(
+            ModelRoutingConfig(ResolvedModelConfig(profile, "sk-test")),
+            LlmRequest(messages = listOf(LlmMessage.user("hi"))),
+        ).toList()
+        assertEquals(2, attempts)
+        assertEquals("recovered", events.filterIsInstance<LlmStreamEvent.Completed>().single().response.text)
+
+        val errEngine = MockEngine {
+            respond(
+                content = "data: {\"error\":{\"message\":\"upstream overloaded\"}}\n\n",
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Text.EventStream.toString()),
+            )
+        }
+        val errProvider = OpenAiCompatibleProvider(HttpClient(errEngine))
+        var caught: Throwable? = null
+        try {
+            errProvider.stream(
+                ResolvedModelConfig(profile, "sk-test"),
+                LlmRequest(messages = listOf(LlmMessage.user("hi"))),
+            ).toList()
+        } catch (t: Throwable) {
+            caught = t
+        }
+        assertTrue(caught is LlmException)
+        assertTrue(caught!!.message.orEmpty().contains("upstream overloaded"))
+    }
 }
