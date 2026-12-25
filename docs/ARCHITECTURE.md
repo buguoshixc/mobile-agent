@@ -1,8 +1,8 @@
 # Mobile Agent 架构设计文档
 
-> **文档状态**：v1.0（设计基线）  
+> **文档状态**：v0.2.0（含后台虚拟屏、Skills/宏重放与双向 MCP Server 架构）  
 > **目标平台**：Android 11+（`minSdk = 30`）  
-> **技术栈**：Kotlin + Jetpack Compose + Coroutines/Flow + Room + Ktor/OkHttp + Shizuku
+> **技术栈**：Kotlin + Jetpack Compose + Coroutines/Flow + Room + Ktor Client & Server (CIO)/OkHttp + Shizuku
 
 ---
 
@@ -48,27 +48,29 @@ flowchart TB
 
     subgraph Runtime["端侧 Agent 编排层 (ForegroundService)"]
         Orchestrator["Agent Orchestrator\n(ReAct 循环 / 状态机 / 上下文裁剪 / 防死循环)"]
+        MacroEngine["MacroReplayEngine\n(零 Token 确定性宏重放 + 异常自动交回 LLM)"]
         ToolRegistry["统一工具注册中心 (ToolRegistry)\ndevice.* + mcp.<server>.*"]
         Safety["安全护栏与接管引擎 (SafetyGuard)\n风险分级 / 高危拦截 / 接管恢复"]
-        Memory["轻量记忆注入器 (MemoryManager)\n全局偏好 + 按包名 App 提示词"]
+        Memory["记忆与 Skills 注入器\n全局偏好 + App 提示 + 结构化 Skills"]
     end
 
-    subgraph Capabilities["模型与外部协议层"]
+    subgraph Capabilities["模型与双向 MCP 协议层"]
         LLMRouter["多供应商 LLM 路由\nOpenAI-Compat | Gemini | Anthropic\n(Planner Model + 可选 Vision Model)"]
         MCPClient["远程 MCP 客户端\nStreamable HTTP / SSE\n工具发现 / 鉴权 / 超时重连"]
+        PhoneMCPServer["手机 MCP Server (可选, 默认关闭)\nKtor CIO 局域网 /mcp + Bearer 鉴权 + NSD"]
     end
 
     subgraph Automation["Android 操屏与感知层"]
         Perception["混合屏幕感知器 (HybridPerception)\nUI 树裁剪扁平化 + Set-of-Mark 截图绘制"]
-        Controller["DeviceController 统一抽象"]
-        A11y["AccessibilityDeviceController\n(默认: 无障碍节点/手势/API30+截屏)"]
-        Shizuku["ShizukuDeviceController\n(可选增强: AIDL UserService / Shell)"]
+        Controller["DeviceControllerRouter\n(MAIN_SCREEN / VIRTUAL_DISPLAY / AUTO + 降级)"]
+        A11y["AccessibilityDeviceController\n(默认: 无障碍多屏节点/手势/API30+截屏)"]
+        Shizuku["ShizukuDeviceController\n(可选增强: UserService + Headless VirtualDisplay)"]
     end
 
     subgraph Storage["本地存储与安全层"]
-        Room["Room Database\nSessions / Messages / ExecutionRuns / Steps / Memory"]
+        Room["Room Database (v2)\nSessions / Messages / Runs / Steps / Memory / Skills"]
         Files["本地轨迹附件缓存\n(SoM 截图缩略图 + LRU 自动清理)"]
-        Keystore["EncryptedSharedPreferences / Keystore\n(API Keys / MCP Tokens)"]
+        Keystore["Android Keystore (AES-256-GCM)\n(API Keys / MCP Tokens / Phone MCP Bearer)"]
     end
 
     MainUI <--> Orchestrator
@@ -76,12 +78,18 @@ flowchart TB
     Voice --> Overlay
     Voice --> MainUI
 
+    Orchestrator <--> MacroEngine
     Orchestrator <--> LLMRouter
     Orchestrator <--> ToolRegistry
     Orchestrator <--> Safety
     Orchestrator <--> Memory
     Orchestrator --> Room
     Orchestrator --> Files
+
+    PhoneMCPServer --> Safety
+    PhoneMCPServer --> Perception
+    PhoneMCPServer --> Controller
+    PhoneMCPServer --> Keystore
 
     ToolRegistry --> MCPClient
     ToolRegistry --> Perception
@@ -495,4 +503,58 @@ mobile-agent/
 - 实现悬浮球快捷唤起面板 + 轻量「按住说话」语音转写（系统识别 + 远程 ASR 可选）。
 - 完成可视化执行轨迹回放器（Trace Inspector：逐步查看 UI 树、SoM 截图、MCP 报文、耗时与 Token）与日志导出。
 - 完善轻量偏好记忆与按包名 App 提示词管理、权限与国产 ROM 保活引导页。
-- 完善开源 README、架构图与演示脚本。
+---
+
+## 8. v0.2.0 核心差异化升级架构
+
+### 8.1 Shizuku 后台虚拟屏操屏模式（Headless Virtual Display）
+
+在 `:automation` 现有 `ShizukuAutomationUserService` + `ShizukuDeviceController` + `DeviceControllerRouter` 基础上引入执行显示模式 `ExecutionDisplayMode`：
+
+- **`MAIN_SCREEN`**（默认）：在物理主屏（Display 0）上执行全部操屏操作；
+- **`VIRTUAL_DISPLAY`**：任务启动前通过 Shizuku Shell-UID `UserService`（`IShizukuAutomationService` AIDL v3）创建隔离的 `VirtualDisplay`（`ImageReader` 承载 Surface），并将任务动作按 `displayId` 定向路由：
+  - 应用拉起：`am start --display <id> -n <component>`；
+  - 触控/按键输入：`input -d <id> tap/swipe/text/keyevent`；
+  - 屏幕感知：优先复用 Android 11+ `AccessibilityService.windowsOnAllDisplays.get(displayId)` 获取目标虚拟屏 UI 树（无障碍不可用时回退 `uiautomator dump --display-id <id>`），截屏优先从虚拟屏 `ImageReader` / `screencap -d <id>` 读取并经 `ScreenshotSecurityDetector` 校验 `FLAG_SECURE`；
+  - 零闪烁体验：后台虚拟屏隔离于主屏，执行截屏和点击时无需隐藏主屏悬浮条。
+- **`AUTO`**：Shizuku 已运行且授权时自动启用后台虚拟屏，否则平滑回退主屏模式。
+
+#### 虚拟屏状态流转与平滑降级
+
+```mermaid
+flowchart LR
+    Start["任务启动 prepareDisplayForRun()"] --> ModeCheck{"ExecutionDisplayMode"}
+    ModeCheck -->|MAIN_SCREEN| Main["主屏模式 (Display 0)"]
+    ModeCheck -->|VIRTUAL_DISPLAY / AUTO| ShizukuCheck{"Shizuku 可用且允许创建虚拟屏?"}
+    ShizukuCheck -->|是| VD["后台虚拟屏模式 (Display #N)\n悬浮条可展开「小预览窗」"]
+    ShizukuCheck -->|否 / ROM 限制| Fallback["平滑回退至主屏无障碍模式\n在 UI & 悬浮条明确提示降级原因"]
+    VD -->|Shizuku 中途掉线| Fallback
+    VD -->|命中 HUMAN_TAKEOVER| Takeover["一键「切回主屏人工接管」\nam start --display 0 移回主屏"]
+    Takeover -->|用户点击我已完成继续| Resume["重采屏幕恢复执行"]
+```
+
+---
+
+### 8.2 Skills 技能包 + 轨迹固化宏重放（Macro Replay with Agent Handoff）
+
+1. **Room v2 数据扩展**：新增 `skills` 表（`MIGRATION_1_2` 无损迁移），存储结构化 `SkillDefinition`（`name`、`description`、`triggerKeywords`、`packageNames`、`instructionsMarkdown`、`mcpTools` 以及可选的 `macroPlanJson`）。
+2. **Skills 编解码与按需注入（`SkillCodec` & `SkillPromptInjector`）**：
+   - 支持单技能与 `SkillBundle` 的 **JSON** 与 **YAML Frontmatter Markdown**（含 `mobile-agent-macro` 代码块）无损一键导入导出；
+   - 按前台 `packageName`、对话触发词或技能名精准匹配，渲染 `<active_skills>` 按需注入 System Prompt（并在跨 App 切换时动态增量注入）。
+3. **轨迹固化与混合重放（`MacroPlanExtractor` & `MacroReplayEngine`）**：
+   - 在 `TraceInspectorScreen` 中为 `COMPLETED` 的 `ExecutionRun` 提供「固化为快捷宏/技能」入口，自动解析历史精简 UI 树快照，将可复用操屏与 MCP 步骤提取为确定性 `MacroPlan`（记录目标包名、控件文本/`viewId`/角色、归一化坐标 `[0, 1000]` 及前后置页面校验特征）；
+   - 再次触发时先走 **`MacroReplayEngine` 零 Token 确定性快路径**，每步仍严格受 `SafetyGuard` 高危审批、`HUMAN_TAKEOVER` 与急停/暂停控制；
+   - 一旦某步目标控件缺失、页面校验不符或被广告弹窗遮挡，**保留已完成步骤进度并无缝交接给 `AgentOrchestrator`（同一 `runId` 延续 `stepIndex`）由 LLM 接管纠偏直到任务完成**。
+
+---
+
+### 8.3 双向 MCP：可选开启「手机 MCP Server 模式」
+
+在 `:core:mcp` 新增嵌入式 Ktor CIO 服务器（`KtorPhoneMcpServer` + `PhoneMcpJsonRpcHandler` + `PhoneMcpBearerAuth`），默认关闭，用户可在「MCP -> 手机 MCP Server」子页按需启停：
+
+- **标准 Streamable HTTP 协议**：仅绑定本机局域网 IPv4（跳过蜂窝 WAN 接口），在 `/mcp` 暴露标准 MCP JSON-RPC 2.0（`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`，带 `Mcp-Session-Id` 会话管理与 `DELETE /mcp` 关闭会话）；
+- **能力封装**：将本机 `DeviceController`（支持可选路由到后台虚拟屏）与 `HybridScreenPerceptor` 封装为标准 `device.*` MCP 工具集，调用 `device.get_screen(include_visual=true)` 时同时返回精简 UI 树文本块与 SoM 标注截图 `image` 内容块，供桌面端 Claude Code / Cursor / Antigravity 直接操控真机；
+- **安全与本机主权**：
+  - 强制随机 32 字节 URL-safe **Bearer Token**（常量时间校验，通过 `AndroidKeystoreSecretStore` 加密持久保存，支持一键重置与一键复制客户端配置 JSON）；
+  - 可选注册 Android `NsdManager`（`_mcp._tcp.`）局域网服务发现；
+  - 每次远程工具调用强制经本机 `SafetyGuard` 评估，高危操作弹出本机审批卡片等待人工放行，手机悬浮条实时显示远程调用状态并提供一键「急停/断开」开关。
