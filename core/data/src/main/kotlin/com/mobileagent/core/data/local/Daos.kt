@@ -1,9 +1,8 @@
 package com.mobileagent.core.data.local
 
 import androidx.room.Dao
-import androidx.room.Insert
-import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -14,7 +13,7 @@ interface SessionDao {
     @Query("SELECT * FROM sessions WHERE id = :id")
     suspend fun getById(id: String): SessionEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: SessionEntity)
 
     @Query("UPDATE sessions SET title = :title, updatedAt = :updatedAt WHERE id = :id")
@@ -35,7 +34,7 @@ interface MessageDao {
     @Query("SELECT * FROM messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
     suspend fun getBySession(sessionId: String): List<MessageEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: MessageEntity)
 
     @Query("DELETE FROM messages WHERE sessionId = :sessionId")
@@ -53,7 +52,7 @@ interface ExecutionRunDao {
     @Query("SELECT * FROM execution_runs WHERE id = :runId")
     suspend fun getById(runId: String): ExecutionRunEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: ExecutionRunEntity)
 }
 
@@ -65,7 +64,7 @@ interface ExecutionStepDao {
     @Query("SELECT * FROM execution_steps WHERE runId = :runId ORDER BY stepIndex ASC, timestamp ASC")
     suspend fun getByRun(runId: String): List<ExecutionStepEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: ExecutionStepEntity)
 }
 
@@ -80,7 +79,7 @@ interface McpServerDao {
     @Query("SELECT * FROM mcp_servers WHERE id = :id")
     suspend fun getById(id: String): McpServerEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: McpServerEntity)
 
     @Query("UPDATE mcp_servers SET enabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
@@ -104,7 +103,7 @@ interface McpToolDao {
     @Query("SELECT * FROM mcp_tools WHERE serverId = :serverId ORDER BY toolName ASC")
     suspend fun getByServer(serverId: String): List<McpToolEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsertAll(entities: List<McpToolEntity>)
 
     @Query("UPDATE mcp_tools SET enabled = :enabled WHERE serverId = :serverId AND toolName = :toolName")
@@ -128,7 +127,7 @@ interface ModelProfileDao {
     @Query("SELECT * FROM model_profiles WHERE id = :id")
     suspend fun getById(id: String): ModelProfileEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: ModelProfileEntity)
 
     @Query("UPDATE model_profiles SET isDefaultPlanner = 0")
@@ -155,7 +154,7 @@ interface MemoryEntryDao {
     @Query("SELECT * FROM memory_entries WHERE enabled = 1 ORDER BY updatedAt DESC")
     suspend fun getEnabled(): List<MemoryEntryEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: MemoryEntryEntity)
 
     @Query("DELETE FROM memory_entries WHERE id = :id")
