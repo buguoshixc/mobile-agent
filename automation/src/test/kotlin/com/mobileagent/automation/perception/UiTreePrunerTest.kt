@@ -619,4 +619,43 @@ class UiTreePrunerTest {
         assertTrue(result.compactNodes.all { it.isInteractive })
         assertEquals(listOf("按钮0", "按钮1", "按钮2"), result.compactNodes.map { it.label })
     }
+
+    @Test
+    fun `recognizes FlutterSurfaceView and skips false few_interactive_nodes on rich scrollable list`() {
+        val pruner = UiTreePruner()
+        val buttons = (0 until 3).map { index ->
+            node(
+                "w1:0.$index",
+                bounds = UiBounds(40, 100 + index * 100, 400, 180 + index * 100),
+                clickable = true,
+                text = "操作$index",
+            )
+        }
+        val flutterSurface = node(
+            "w1:0.9",
+            bounds = UiBounds(0, 400, 1080, 1800),
+            className = "io.flutter.embedding.android.FlutterSurfaceView",
+        )
+        val flutterRes = pruner.prune(buttons + flutterSurface, screenWidth, screenHeight, shopApp)
+        assertTrue(flutterRes.visualRecommended)
+        assertEquals("opaque_container:FlutterSurfaceView", flutterRes.visualRecommendationReason)
+
+        // OEM custom RecyclerView (e.g. Flyme Settings) where rows are non-clickable TextViews
+        // inside a scrollable list should not force slow SoM visual upgrades on every scroll.
+        val settingsList = listOf(
+            node("w1:0", bounds = UiBounds(0, 0, 1080, 2400), scrollable = true, className = "androidx.recyclerview.widget.RecyclerView"),
+            node("w1:0.0", parent = "w1:0", bounds = UiBounds(80, 200, 900, 260), text = "隐私权限"),
+            node("w1:0.1", parent = "w1:0", bounds = UiBounds(80, 360, 900, 420), text = "应用管理"),
+            node("w1:0.2", parent = "w1:0", bounds = UiBounds(80, 520, 900, 580), text = "电量管理"),
+            node("w1:0.3", parent = "w1:0", bounds = UiBounds(80, 680, 900, 740), text = "定位服务"),
+        )
+        val settingsRes = pruner.prune(
+            settingsList,
+            screenWidth,
+            screenHeight,
+            ForegroundAppInfo("com.android.settings", "设置"),
+        )
+        assertFalse(settingsRes.visualRecommended)
+        assertNull(settingsRes.visualRecommendationReason)
+    }
 }

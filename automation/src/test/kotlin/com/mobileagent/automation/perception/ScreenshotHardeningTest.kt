@@ -40,6 +40,13 @@ class ScreenshotHardeningTest {
         // Invalid dimensions
         assertTrue(ScreenshotSecurityDetector.isBlankOrSecurePixels(0, 100) { _, _ -> 0xFFFFFFFF.toInt() })
         assertTrue(ScreenshotSecurityDetector.isBlankOrSecurePixels(100, 0) { _, _ -> 0xFFFFFFFF.toInt() })
+
+        // Android 14 FLAG_SECURE blackout with a thin OEM sidebar handle near the right edge
+        assertTrue(
+            ScreenshotSecurityDetector.isBlankOrSecurePixels(width, height) { x, y ->
+                if (x >= 1020 && y in 900..1100) 0xFFCCCCCC.toInt() else 0xFF000000.toInt()
+            },
+        )
     }
 
     @Test

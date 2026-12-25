@@ -45,6 +45,12 @@ object ScreenshotSecurityDetector {
         val stepX = (regionWidth / SAMPLE_GRID).coerceAtLeast(1)
         val stepY = (regionHeight / SAMPLE_GRID).coerceAtLeast(1)
 
+        var totalSamples = 0
+        var blankSamples = 0
+        val coreStartX = (width * CORE_INSET_RATIO).roundToInt().coerceIn(startX, endX - 1)
+        val coreEndX = (width * (1f - CORE_INSET_RATIO)).roundToInt().coerceIn(coreStartX + 1, endX)
+        val coreStartY = (height * CORE_INSET_RATIO).roundToInt().coerceIn(startY, endY - 1)
+        val coreEndY = (height * (1f - CORE_INSET_RATIO)).roundToInt().coerceIn(coreStartY + 1, endY)
         var y = startY
         while (y < endY) {
             var x = startX
@@ -52,13 +58,27 @@ object ScreenshotSecurityDetector {
                 val pixel = pixelAt(x, y)
                 val alpha = (pixel ushr 24) and 0xFF
                 val rgb = pixel and 0x00FFFFFF
-                if (alpha != 0 && rgb != 0) return false
+                val isBlank = alpha == 0 || rgb == 0
+                // Any non-black pixel inside the interior core immediately indicates visible app UI.
+                if (!isBlank && x in coreStartX until coreEndX && y in coreStartY until coreEndY) {
+                    return false
+                }
+                totalSamples++
+                if (isBlank) {
+                    blankSamples++
+                }
                 x += stepX
             }
             y += stepY
         }
-        return true
+        if (totalSamples == 0) return true
+        // Tolerate up to 1% non-black pixels near the outer margin (e.g. OEM edge gesture handles)
+        // on Android 14 FLAG_SECURE redacted frames while rejecting any visible interior UI.
+        return (blankSamples.toFloat() / totalSamples.toFloat()) >= SECURE_BLANK_RATIO_THRESHOLD
     }
+
+    private const val CORE_INSET_RATIO = 0.12f
+    private const val SECURE_BLANK_RATIO_THRESHOLD = 0.99f
 }
 
 object BitmapDownsampleCalculator {

@@ -222,9 +222,14 @@ class AccessibilityDeviceController(
         } ?: return ActionResult.Failure("未找到可输入文本的目标节点")
 
         val wasFocused = runCatching { target.isFocused }.getOrDefault(false)
+        val wasEditable = runCatching { target.isEditable }.getOrDefault(false)
         focusNode(target)
         var activeTarget = target
-        if (!wasFocused) {
+        if (!wasEditable) {
+            // Non-editable search containers (e.g. OEM Settings/browser fake search bars) often
+            // launch or expand a real EditText asynchronously after being clicked.
+            activeTarget = awaitEditableInputNode(service, target) ?: target
+        } else if (!wasFocused) {
             delay(FOCUS_SETTLE_DELAY_MS)
             runCatching { activeTarget.refresh() }
             if (!runCatching { activeTarget.isFocused }.getOrDefault(false)) {
@@ -261,10 +266,16 @@ class AccessibilityDeviceController(
             } catch (_: Throwable) {
                 // Ignore stale-node refresh failures and still try to submit.
             }
-            try {
+            val imeEnterOk = try {
                 activeTarget.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
             } catch (_: Throwable) {
-                // ACTION_IME_ENTER is best effort; some IMEs/fields do not support it.
+                false
+            }
+            if (!imeEnterOk) {
+                // Fallback for Chinese IMEs / custom search screens that ignore ACTION_IME_ENTER:
+                // look for an explicit search/submit button in the same window.
+                delay(SUBMIT_FALLBACK_DELAY_MS)
+                tryClickSubmitButtonFallback(service, activeTarget)
             }
         }
 
@@ -300,7 +311,8 @@ class AccessibilityDeviceController(
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             context.startActivity(launchIntent)
-            waitForUiStable(minDelayMs = OPEN_APP_MIN_DELAY_MS)
+            awaitPackageForeground(packageName)
+            waitForUiStable(minDelayMs = OPEN_APP_SETTLE_DELAY_MS)
             ActionResult.Success
         } catch (t: Throwable) {
             ActionResult.Failure("启动应用失败: ${t.message ?: t.javaClass.simpleName}")
@@ -647,6 +659,9 @@ class AccessibilityDeviceController(
         try {
             delay(CLIPBOARD_SETTLE_DELAY_MS)
             runCatching { target.refresh() }
+            // Select existing text before pasting so browser URL bars / search boxes are replaced
+            // cleanly instead of appending to stale text.
+            selectAllIfPopulated(target)
             pasted = try {
                 target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
             } catch (t: Throwable) {
@@ -657,6 +672,7 @@ class AccessibilityDeviceController(
                     service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 }.getOrNull()
                 if (focused != null) {
+                    selectAllIfPopulated(focused)
                     pasted = try {
                         focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
                     } catch (t: Throwable) {
@@ -681,6 +697,94 @@ class AccessibilityDeviceController(
                 }
             }
         }
+    }
+
+    private suspend fun awaitPackageForeground(packageName: String) {
+        val deadline = System.currentTimeMillis() + OPEN_APP_FOREGROUND_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            val currentPkg = runCatching { getForegroundApp(includeOwnApp = false)?.packageName }.getOrNull()
+            if (currentPkg == packageName) return
+            delay(OPEN_APP_POLL_INTERVAL_MS)
+        }
+    }
+
+    private suspend fun awaitEditableInputNode(
+        service: AccessibilityService,
+        fallback: AccessibilityNodeInfo,
+    ): AccessibilityNodeInfo? {
+        val deadline = System.currentTimeMillis() + EDITABLE_EXPAND_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            delay(EDITABLE_EXPAND_POLL_MS)
+            val focused = runCatching { service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
+            if (focused != null && runCatching { focused.isEditable }.getOrDefault(false)) {
+                return focused
+            }
+            val activeRoot = runCatching { service.rootInActiveWindow }.getOrNull()
+            if (activeRoot != null && activeRoot.packageName?.toString() != context.packageName) {
+                val editable = findEditableDescendant(activeRoot)
+                if (editable != null) {
+                    focusNode(editable)
+                    return editable
+                }
+            }
+            runCatching { fallback.refresh() }
+            if (runCatching { fallback.isEditable }.getOrDefault(false)) {
+                return fallback
+            }
+        }
+        return null
+    }
+
+    private fun selectAllIfPopulated(node: AccessibilityNodeInfo) {
+        val existing = runCatching { node.text?.toString() }.getOrNull().orEmpty()
+        val hint = runCatching { node.hintText?.toString() }.getOrNull().orEmpty()
+        if (existing.isEmpty() || existing == hint) return
+        runCatching {
+            val args = Bundle().apply {
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existing.length)
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, args)
+        }
+    }
+
+    private fun tryClickSubmitButtonFallback(
+        service: AccessibilityService,
+        inputNode: AccessibilityNodeInfo,
+    ): Boolean {
+        val root = runCatching { service.rootInActiveWindow }.getOrNull() ?: return false
+        if (root.packageName?.toString() == context.packageName) return false
+        val inputRect = Rect().also { runCatching { inputNode.getBoundsInScreen(it) } }
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.add(root to 0)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < SUBMIT_BUTTON_SCAN_BUDGET) {
+            val (node, depth) = queue.removeFirst()
+            visited++
+            if (node.isClickable && !node.isEditable && node.isVisibleToUser) {
+                val label = listOfNotNull(
+                    node.text?.toString()?.trim(),
+                    node.contentDescription?.toString()?.trim(),
+                ).firstOrNull { it.isNotEmpty() }.orEmpty().lowercase(Locale.ROOT)
+                if (label in SUBMIT_BUTTON_LABELS) {
+                    val btnRect = Rect().also { runCatching { node.getBoundsInScreen(it) } }
+                    // Avoid clicking unrelated buttons far below when input bar is at top; prefer
+                    // same-screen submit controls that don't overlap the input field itself.
+                    if (btnRect != inputRect) {
+                        val clicked = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                            .getOrDefault(false)
+                        if (clicked) return true
+                    }
+                }
+            }
+            if (depth >= MAX_SUBMIT_SCAN_DEPTH) continue
+            val childCount = runCatching { node.childCount }.getOrDefault(0)
+            for (i in 0 until childCount) {
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                queue.add(child to depth + 1)
+            }
+        }
+        return false
     }
 
     // endregion
@@ -931,8 +1035,16 @@ class AccessibilityDeviceController(
 
         private const val CLICK_DURATION_MS = 60L
         private const val MAX_GESTURE_DURATION_MS = 60_000L
-        private const val OPEN_APP_MIN_DELAY_MS = 600L
+        private const val OPEN_APP_SETTLE_DELAY_MS = 400L
+        private const val OPEN_APP_FOREGROUND_TIMEOUT_MS = 1_500L
+        private const val OPEN_APP_POLL_INTERVAL_MS = 100L
         private const val FOCUS_SETTLE_DELAY_MS = 120L
+        private const val EDITABLE_EXPAND_TIMEOUT_MS = 800L
+        private const val EDITABLE_EXPAND_POLL_MS = 80L
+        private const val SUBMIT_FALLBACK_DELAY_MS = 80L
+        private const val MAX_SUBMIT_SCAN_DEPTH = 12
+        private const val SUBMIT_BUTTON_SCAN_BUDGET = 120
+        private val SUBMIT_BUTTON_LABELS = setOf("搜索", "search", "前往", "go", "发送", "send", "确认", "done")
         private const val CLIPBOARD_SETTLE_DELAY_MS = 60L
         private const val CLIPBOARD_RESTORE_DELAY_MS = 150L
         private const val SCREENSHOT_JPEG_QUALITY = 85

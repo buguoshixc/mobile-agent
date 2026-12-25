@@ -60,7 +60,11 @@ class HybridScreenPerceptor(
             visualRecommendationReason = pruned.visualRecommendationReason,
         )
 
-        val shouldCaptureVisual = includeVisual || forceVisual || pruned.visualRecommended
+        // When Mobile Agent itself is in foreground and own-app nodes were excluded, rawNodes is
+        // intentionally empty — do not auto-upgrade to a wasted SoM screenshot of our own UI.
+        val autoVisualAllowed = pruned.visualRecommended &&
+            (includeOwnApp || foregroundApp?.packageName != ownPackageName)
+        val shouldCaptureVisual = includeVisual || forceVisual || autoVisualAllowed
         if (!shouldCaptureVisual) return baseState
 
         val screenshot = attemptOr<ScreenshotResult>(

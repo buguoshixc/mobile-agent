@@ -23,7 +23,11 @@ data class PrunedScreenResult(
 object VisualUpgradePolicy {
     private val OPAQUE_CONTAINER_CLASS_NAMES = setOf(
         "WebView",
+        "X5WebView",
+        "SystemWebView",
         "FlutterView",
+        "FlutterSurfaceView",
+        "FlutterTextureView",
         "SurfaceView",
         "TextureView",
         "UnityPlayer",
@@ -50,6 +54,7 @@ object VisualUpgradePolicy {
 
     const val MIN_EFFECTIVE_INTERACTIVE_NODES = 3
     const val MIN_UNLABELED_CLICKABLE_ICONS = 3
+    const val MIN_LABELED_SCROLL_LIST_ITEMS = 4
 
     data class Evaluation(
         val visualRecommended: Boolean,
@@ -71,8 +76,10 @@ object VisualUpgradePolicy {
         val interactiveNodes = compactNodes.filter { it.isInteractive }
         val interactiveCount = interactiveNodes.size
         val onLauncherOrHome = isLauncherOrHome(foregroundApp, rawVisibleNodes)
+        val hasRichScrollableList = compactNodes.any { it.isScrollable } &&
+            compactNodes.count { it.label.isNotBlank() } >= MIN_LABELED_SCROLL_LIST_ITEMS
 
-        if (!onLauncherOrHome && interactiveCount < MIN_EFFECTIVE_INTERACTIVE_NODES) {
+        if (!onLauncherOrHome && !hasRichScrollableList && interactiveCount < MIN_EFFECTIVE_INTERACTIVE_NODES) {
             return Evaluation(
                 visualRecommended = true,
                 reason = "few_interactive_nodes:$interactiveCount",

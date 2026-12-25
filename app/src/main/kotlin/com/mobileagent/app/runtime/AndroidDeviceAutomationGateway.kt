@@ -24,6 +24,17 @@ class AndroidDeviceAutomationGateway(
     @Volatile
     private var latestScreen: ScreenState? = null
 
+    @Volatile
+    private var activeRunId: String? = null
+
+    @Volatile
+    private var activeStepIndex: Int? = null
+
+    override fun updateRunContext(runId: String?, stepIndex: Int?) {
+        activeRunId = runId
+        activeStepIndex = stepIndex
+    }
+
     override suspend fun isAvailable(): Boolean = deviceController.isAvailable()
 
     override suspend fun captureScreen(
@@ -35,8 +46,8 @@ class AndroidDeviceAutomationGateway(
         val screen = perceptor.captureScreen(
             includeVisual = includeVisual,
             forceVisual = forceVisual,
-            runId = runId,
-            stepIndex = stepIndex,
+            runId = runId ?: activeRunId,
+            stepIndex = stepIndex ?: activeStepIndex,
         )
         latestScreen = screen
         return screen
@@ -178,6 +189,9 @@ class AndroidDeviceAutomationGateway(
         durationMs: Long,
     ): DeviceActionOutcome {
         val path = when {
+            startX != null && startY != null && endX != null && endY != null ->
+                SwipePath(startX, startY, endX, endY)
+
             direction != null -> when (direction.trim().lowercase()) {
                 "up" -> SwipePath(500, 780, 500, 220)
                 "down" -> SwipePath(500, 220, 500, 780)
@@ -188,9 +202,6 @@ class AndroidDeviceAutomationGateway(
                     message = "不支持的滑动方向: $direction，可选 up/down/left/right",
                 )
             }
-
-            startX != null && startY != null && endX != null && endY != null ->
-                SwipePath(startX, startY, endX, endY)
 
             else -> return DeviceActionOutcome(
                 success = false,
