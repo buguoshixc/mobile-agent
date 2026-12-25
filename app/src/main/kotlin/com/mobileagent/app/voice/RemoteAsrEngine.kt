@@ -2,9 +2,14 @@ package com.mobileagent.app.voice
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
 import com.mobileagent.core.data.repository.ModelProfileRepository
 import com.mobileagent.core.data.repository.VoiceSettingsRepository
 import com.mobileagent.core.llm.RemoteAsrClient
@@ -33,14 +38,17 @@ class RemoteAsrEngine(
     private val modelProfileRepository: ModelProfileRepository,
 ) : VoiceInputEngine {
 
-    @Suppress("unused")
     private val appContext = context.applicationContext
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val activeSession = AtomicReference<RecordingSession?>(null)
 
     @SuppressLint("MissingPermission")
     override fun startListening(): Flow<VoiceState> = channelFlow {
-        val session = RecordingSession()
+        val session = RecordingSession(
+            audioManager = appContext.getSystemService(AudioManager::class.java),
+            mainHandler = mainHandler,
+        )
         // Atomically stop any prior overlapping recording session so two AudioRecords never fight.
         activeSession.getAndSet(session)?.cancelAndUnblock()
         try {
@@ -61,13 +69,22 @@ class RemoteAsrEngine(
                 return@channelFlow
             }
 
+            session.requestAudioFocus()
             val pcmBytes = withContext(Dispatchers.IO) {
                 recordPcm(session)
+            }
+            session.abandonAudioFocus()
+            if (session.interruptedByAudioFocus.get()) {
+                send(VoiceState.Error("录音被来电或其他应用音频抢占中断，请重试"))
+                return@channelFlow
             }
             if (session.cancelled.get()) {
                 return@channelFlow
             }
             if (pcmBytes == null) {
+                if (!session.errorEmitted.get()) {
+                    send(VoiceState.Error("录音时间过短，请按住说话并重试"))
+                }
                 return@channelFlow
             }
             if (pcmBytes.size < MIN_PCM_BYTES) {
@@ -110,6 +127,7 @@ class RemoteAsrEngine(
                 },
             )
         } finally {
+            session.abandonAudioFocus()
             session.cancelAndUnblock()
             activeSession.compareAndSet(session, null)
         }
@@ -162,6 +180,7 @@ class RemoteAsrEngine(
             if (session.cancelled.get() || !currentCoroutineContext().isActive) return null
             val minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_ENCODING)
             if (minBufferSize <= 0) {
+                session.errorEmitted.set(true)
                 send(VoiceState.Error("当前设备无法初始化录音，请检查麦克风后重试"))
                 return null
             }
@@ -175,6 +194,7 @@ class RemoteAsrEngine(
             )
             session.attachAudioRecord(record)
             if (record.state != AudioRecord.STATE_INITIALIZED) {
+                session.errorEmitted.set(true)
                 send(VoiceState.Error("无法启动麦克风录音，请检查麦克风是否被占用后重试"))
                 return null
             }
@@ -200,6 +220,7 @@ class RemoteAsrEngine(
                     send(VoiceState.Recording(amplitude))
                 } else if (read < 0) {
                     if (totalBytes == 0 && !session.cancelled.get() && session.isRecording.get()) {
+                        session.errorEmitted.set(true)
                         send(VoiceState.Error("麦克风录音读取异常（错误码 $read），请重试"))
                         return null
                     }
@@ -211,6 +232,7 @@ class RemoteAsrEngine(
         } catch (ce: CancellationException) {
             throw ce
         } catch (se: SecurityException) {
+            session.errorEmitted.set(true)
             send(
                 VoiceState.Error(
                     "需要麦克风权限才能使用语音输入，请授权后重试",
@@ -219,6 +241,7 @@ class RemoteAsrEngine(
             )
             return null
         } catch (t: Throwable) {
+            session.errorEmitted.set(true)
             val detail = TraceSanitizer.sanitizeText(t.message ?: "未知错误")
             send(VoiceState.Error("录音失败：$detail"))
             return null
@@ -233,13 +256,58 @@ class RemoteAsrEngine(
         val apiKey: String,
     )
 
-    private class RecordingSession {
+    private class RecordingSession(
+        private val audioManager: AudioManager?,
+        private val mainHandler: Handler,
+    ) {
         val isRecording = AtomicBoolean(true)
         val cancelled = AtomicBoolean(false)
+        val interruptedByAudioFocus = AtomicBoolean(false)
+        val errorEmitted = AtomicBoolean(false)
 
         private val recordLock = Any()
         private var audioRecord: AudioRecord? = null
         private var released = false
+        private var focusRequest: AudioFocusRequest? = null
+
+        private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+            if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
+                focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+            ) {
+                interruptedByAudioFocus.set(true)
+                cancelAndUnblock()
+            }
+        }
+
+        fun requestAudioFocus() {
+            val manager = audioManager ?: return
+            synchronized(recordLock) {
+                if (released || cancelled.get()) return
+                runCatching {
+                    val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                        .setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build(),
+                        )
+                        .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
+                        .build()
+                    focusRequest = request
+                    manager.requestAudioFocus(request)
+                }
+            }
+        }
+
+        fun abandonAudioFocus() {
+            val manager = audioManager ?: return
+            val request = synchronized(recordLock) {
+                val existing = focusRequest
+                focusRequest = null
+                existing
+            } ?: return
+            runCatching { manager.abandonAudioFocusRequest(request) }
+        }
 
         fun attachAudioRecord(record: AudioRecord) {
             synchronized(recordLock) {

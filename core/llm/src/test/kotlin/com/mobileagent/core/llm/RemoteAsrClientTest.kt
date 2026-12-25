@@ -9,6 +9,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.double
@@ -317,6 +318,30 @@ class RemoteAsrClientTest {
                 result.exceptionOrNull()?.message.orEmpty()
                     .contains("SYSTEM_SPEECH_RECOGNIZER"),
             )
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun transcribeFailsFastWithFriendlyErrorOnWeakNetworkTimeout() = runTest {
+        val engine = MockEngine {
+            delay(1_500L)
+            respond("""{"text":"late"}""", HttpStatusCode.OK)
+        }
+        val client = HttpClient(engine)
+        try {
+            val result = RemoteAsrClient(client, requestTimeoutMs = 150L).transcribe(
+                RemoteAsrRequest(
+                    audioBytes = byteArrayOf(1, 2, 3),
+                    engineType = VoiceEngineType.REMOTE_OPENAI_WHISPER,
+                    baseUrl = "https://api.example.com/v1",
+                    modelId = "whisper-1",
+                    apiKey = "sk-test",
+                ),
+            )
+            assertTrue(result.isFailure)
+            assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("超时"))
         } finally {
             client.close()
         }

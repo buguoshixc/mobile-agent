@@ -9,7 +9,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.platform.LocalDensity
+import com.mobileagent.app.voice.VoiceGesturePolicy
+import com.mobileagent.app.voice.VoiceReleaseOutcome
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -148,6 +150,7 @@ fun ChatScreen(
     var overlayPermissionMessage by remember { mutableStateOf<String?>(null) }
     var voiceReadyHint by remember { mutableStateOf<String?>(null) }
     var micPressed by remember { mutableStateOf(false) }
+    var micCancelZone by remember { mutableStateOf(false) }
 
     val voicePermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -408,18 +411,24 @@ fun ChatScreen(
 
         val currentStartVoice by rememberUpdatedState(viewModel::startVoiceListening)
         val currentStopVoice by rememberUpdatedState(viewModel::stopVoiceListening)
+        val currentCancelVoice by rememberUpdatedState(viewModel::cancelVoiceListening)
         val currentIsRunning by rememberUpdatedState(runState.isRunning)
         val currentPermissionLauncher by rememberUpdatedState(voicePermissionLauncher)
+        val cancelSlideUpPx = with(LocalDensity.current) {
+            VoiceGesturePolicy.CANCEL_SLIDE_UP_THRESHOLD_DP.dp.toPx()
+        }
         val voiceBarVisible = voiceState.isVoiceUiActive() ||
             (voiceState is VoiceState.Idle && !voiceReadyHint.isNullOrBlank())
         val voiceActiveUi = voiceState.isVoiceUiActive()
         val micBackground = when {
+            micPressed && micCancelZone -> MaterialTheme.colorScheme.error
             micPressed -> MaterialTheme.colorScheme.tertiary
             voiceActiveUi -> MaterialTheme.colorScheme.tertiaryContainer
             runState.isRunning -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
             else -> MaterialTheme.colorScheme.surfaceVariant
         }
         val micTint = when {
+            micPressed && micCancelZone -> MaterialTheme.colorScheme.onError
             micPressed -> MaterialTheme.colorScheme.onTertiary
             runState.isRunning -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
             else -> MaterialTheme.colorScheme.onSurfaceVariant
@@ -475,6 +484,7 @@ fun ChatScreen(
                     ChatVoiceStatusBar(
                         voiceState = voiceState,
                         hint = voiceReadyHint,
+                        inCancelZone = micPressed && micCancelZone,
                         onRequestPermission = {
                             voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         },
@@ -504,7 +514,7 @@ fun ChatScreen(
                             .size(48.dp)
                             .clip(CircleShape)
                             .background(micBackground)
-                            .pointerInput(Unit) {
+                            .pointerInput(cancelSlideUpPx) {
                                 awaitEachGesture {
                                     val down = awaitFirstDown(requireUnconsumed = false)
                                     if (currentIsRunning) return@awaitEachGesture
@@ -514,14 +524,61 @@ fun ChatScreen(
                                         return@awaitEachGesture
                                     }
                                     down.consume()
+                                    val downTimeMs = System.currentTimeMillis()
                                     micPressed = true
+                                    micCancelZone = false
                                     voiceReadyHint = null
                                     currentStartVoice()
+                                    var inCancel = false
+                                    var gestureCancelled = false
                                     try {
-                                        waitForUpOrCancellation()
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                            if (change == null) {
+                                                gestureCancelled = true
+                                                break
+                                            }
+                                            if (!change.pressed) {
+                                                change.consume()
+                                                break
+                                            }
+                                            if (change.isConsumed) {
+                                                gestureCancelled = true
+                                                break
+                                            }
+                                            val dy = change.position.y - down.position.y
+                                            inCancel = VoiceGesturePolicy.isInSwipeCancelZone(dy, cancelSlideUpPx)
+                                            micCancelZone = inCancel
+                                        }
+                                    } catch (_: Throwable) {
+                                        gestureCancelled = true
                                     } finally {
+                                        val durationMs = (System.currentTimeMillis() - downTimeMs).coerceAtLeast(0L)
                                         micPressed = false
-                                        currentStopVoice()
+                                        micCancelZone = false
+                                        when (
+                                            VoiceGesturePolicy.resolveReleaseOutcome(
+                                                holdDurationMs = durationMs,
+                                                inSwipeCancelZone = inCancel,
+                                                gestureCancelled = gestureCancelled,
+                                            )
+                                        ) {
+                                            VoiceReleaseOutcome.COMPLETE -> currentStopVoice()
+                                            VoiceReleaseOutcome.CANCEL_BY_SWIPE -> {
+                                                currentCancelVoice()
+                                                voiceReadyHint = "已取消语音输入"
+                                            }
+
+                                            VoiceReleaseOutcome.CANCEL_BY_SYSTEM -> {
+                                                currentCancelVoice()
+                                            }
+
+                                            VoiceReleaseOutcome.TOO_SHORT -> {
+                                                currentCancelVoice()
+                                                voiceReadyHint = "录音时间过短，请按住说话"
+                                            }
+                                        }
                                     }
                                 }
                             },
@@ -529,7 +586,11 @@ fun ChatScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Default.Mic,
-                            contentDescription = if (micPressed) "松开结束" else "按住说话",
+                            contentDescription = when {
+                                micPressed && micCancelZone -> "松开取消"
+                                micPressed -> "松开结束，上滑取消"
+                                else -> "按住说话"
+                            },
                             tint = micTint,
                         )
                     }
@@ -582,6 +643,7 @@ fun ChatScreen(
 private fun ChatVoiceStatusBar(
     voiceState: VoiceState,
     hint: String?,
+    inCancelZone: Boolean = false,
     onRequestPermission: () -> Unit,
     onCancel: () -> Unit,
     onDismissError: () -> Unit,
@@ -590,12 +652,12 @@ private fun ChatVoiceStatusBar(
     val isError = voiceState is VoiceState.Error
     val isHint = voiceState is VoiceState.Idle && !hint.isNullOrBlank()
     val containerColor = when {
-        isError -> MaterialTheme.colorScheme.errorContainer
+        inCancelZone || isError -> MaterialTheme.colorScheme.errorContainer
         isHint -> MaterialTheme.colorScheme.tertiaryContainer
         else -> MaterialTheme.colorScheme.secondaryContainer
     }
     val contentColor = when {
-        isError -> MaterialTheme.colorScheme.onErrorContainer
+        inCancelZone || isError -> MaterialTheme.colorScheme.onErrorContainer
         isHint -> MaterialTheme.colorScheme.onTertiaryContainer
         else -> MaterialTheme.colorScheme.onSecondaryContainer
     }
@@ -610,13 +672,13 @@ private fun ChatVoiceStatusBar(
         ) {
             when (voiceState) {
                 VoiceState.Preparing -> VoiceRow(
-                    message = "正在准备语音识别...",
+                    message = if (inCancelZone) "松开手指，取消发送" else "正在准备语音识别，上滑可取消...",
                     onCancel = onCancel,
                 )
 
                 is VoiceState.Recording -> {
                     VoiceRow(
-                        message = "正在聆听，松开结束",
+                        message = if (inCancelZone) "松开手指，取消发送" else "正在聆听，松开结束 / 上滑取消",
                         onCancel = onCancel,
                     )
                     LinearProgressIndicator(
@@ -629,7 +691,11 @@ private fun ChatVoiceStatusBar(
 
                 is VoiceState.Partial -> {
                     VoiceRow(
-                        message = voiceState.text.ifBlank { "正在聆听..." },
+                        message = if (inCancelZone) {
+                            "松开手指，取消发送"
+                        } else {
+                            voiceState.text.ifBlank { "正在聆听，松开结束 / 上滑取消" }
+                        },
                         onCancel = onCancel,
                     )
                     LinearProgressIndicator(

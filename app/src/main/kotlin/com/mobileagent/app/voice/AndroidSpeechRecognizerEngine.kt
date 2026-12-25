@@ -2,6 +2,9 @@ package com.mobileagent.app.voice
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -68,13 +71,27 @@ class AndroidSpeechRecognizerEngine(
             return@callbackFlow
         }
         val sessionId = sessionSeq.incrementAndGet()
-        val currentSession = RecognizerSession(
+        val audioManager = appContext.getSystemService(AudioManager::class.java)
+        lateinit var currentSession: RecognizerSession
+        currentSession = RecognizerSession(
             id = sessionId,
             recognizer = recognizer,
+            audioManager = audioManager,
             mainHandler = mainHandler,
             closeChannel = { close() },
             onWatchdogTimeout = {
+                if (session === currentSession) session = null
                 trySend(VoiceState.Error("系统语音识别响应超时，请重试"))
+                close()
+            },
+            onAudioFocusLost = {
+                if (session === currentSession) session = null
+                trySend(VoiceState.Error("语音输入被来电或其他应用音频抢占中断，请重试"))
+                close()
+            },
+            onShortPressCancelled = {
+                if (session === currentSession) session = null
+                trySend(VoiceState.Error("录音时间过短，请按住说话并重试"))
                 close()
             },
         )
@@ -85,6 +102,15 @@ class AndroidSpeechRecognizerEngine(
 
         val listener = object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {
+                if (currentSession.isDestroyed) return
+                currentSession.clearStartWatchdog()
+                if (currentSession.stopRequested.get()) {
+                    // User already released before the recognizer became ready (short tap):
+                    // cancel cleanly instead of hanging in Recording until watchdog timeout.
+                    currentSession.abortForShortPress()
+                    return
+                }
+                currentSession.readyForSpeech.set(true)
                 lastAmplitude = 0f
                 trySend(VoiceState.Recording(0f))
             }
@@ -92,6 +118,7 @@ class AndroidSpeechRecognizerEngine(
             override fun onBeginningOfSpeech() = Unit
 
             override fun onRmsChanged(rmsdB: Float) {
+                if (currentSession.isDestroyed) return
                 val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                 lastAmplitude = normalized
                 val partial = lastPartialText
@@ -105,12 +132,15 @@ class AndroidSpeechRecognizerEngine(
             override fun onBufferReceived(buffer: ByteArray?) = Unit
 
             override fun onEndOfSpeech() {
+                if (currentSession.isDestroyed) return
                 trySend(VoiceState.Transcribing)
                 currentSession.armResultWatchdog()
             }
 
             override fun onError(error: Int) {
-                currentSession.clearResultWatchdog()
+                if (currentSession.isDestroyed) return
+                currentSession.clearAllWatchdogs()
+                currentSession.abandonAudioFocus()
                 trySend(
                     VoiceState.Error(
                         message = friendlyErrorMessage(error),
@@ -121,17 +151,24 @@ class AndroidSpeechRecognizerEngine(
             }
 
             override fun onResults(results: Bundle?) {
-                currentSession.clearResultWatchdog()
+                if (currentSession.isDestroyed) return
+                currentSession.clearAllWatchdogs()
+                currentSession.abandonAudioFocus()
                 val text = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
                     ?.trim()
                     .orEmpty()
-                trySend(VoiceState.Final(text))
+                if (text.isEmpty()) {
+                    trySend(VoiceState.Error("未识别到有效语音内容，请重试"))
+                } else {
+                    trySend(VoiceState.Final(text))
+                }
                 close()
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (currentSession.isDestroyed) return
                 val text = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -145,7 +182,9 @@ class AndroidSpeechRecognizerEngine(
         }
 
         try {
+            currentSession.requestAudioFocus()
             recognizer.setRecognitionListener(listener)
+            currentSession.armStartWatchdog()
             recognizer.startListening(intent)
         } catch (t: Throwable) {
             if (session === currentSession) {
@@ -169,6 +208,13 @@ class AndroidSpeechRecognizerEngine(
     override suspend fun stopListening() {
         withContext(Dispatchers.Main.immediate) {
             val current = session ?: return@withContext
+            current.stopRequested.set(true)
+            if (!current.readyForSpeech.get()) {
+                // Calling SpeechRecognizer.stopListening() before onReadyForSpeech is often ignored
+                // by Android/OEM recognition services, leaving the mic open until timeout.
+                current.abortForShortPress()
+                return@withContext
+            }
             current.armResultWatchdog()
             runCatching { current.recognizer.stopListening() }
         }
@@ -211,35 +257,110 @@ class AndroidSpeechRecognizerEngine(
     private class RecognizerSession(
         val id: Long,
         val recognizer: SpeechRecognizer,
+        private val audioManager: AudioManager?,
         private val mainHandler: Handler,
         private val closeChannel: () -> Unit,
         private val onWatchdogTimeout: () -> Unit,
+        private val onAudioFocusLost: () -> Unit,
+        private val onShortPressCancelled: () -> Unit,
     ) {
+        val readyForSpeech = AtomicBoolean(false)
+        val stopRequested = AtomicBoolean(false)
         private val destroyed = AtomicBoolean(false)
-        private val watchdogRunnable = Runnable {
+        private var focusRequest: AudioFocusRequest? = null
+
+        val isDestroyed: Boolean
+            get() = destroyed.get()
+
+        private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+            if (focusChange == AudioManager.AUDIOFOCUS_LOSS ||
+                focusChange == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+            ) {
+                runOnMain {
+                    if (!destroyed.get()) {
+                        cancelAndDestroy()
+                        onAudioFocusLost()
+                    }
+                }
+            }
+        }
+
+        private val startWatchdogRunnable = Runnable {
+            if (!destroyed.get() && !readyForSpeech.get()) {
+                cancelAndDestroy()
+                onWatchdogTimeout()
+            }
+        }
+
+        private val resultWatchdogRunnable = Runnable {
             if (!destroyed.get()) {
                 cancelAndDestroy()
                 onWatchdogTimeout()
             }
         }
 
+        fun requestAudioFocus() {
+            val manager = audioManager ?: return
+            runCatching {
+                val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
+                    .build()
+                focusRequest = request
+                manager.requestAudioFocus(request)
+            }
+        }
+
+        fun abandonAudioFocus() {
+            val manager = audioManager ?: return
+            val request = focusRequest ?: return
+            focusRequest = null
+            runCatching { manager.abandonAudioFocusRequest(request) }
+        }
+
+        fun armStartWatchdog() {
+            if (destroyed.get()) return
+            runOnMain {
+                if (destroyed.get()) return@runOnMain
+                mainHandler.removeCallbacks(startWatchdogRunnable)
+                mainHandler.postDelayed(startWatchdogRunnable, START_READY_TIMEOUT_MS)
+            }
+        }
+
+        fun clearStartWatchdog() {
+            mainHandler.removeCallbacks(startWatchdogRunnable)
+        }
+
         fun armResultWatchdog() {
             if (destroyed.get()) return
             runOnMain {
                 if (destroyed.get()) return@runOnMain
-                mainHandler.removeCallbacks(watchdogRunnable)
-                mainHandler.postDelayed(watchdogRunnable, STOP_RESULT_TIMEOUT_MS)
+                mainHandler.removeCallbacks(resultWatchdogRunnable)
+                mainHandler.postDelayed(resultWatchdogRunnable, STOP_RESULT_TIMEOUT_MS)
             }
         }
 
-        fun clearResultWatchdog() {
-            mainHandler.removeCallbacks(watchdogRunnable)
+        fun clearAllWatchdogs() {
+            mainHandler.removeCallbacks(startWatchdogRunnable)
+            mainHandler.removeCallbacks(resultWatchdogRunnable)
+        }
+
+        fun abortForShortPress() {
+            if (destroyed.get()) return
+            cancelAndDestroy()
+            onShortPressCancelled()
         }
 
         fun cancelAndDestroy() {
             if (!destroyed.compareAndSet(false, true)) return
             runOnMain {
-                mainHandler.removeCallbacks(watchdogRunnable)
+                clearAllWatchdogs()
+                abandonAudioFocus()
                 runCatching { recognizer.cancel() }
                 runCatching { recognizer.setRecognitionListener(null) }
                 runCatching { recognizer.destroy() }
@@ -249,7 +370,8 @@ class AndroidSpeechRecognizerEngine(
         fun destroy() {
             if (!destroyed.compareAndSet(false, true)) return
             runOnMain {
-                mainHandler.removeCallbacks(watchdogRunnable)
+                clearAllWatchdogs()
+                abandonAudioFocus()
                 runCatching { recognizer.setRecognitionListener(null) }
                 runCatching { recognizer.destroy() }
             }
@@ -269,6 +391,7 @@ class AndroidSpeechRecognizerEngine(
     }
 
     private companion object {
+        const val START_READY_TIMEOUT_MS = 5_000L
         const val STOP_RESULT_TIMEOUT_MS = 10_000L
     }
 }

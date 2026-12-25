@@ -15,6 +15,10 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -38,27 +42,43 @@ data class RemoteAsrRequest(
     val prompt: String = "",
 )
 
-class RemoteAsrClient(private val httpClient: HttpClient) {
+class RemoteAsrClient(
+    private val httpClient: HttpClient,
+    private val requestTimeoutMs: Long = DEFAULT_REQUEST_TIMEOUT_MS,
+) {
     private val json = Json {
         encodeDefaults = true
         ignoreUnknownKeys = true
     }
 
-    suspend fun transcribe(request: RemoteAsrRequest): Result<String> = try {
-        when (request.engineType) {
-            VoiceEngineType.SYSTEM_SPEECH_RECOGNIZER -> Result.failure(
+    suspend fun transcribe(request: RemoteAsrRequest): Result<String> {
+        if (request.engineType == VoiceEngineType.SYSTEM_SPEECH_RECOGNIZER) {
+            return Result.failure(
                 IllegalArgumentException(
                     "SYSTEM_SPEECH_RECOGNIZER 仅支持系统本地语音识别，不支持远程 ASR 转写",
                 ),
             )
-
-            VoiceEngineType.REMOTE_OPENAI_WHISPER -> Result.success(transcribeWithOpenAiWhisper(request))
-            VoiceEngineType.REMOTE_GEMINI_AUDIO -> Result.success(transcribeWithGeminiAudio(request))
         }
-    } catch (ce: CancellationException) {
-        throw ce
-    } catch (t: Throwable) {
-        Result.failure(t)
+        return try {
+            val text = withContext(Dispatchers.IO) {
+                withTimeout(requestTimeoutMs.coerceAtLeast(100L)) {
+                    when (request.engineType) {
+                        VoiceEngineType.REMOTE_OPENAI_WHISPER -> transcribeWithOpenAiWhisper(request)
+                        VoiceEngineType.REMOTE_GEMINI_AUDIO -> transcribeWithGeminiAudio(request)
+                        VoiceEngineType.SYSTEM_SPEECH_RECOGNIZER -> error("Unreachable")
+                    }
+                }
+            }
+            Result.success(text)
+        } catch (timeout: TimeoutCancellationException) {
+            Result.failure(
+                IllegalStateException("远程语音转写请求超时（弱网或服务无响应），请检查网络后重试", timeout),
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
     }
 
     private suspend fun transcribeWithOpenAiWhisper(request: RemoteAsrRequest): String {
@@ -190,6 +210,7 @@ class RemoteAsrClient(private val httpClient: HttpClient) {
     }
 
     companion object {
+        const val DEFAULT_REQUEST_TIMEOUT_MS = 30_000L
         private const val DEFAULT_GEMINI_TRANSCRIPTION_PROMPT =
             "请准确转写以下音频中的语音内容，只输出转写后的文本，不要添加任何额外解释。"
     }

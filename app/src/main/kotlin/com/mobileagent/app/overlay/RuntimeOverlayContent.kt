@@ -5,7 +5,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.platform.LocalDensity
+import com.mobileagent.app.voice.VoiceGesturePolicy
+import com.mobileagent.app.voice.VoiceReleaseOutcome
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -561,6 +563,7 @@ private fun QuickInputOverlay(
                     voiceState = voice,
                     onStart = onStartVoiceInput,
                     onStop = onStopVoiceInput,
+                    onCancel = onCancelVoiceInput,
                 )
                 Spacer(modifier = Modifier.width(4.dp))
                 FilledIconButton(
@@ -579,13 +582,23 @@ private fun HoldToTalkMicButton(
     voiceState: VoiceState,
     onStart: () -> Unit,
     onStop: () -> Unit,
+    onCancel: () -> Unit,
 ) {
     var pressed by remember { mutableStateOf(false) }
+    var inCancelZone by remember { mutableStateOf(false) }
     val currentOnStart by rememberUpdatedState(onStart)
     val currentOnStop by rememberUpdatedState(onStop)
+    val currentOnCancel by rememberUpdatedState(onCancel)
+    val cancelSlideUpPx = with(LocalDensity.current) {
+        VoiceGesturePolicy.CANCEL_SLIDE_UP_THRESHOLD_DP.dp.toPx()
+    }
     val capturing = voiceState.isActiveCapture()
     val active = pressed || capturing
-    val label = if (pressed) "松开结束" else "按住说话"
+    val label = when {
+        pressed && inCancelZone -> "松开取消"
+        pressed -> "松开结束"
+        else -> "按住说话"
+    }
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
@@ -594,22 +607,61 @@ private fun HoldToTalkMicButton(
                 .clip(CircleShape)
                 .background(
                     when {
+                        pressed && inCancelZone -> MaterialTheme.colorScheme.error
                         pressed -> MaterialTheme.colorScheme.tertiary
                         capturing -> MaterialTheme.colorScheme.tertiaryContainer
                         else -> MaterialTheme.colorScheme.surfaceVariant
                     },
                 )
-                .pointerInput(Unit) {
+                .pointerInput(cancelSlideUpPx) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         down.consume()
+                        val downTimeMs = System.currentTimeMillis()
                         pressed = true
+                        inCancelZone = false
                         currentOnStart()
+                        var cancelBySwipe = false
+                        var gestureCancelled = false
                         try {
-                            waitForUpOrCancellation()
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null) {
+                                    gestureCancelled = true
+                                    break
+                                }
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                if (change.isConsumed) {
+                                    gestureCancelled = true
+                                    break
+                                }
+                                val dy = change.position.y - down.position.y
+                                cancelBySwipe = VoiceGesturePolicy.isInSwipeCancelZone(dy, cancelSlideUpPx)
+                                inCancelZone = cancelBySwipe
+                            }
+                        } catch (_: Throwable) {
+                            gestureCancelled = true
                         } finally {
+                            val durationMs = (System.currentTimeMillis() - downTimeMs).coerceAtLeast(0L)
                             pressed = false
-                            currentOnStop()
+                            inCancelZone = false
+                            when (
+                                VoiceGesturePolicy.resolveReleaseOutcome(
+                                    holdDurationMs = durationMs,
+                                    inSwipeCancelZone = cancelBySwipe,
+                                    gestureCancelled = gestureCancelled,
+                                )
+                            ) {
+                                VoiceReleaseOutcome.COMPLETE -> currentOnStop()
+                                VoiceReleaseOutcome.CANCEL_BY_SWIPE,
+                                VoiceReleaseOutcome.CANCEL_BY_SYSTEM,
+                                VoiceReleaseOutcome.TOO_SHORT,
+                                -> currentOnCancel()
+                            }
                         }
                     }
                 },
@@ -618,20 +670,20 @@ private fun HoldToTalkMicButton(
             Icon(
                 imageVector = Icons.Default.Mic,
                 contentDescription = label,
-                tint = if (pressed) {
-                    MaterialTheme.colorScheme.onTertiary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
+                tint = when {
+                    pressed && inCancelZone -> MaterialTheme.colorScheme.onError
+                    pressed -> MaterialTheme.colorScheme.onTertiary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
             )
         }
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (active) {
-                MaterialTheme.colorScheme.tertiary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
+            color = when {
+                pressed && inCancelZone -> MaterialTheme.colorScheme.error
+                active -> MaterialTheme.colorScheme.tertiary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
             },
             maxLines = 1,
         )
