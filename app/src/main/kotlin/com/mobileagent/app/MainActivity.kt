@@ -5,6 +5,13 @@ import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmarks
@@ -12,15 +19,25 @@ import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.outlined.Bookmarks
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Extension
+import androidx.compose.material.icons.outlined.TouchApp
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.unit.dp
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -55,6 +72,7 @@ class MainActivity : ComponentActivity() {
             AgentForegroundService.enableFloatingBall(this)
         }
         enableEdgeToEdge()
+        window.decorView.isForceDarkAllowed = false
         setContent {
             MobileAgentTheme {
                 MobileAgentAppRoot()
@@ -67,12 +85,57 @@ private enum class TopDestination(
     val route: String,
     val label: String,
     val icon: ImageVector,
+    val unselectedIcon: ImageVector,
 ) {
-    CHAT("chat", "对话", Icons.Default.ChatBubble),
-    MCP("mcp", "MCP", Icons.Default.Extension),
-    MEMORY("memory", "记忆", Icons.Default.Bookmarks),
-    MODELS("models", "模型", Icons.Default.Tune),
-    AUTOMATION("automation", "操屏", Icons.Default.TouchApp),
+    CHAT("chat", "对话", Icons.Default.ChatBubble, Icons.Outlined.ChatBubbleOutline),
+    MCP("mcp", "MCP", Icons.Default.Extension, Icons.Outlined.Extension),
+    MEMORY("memory", "记忆", Icons.Default.Bookmarks, Icons.Outlined.Bookmarks),
+    MODELS("models", "模型", Icons.Default.Tune, Icons.Outlined.Tune),
+    AUTOMATION("automation", "操屏", Icons.Default.TouchApp, Icons.Outlined.TouchApp),
+}
+
+@Composable
+private fun AppBottomBar(
+    currentRoute: String?,
+    onNavigate: (TopDestination) -> Unit,
+) {
+    Column {
+        HorizontalDivider(
+            thickness = 0.5.dp,
+            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+        )
+        NavigationBar(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+            tonalElevation = 0.dp,
+        ) {
+            TopDestination.entries.forEach { dest ->
+                val selected = currentRoute == dest.route
+                NavigationBarItem(
+                    selected = selected,
+                    onClick = { onNavigate(dest) },
+                    icon = {
+                        Icon(
+                            imageVector = if (selected) dest.icon else dest.unselectedIcon,
+                            contentDescription = dest.label,
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = dest.label,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        )
+                    },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        selectedTextColor = MaterialTheme.colorScheme.primary,
+                        indicatorColor = MaterialTheme.colorScheme.primaryContainer,
+                        unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    ),
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -89,33 +152,36 @@ private fun MobileAgentAppRoot() {
     val automationViewModel: AutomationViewModel = koinViewModel()
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        // 顶部 insets 交给各页面自己的 TopAppBar 处理，避免嵌套 Scaffold 叠加两次状态栏高度
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
             if (showBottomBar) {
-                NavigationBar {
-                    TopDestination.entries.forEach { dest ->
-                        NavigationBarItem(
-                            selected = currentRoute == dest.route,
-                            onClick = {
-                                if (currentRoute != dest.route) {
-                                    navController.navigate(dest.route) {
-                                        popUpTo(TopDestination.CHAT.route) { saveState = true }
-                                        launchSingleTop = true
-                                        restoreState = true
-                                    }
-                                }
-                            },
-                            icon = { Icon(dest.icon, contentDescription = dest.label) },
-                            label = { Text(dest.label) },
-                        )
-                    }
-                }
+                AppBottomBar(
+                    currentRoute = currentRoute,
+                    onNavigate = { dest ->
+                        if (currentRoute != dest.route) {
+                            navController.navigate(dest.route) {
+                                popUpTo(TopDestination.CHAT.route) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        }
+                    },
+                )
             }
         },
     ) { innerPadding ->
         NavHost(
             navController = navController,
             startDestination = TopDestination.CHAT.route,
-            modifier = Modifier.padding(innerPadding),
+            modifier = Modifier
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding),
+            enterTransition = { fadeIn(tween(220)) + scaleIn(tween(220), initialScale = 0.985f) },
+            exitTransition = { fadeOut(tween(150)) },
+            popEnterTransition = { fadeIn(tween(220)) },
+            popExitTransition = { fadeOut(tween(150)) },
         ) {
             composable(TopDestination.CHAT.route) {
                 ChatScreen(

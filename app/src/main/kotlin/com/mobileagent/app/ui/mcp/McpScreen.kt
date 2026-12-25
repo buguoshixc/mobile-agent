@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.NetworkCheck
@@ -78,6 +79,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobileagent.app.ui.theme.AppEmptyStateCard
+import com.mobileagent.app.ui.theme.AppFabShape
+import com.mobileagent.app.ui.theme.appCardBorder
+import com.mobileagent.app.ui.theme.appCardColors
+import com.mobileagent.app.ui.theme.appSegmentedButtonColors
+import com.mobileagent.app.ui.theme.appTintedCardBorder
+import com.mobileagent.app.ui.theme.appTopAppBarColors
 import com.mobileagent.app.ui.models.parseHeadersLines
 import com.mobileagent.core.model.McpAuthType
 import com.mobileagent.core.model.McpConnectionTestResult
@@ -132,7 +140,10 @@ fun McpScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
-            TopAppBar(title = { Text("双向 MCP 管理") })
+            TopAppBar(
+                title = { Text("双向 MCP 管理") },
+                colors = appTopAppBarColors(),
+            )
         },
         floatingActionButton = {
             if (selectedTab == McpTab.REMOTE_CLIENT) {
@@ -143,6 +154,9 @@ fun McpScreen(
                         editingHeaders = ""
                         showEditor = true
                     },
+                    shape = AppFabShape,
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "添加远程 MCP Server")
                 }
@@ -163,6 +177,7 @@ fun McpScreen(
                         SegmentedButton(
                             selected = selectedTab == tab,
                             onClick = { selectedTab = tab },
+                            colors = appSegmentedButtonColors(),
                             shape = SegmentedButtonDefaults.itemShape(
                                 index = index,
                                 count = McpTab.entries.size,
@@ -176,10 +191,17 @@ fun McpScreen(
             if (selectedTab == McpTab.REMOTE_CLIENT) {
                 if (servers.isEmpty()) {
                     item(key = "empty-remote") {
-                        Text(
-                            text = "尚未配置远程 MCP Server。点击右下角 + 添加支持 Streamable HTTP 或 Legacy HTTP+SSE 的远程工具服务。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        AppEmptyStateCard(
+                            icon = Icons.Default.Extension,
+                            title = "尚未配置远程 MCP Server",
+                            description = "支持 Streamable HTTP 或 Legacy HTTP+SSE 协议，接入后 Agent 可直接调用外部工具服务。",
+                            actionLabel = "添加远程 MCP Server",
+                            onAction = {
+                                editingServer = null
+                                editingBearer = ""
+                                editingHeaders = ""
+                                showEditor = true
+                            },
                         )
                     }
                 }
@@ -288,16 +310,21 @@ private fun PhoneMcpServerControlCard(
 
     Card(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = if (status.isRunning) {
-                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
-            } else {
-                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
-            },
-        ),
+        colors = if (status.isRunning) {
+            CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+            )
+        } else {
+            appCardColors()
+        },
+        border = if (status.isRunning) {
+            appTintedCardBorder(MaterialTheme.colorScheme.secondary)
+        } else {
+            appCardBorder()
+        },
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -475,9 +502,9 @@ private fun PhoneMcpAuthAndClientConfigCard(
     val displayIp = status.lanIp ?: "192.168.1.100"
     val displayPort = if (status.isRunning) status.port else config.port
 
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -566,8 +593,8 @@ private fun PhoneMcpAuthAndClientConfigCard(
 @Composable
 private fun ExposedPhoneToolsCard(tools: List<ToolDefinition>) {
     var expanded by remember { mutableStateOf(false) }
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(14.dp)) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
+        Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -642,9 +669,9 @@ private fun McpServerCard(
 ) {
     var expandTools by remember(server.id) { mutableStateOf(false) }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {

@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -31,6 +32,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -80,6 +82,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobileagent.app.ui.theme.appCardBorder
+import com.mobileagent.app.ui.theme.appCardColors
+import com.mobileagent.app.ui.theme.appTintedCardBorder
+import com.mobileagent.app.ui.theme.appTopAppBarColors
 import com.mobileagent.app.rom.KeepAliveChecklistStep
 import com.mobileagent.app.rom.RomFamily
 import com.mobileagent.app.rom.RomIntentTarget
@@ -136,6 +142,7 @@ fun AutomationScreen(
         topBar = {
             TopAppBar(
                 title = { Text("权限体检与保活引导") },
+                colors = appTopAppBarColors(),
                 actions = {
                     IconButton(onClick = { viewModel.refreshStatus() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "刷新体检状态")
@@ -275,6 +282,7 @@ fun AutomationScreen(
 private fun HealthOverviewCard(uiState: AutomationUiState) {
     val allRequiredReady = uiState.requiredReadyCount == uiState.requiredTotalCount
     val progress = uiState.requiredReadyCount.toFloat() / uiState.requiredTotalCount.toFloat()
+    val accent = if (allRequiredReady) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(
@@ -284,24 +292,30 @@ private fun HealthOverviewCard(uiState: AutomationUiState) {
                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
             },
         ),
+        border = appTintedCardBorder(accent),
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Icon(
-                    imageVector = if (allRequiredReady) Icons.Default.CheckCircle else Icons.Default.HealthAndSafety,
-                    contentDescription = null,
-                    tint = if (allRequiredReady) {
-                        MaterialTheme.colorScheme.secondary
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    },
-                )
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(accent.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (allRequiredReady) Icons.Default.CheckCircle else Icons.Default.HealthAndSafety,
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = if (allRequiredReady) "核心权限已就绪" else "建议完成核心权限体检",
@@ -337,9 +351,9 @@ private fun OverlayAndFloatingBallCard(
     onOpenOverlaySettings: () -> Unit,
     onToggleFloatingBall: (Boolean) -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -419,9 +433,9 @@ private fun RomKeepAliveGuideCard(
             romListState.animateScrollToItem(targetIndex)
         }
     }
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
@@ -551,9 +565,9 @@ private fun TraceCacheManagementCard(
     onCleanup: () -> Unit,
     onClearAll: () -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
@@ -610,9 +624,9 @@ private fun PermissionStatusCard(
     actionLabel: String,
     onAction: () -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -664,9 +678,9 @@ private fun ShizukuBackendCard(
     onSelectDisplayMode: (ExecutionDisplayMode) -> Unit,
 ) {
     val ready = uiState.shizukuBinderAlive && uiState.shizukuPermissionGranted
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -803,9 +817,9 @@ private fun ScreenDiagnosticCard(
     onTest: () -> Unit,
 ) {
     val previewScrollState = rememberScrollState()
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
@@ -907,9 +921,9 @@ private fun ScreenDiagnosticCard(
 
 @Composable
 private fun DeviceToolsCard(tools: List<ToolDefinition>) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(

@@ -1,6 +1,8 @@
 package com.mobileagent.app.ui.models
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -16,6 +18,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -25,12 +29,15 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -61,11 +68,18 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobileagent.app.ui.theme.AppEmptyStateCard
+import com.mobileagent.app.ui.theme.AppFabShape
+import com.mobileagent.app.ui.theme.appCardBorder
+import com.mobileagent.app.ui.theme.appCardColors
+import com.mobileagent.app.ui.theme.appTintedCardBorder
+import com.mobileagent.app.ui.theme.appTopAppBarColors
 import com.mobileagent.core.model.ConnectionTestResult
 import com.mobileagent.core.model.ModelPreset
 import com.mobileagent.core.model.ModelPresetCatalog
@@ -107,7 +121,10 @@ fun ModelsScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
-            TopAppBar(title = { Text("模型配置与路由") })
+            TopAppBar(
+                title = { Text("模型配置与路由") },
+                colors = appTopAppBarColors(),
+            )
         },
         floatingActionButton = {
             FloatingActionButton(
@@ -119,6 +136,9 @@ fun ModelsScreen(
                     viewModel.clearDraftTestResult()
                     showEditor = true
                 },
+                shape = AppFabShape,
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
             ) {
                 Icon(Icons.Default.Add, contentDescription = "添加模型")
             }
@@ -139,16 +159,36 @@ fun ModelsScreen(
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)),
+                    border = appTintedCardBorder(MaterialTheme.colorScheme.primary),
                 ) {
                     Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = "双模型路由策略",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Tune,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            Text(
+                                text = "双模型路由策略",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
                         Text(
                             text = "默认规划模型 (Planner)：${planner?.let { "${it.name} (${it.modelId})" } ?: "未配置"}",
                             style = MaterialTheme.typography.bodySmall,
@@ -156,6 +196,7 @@ fun ModelsScreen(
                         Text(
                             text = "可选视觉模型 (Vision)：${vision?.let { "${it.name} (${it.modelId})" } ?: "未独立设置（默认复用规划模型）"}",
                             style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                 }
@@ -183,19 +224,37 @@ fun ModelsScreen(
                 }
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
-                    ),
+                    colors = appCardColors(),
+                    border = appCardBorder(),
                 ) {
                     Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Text(
-                            text = "语音识别引擎 (VoiceInputEngine)",
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.secondaryContainer),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Mic,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.secondary,
+                                )
+                            }
+                            Text(
+                                text = "语音识别引擎 (VoiceInputEngine)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
                         Text(
                             text = "当前引擎：${voiceEngineType.displayName()}",
                             style = MaterialTheme.typography.bodySmall,
@@ -233,10 +292,10 @@ fun ModelsScreen(
 
             if (profiles.isEmpty()) {
                 item(key = "empty-models-hint") {
-                    Text(
-                        text = "尚未配置模型：点选上方任意预设模板粘贴 API Key 即可快速上手，或点击右下角 + 自定义配置。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    AppEmptyStateCard(
+                        icon = Icons.Default.AutoAwesome,
+                        title = "尚未配置模型",
+                        description = "点选上方任意预设模板粘贴 API Key 即可快速上手，或点击右下角 + 自定义配置。",
                     )
                 }
             }
@@ -336,12 +395,19 @@ private fun PresetQuickAddCard(
 
     Card(
         modifier = Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-        ),
+        colors = appCardColors(),
+        border = appCardBorder(),
     ) {
+        val presetChipColors = AssistChipDefaults.assistChipColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.7f),
+            labelColor = MaterialTheme.colorScheme.onSurface,
+        )
+        val presetChipBorder = AssistChipDefaults.assistChipBorder(
+            enabled = true,
+            borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f),
+        )
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(
@@ -379,6 +445,9 @@ private fun PresetQuickAddCard(
                     AssistChip(
                         onClick = { onSelectPreset(preset) },
                         label = { Text(preset.displayName) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = presetChipColors,
+                        border = presetChipBorder,
                     )
                 }
             }
@@ -430,6 +499,9 @@ private fun PresetQuickAddCard(
                     AssistChip(
                         onClick = { onSelectPreset(preset) },
                         label = { Text(preset.displayName) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = presetChipColors,
+                        border = presetChipBorder,
                     )
                 }
             }
@@ -478,9 +550,9 @@ private fun ModelProfileCard(
         ModelPresetCatalog.isGuiSpecialistModel(profile)
     }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {

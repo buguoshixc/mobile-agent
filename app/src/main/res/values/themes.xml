@@ -1,5 +1,10 @@
 <resources>
-    <style name="Theme.MobileAgent" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.MobileAgent" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+        <item name="android:colorAccent">@color/brand_primary</item>
+        <!-- App 自带完整深色配色，禁止系统（如 Flyme）再强制反色 -->
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
     <style name="Theme.MobileAgent.Translucent" parent="android:Theme.Translucent.NoTitleBar">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>

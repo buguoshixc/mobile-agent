@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
@@ -76,6 +77,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobileagent.app.ui.theme.AppEmptyStateCard
+import com.mobileagent.app.ui.theme.AppFabShape
+import com.mobileagent.app.ui.theme.appCardBorder
+import com.mobileagent.app.ui.theme.appCardColors
+import com.mobileagent.app.ui.theme.appSegmentedButtonColors
+import com.mobileagent.app.ui.theme.appTopAppBarColors
 import com.mobileagent.core.model.InstalledAppInfo
 import com.mobileagent.core.model.MemoryEntry
 import com.mobileagent.core.model.SkillDefinition
@@ -158,7 +165,10 @@ fun MemoryScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
-            TopAppBar(title = { Text("Skills 技能包与记忆") })
+            TopAppBar(
+                title = { Text("Skills 技能包与记忆") },
+                colors = appTopAppBarColors(),
+            )
         },
         floatingActionButton = {
             FloatingActionButton(
@@ -172,6 +182,9 @@ fun MemoryScreen(
                         showHintEditor = true
                     }
                 },
+                shape = AppFabShape,
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
             ) {
                 Icon(
                     Icons.Default.Add,
@@ -194,6 +207,7 @@ fun MemoryScreen(
                         SegmentedButton(
                             selected = selectedTab == tab,
                             onClick = { selectedTab = tab },
+                            colors = appSegmentedButtonColors(),
                             shape = SegmentedButtonDefaults.itemShape(
                                 index = index,
                                 count = MemoryTab.entries.size,
@@ -230,10 +244,15 @@ fun MemoryScreen(
 
                 if (skills.isEmpty()) {
                     item(key = "skills-empty") {
-                        Text(
-                            text = "尚未创建 Skills 技能包。点击右下角 + 创建结构化技能，或在「轨迹回放」页将成功任务一键固化为确定性快捷宏（支持 JSON / Markdown 导入导出共享）。",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        AppEmptyStateCard(
+                            icon = Icons.Default.AutoAwesome,
+                            title = "尚未创建 Skills 技能包",
+                            description = "可手动创建结构化技能，或在「轨迹回放」页将成功任务一键固化为确定性快捷宏（支持 JSON / Markdown 导入导出）。",
+                            actionLabel = "新建 Skill",
+                            onAction = {
+                                editingSkill = null
+                                showSkillEditor = true
+                            },
                         )
                     }
                 }
@@ -414,9 +433,9 @@ private fun SkillsImportExportCard(
     onExportAllJson: () -> Unit,
     onExportAllMarkdown: () -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
@@ -429,32 +448,65 @@ private fun SkillsImportExportCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                AssistChip(
-                    onClick = onImportPaste,
-                    label = { Text("粘贴导入") },
-                    leadingIcon = { Icon(Icons.Default.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                )
-                AssistChip(
-                    onClick = onImportFile,
-                    label = { Text("文件导入") },
-                    leadingIcon = { Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                )
-                AssistChip(
-                    onClick = onExportAllJson,
-                    enabled = skillCount > 0,
-                    label = { Text("导出 JSON") },
-                    leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                )
-                AssistChip(
-                    onClick = onExportAllMarkdown,
-                    enabled = skillCount > 0,
-                    label = { Text("导出 Markdown") },
-                    leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val buttonShape = RoundedCornerShape(12.dp)
+                val buttonPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onImportPaste,
+                        shape = buttonShape,
+                        border = appCardBorder(),
+                        contentPadding = buttonPadding,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.FileUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("粘贴导入", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onImportFile,
+                        shape = buttonShape,
+                        border = appCardBorder(),
+                        contentPadding = buttonPadding,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("文件导入", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onExportAllJson,
+                        enabled = skillCount > 0,
+                        shape = buttonShape,
+                        border = appCardBorder(),
+                        contentPadding = buttonPadding,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("导出 JSON", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    OutlinedButton(
+                        onClick = onExportAllMarkdown,
+                        enabled = skillCount > 0,
+                        shape = buttonShape,
+                        border = appCardBorder(),
+                        contentPadding = buttonPadding,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("导出 MD", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
             }
         }
     }
@@ -471,9 +523,9 @@ private fun SkillCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -780,9 +832,9 @@ private fun GlobalPreferencesCard(
     onDeleteExtra: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Card(modifier = modifier.fillMaxWidth()) {
+    Card(modifier = modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -932,9 +984,9 @@ private fun AppHintCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {

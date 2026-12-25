@@ -89,6 +89,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobileagent.app.ui.theme.appCardBorder
+import com.mobileagent.app.ui.theme.appCardColors
+import com.mobileagent.app.ui.theme.appTintedCardBorder
+import com.mobileagent.app.ui.theme.appTopAppBarColors
 import com.mobileagent.core.model.AgentState
 import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
@@ -164,6 +168,7 @@ fun TraceInspectorScreen(
     Scaffold(
         topBar = {
             TopAppBar(
+                colors = appTopAppBarColors(),
                 title = {
                     Text(
                         text = "轨迹回放",
@@ -471,9 +476,10 @@ private fun RunSummaryCard(
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)),
+        border = appTintedCardBorder(MaterialTheme.colorScheme.primary),
     ) {
         Column(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
@@ -644,8 +650,8 @@ private fun StepTraceCard(
     }
     val durationFraction = (step.durationMs.toFloat() / maxStepDurationMs.toFloat()).coerceIn(0f, 1f)
 
-    Card(modifier = Modifier.fillMaxWidth()) {
-        Column(modifier = Modifier.padding(14.dp)) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
+        Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
