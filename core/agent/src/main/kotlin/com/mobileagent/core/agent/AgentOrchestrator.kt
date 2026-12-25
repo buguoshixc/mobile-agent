@@ -1,8 +1,12 @@
 package com.mobileagent.core.agent
 
+import com.mobileagent.core.agent.device.DeviceAutomationGateway
+import com.mobileagent.core.agent.device.DeviceToolNames
+import com.mobileagent.core.agent.device.foregroundAppLabel
 import com.mobileagent.core.llm.LlmGateway
 import com.mobileagent.core.model.AgentState
 import com.mobileagent.core.model.ApprovalRequest
+import com.mobileagent.core.model.ContentPart
 import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
 import com.mobileagent.core.model.ExecutionStepType
@@ -12,10 +16,17 @@ import com.mobileagent.core.model.LlmResponse
 import com.mobileagent.core.model.LlmStreamEvent
 import com.mobileagent.core.model.MemoryEntry
 import com.mobileagent.core.model.MemoryScope
+import com.mobileagent.core.model.MessageRole
 import com.mobileagent.core.model.ModelRoutingConfig
 import com.mobileagent.core.model.SafetyDecision
+import com.mobileagent.core.model.ScreenState
+import com.mobileagent.core.model.TakeoverRequest
+import com.mobileagent.core.model.TakeoverTriggerType
 import com.mobileagent.core.model.TokenUsage
+import com.mobileagent.core.model.ToolCall
 import com.mobileagent.core.model.ToolCallRequest
+import com.mobileagent.core.model.ToolSource
+import com.mobileagent.core.safety.GuiSafetyContext
 import com.mobileagent.core.safety.SafetyGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -26,7 +37,9 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import java.util.UUID
 
@@ -35,6 +48,8 @@ data class AgentRunConfig(
     val systemPromptOverride: String? = null,
     val activeMcpServerIds: Set<String>? = null,
     val memories: List<MemoryEntry> = emptyList(),
+    val maxRetainedImageSteps: Int = 2,
+    val stuckThreshold: Int = 3,
 )
 
 sealed interface AgentRunEvent {
@@ -58,11 +73,25 @@ sealed interface AgentRunEvent {
         val request: ApprovalRequest,
     ) : AgentRunEvent
 
+    data class TakeoverRequested(
+        val request: TakeoverRequest,
+    ) : AgentRunEvent
+
     data class RunFinished(
         val run: ExecutionRun,
         val finalAnswer: String?,
     ) : AgentRunEvent
 }
+
+private val mutatingGuiToolNames = setOf(
+    DeviceToolNames.OPEN_APP,
+    DeviceToolNames.CLICK_NODE,
+    DeviceToolNames.CLICK_POINT,
+    DeviceToolNames.LONG_PRESS,
+    DeviceToolNames.INPUT_TEXT,
+    DeviceToolNames.SWIPE,
+    DeviceToolNames.NAVIGATE,
+)
 
 class AgentOrchestrator(
     private val llmGateway: LlmGateway,
@@ -80,10 +109,14 @@ class AgentOrchestrator(
         approvalHandler: ApprovalHandler,
         config: AgentRunConfig = AgentRunConfig(),
         onCancelled: (suspend (ExecutionRun) -> Unit)? = null,
+        takeoverHandler: HumanTakeoverHandler? = null,
+        pauseController: RunPauseController? = null,
+        deviceGateway: DeviceAutomationGateway? = null,
     ): Flow<AgentRunEvent> = flow {
         val startedAt = System.currentTimeMillis()
         var totalUsage = TokenUsage()
         var stepIndex = 0
+        val stuckDetector = StuckDetector(config.stuckThreshold)
 
         fun buildRun(status: AgentState, errorMessage: String? = null, finishedAt: Long? = null): ExecutionRun =
             ExecutionRun(
@@ -104,6 +137,161 @@ class AgentOrchestrator(
             add(LlmMessage.system(systemPrompt))
             addAll(history)
             add(userMessage)
+        }
+
+        val emitEvent: suspend (AgentRunEvent) -> Unit = { event -> emit(event) }
+        var lastAppendedSomKey: String? = null
+
+        fun appendSomObservation(
+            screen: ScreenState?,
+            force: Boolean = false,
+            textOverride: String? = null,
+        ) {
+            if (screen == null) return
+            val base64 = screen.somImageBase64?.takeIf { it.isNotBlank() } ?: return
+            val imageKey = "${screen.screenSignature}|${base64.length}|${base64.hashCode()}"
+            if (!force && imageKey == lastAppendedSomKey) return
+            lastAppendedSomKey = imageKey
+            val text = textOverride
+                ?: "[SoM 视觉截图观测] 当前应用: ${screen.foregroundApp?.packageName ?: "unknown"}。编号角标与 UI 树 node_id 一致，坐标空间为归一化 [0, 1000]。"
+            workingMessages.add(
+                LlmMessage.user(
+                    text = text,
+                    images = listOf(
+                        ContentPart.Image(
+                            mimeType = screen.somImageMimeType ?: "image/jpeg",
+                            base64Data = base64,
+                        ),
+                    ),
+                ),
+            )
+        }
+
+        suspend fun awaitPauseIfNeeded() {
+            pauseController?.awaitIfPaused(
+                onPaused = {
+                    emitEvent(
+                        AgentRunEvent.StateChanged(
+                            runId = runId,
+                            state = AgentState.PAUSED,
+                            statusMessage = "任务已暂停，点击继续恢复",
+                        ),
+                    )
+                },
+                onResumed = {
+                    emitEvent(
+                        AgentRunEvent.StateChanged(
+                            runId = runId,
+                            state = AgentState.PLANNING,
+                            statusMessage = "任务已恢复，继续规划...",
+                        ),
+                    )
+                },
+            )
+        }
+
+        suspend fun performHumanTakeover(
+            reason: String,
+            triggerType: TakeoverTriggerType,
+            takeoverStepIndex: Int,
+            toolCall: ToolCall,
+            argsJson: String,
+            latestScreen: ScreenState?,
+        ): Boolean {
+            val foregroundPackage = latestScreen?.foregroundApp?.packageName
+            val request = TakeoverRequest(
+                id = UUID.randomUUID().toString(),
+                runId = runId,
+                stepIndex = takeoverStepIndex,
+                reason = reason,
+                triggerType = triggerType,
+                foregroundPackage = foregroundPackage,
+            )
+            emitEvent(
+                AgentRunEvent.StateChanged(
+                    runId = runId,
+                    state = AgentState.WAITING_HUMAN_TAKEOVER,
+                    statusMessage = request.reason,
+                ),
+            )
+            emitEvent(AgentRunEvent.TakeoverRequested(request))
+
+            val waitingPayload = json.encodeToString(
+                JsonObject.serializer(),
+                buildJsonObject {
+                    put("status", "human_takeover_required")
+                    put("reason", reason)
+                    put("triggerType", triggerType.name)
+                },
+            )
+            val takeoverStep = ExecutionStep(
+                id = UUID.randomUUID().toString(),
+                runId = runId,
+                stepIndex = takeoverStepIndex,
+                stepType = ExecutionStepType.HUMAN_TAKEOVER,
+                foregroundPackage = foregroundPackage,
+                uiTreeSnapshot = latestScreen?.compactTreeText,
+                screenshotPath = latestScreen?.screenshotPath,
+                toolName = toolCall.name,
+                toolArgsJson = argsJson,
+                toolResultJson = waitingPayload,
+                thoughtText = reason,
+                safetyDecision = SafetyDecision.HUMAN_TAKEOVER,
+            )
+            emitEvent(AgentRunEvent.StepRecorded(takeoverStep))
+
+            if (takeoverHandler != null) {
+                val response = takeoverHandler.requestTakeover(request)
+                if (!response.resumed) {
+                    throw CancellationException("用户在人工接管阶段取消了任务")
+                }
+                val recapturedScreen = deviceGateway?.captureScreen(
+                    includeVisual = false,
+                    runId = runId,
+                    stepIndex = takeoverStepIndex,
+                )
+                stuckDetector.reset()
+                val screen = recapturedScreen ?: latestScreen
+                val resumedPayload = json.encodeToString(
+                    JsonObject.serializer(),
+                    buildJsonObject {
+                        put("status", "resumed_after_human_takeover")
+                        put("tool", toolCall.name)
+                        put("userNote", response.userNote ?: "")
+                        put("foregroundApp", foregroundAppLabel(screen?.foregroundApp))
+                        put("foregroundPackage", screen?.foregroundApp?.packageName ?: "")
+                        put("screenWidth", screen?.width ?: 0)
+                        put("screenHeight", screen?.height ?: 0)
+                        put("compactTree", screen?.compactTreeText ?: "")
+                        put("nodeCount", screen?.compactNodes?.size ?: 0)
+                        put("screenSignature", screen?.screenSignature ?: "")
+                        put("screenshotPath", screen?.screenshotPath ?: "")
+                        put("isSecureScreen", screen?.isSecureScreen ?: false)
+                        put("coordinateSpace", "[0, 1000]")
+                    },
+                )
+                workingMessages.removeAll { message ->
+                    message.role == MessageRole.TOOL && message.toolCallId == toolCall.id
+                }
+                workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, resumedPayload))
+                if (recapturedScreen?.hasSomImage == true) {
+                    appendSomObservation(recapturedScreen, force = true)
+                }
+                emitEvent(
+                    AgentRunEvent.StateChanged(
+                        runId = runId,
+                        state = AgentState.PLANNING,
+                        statusMessage = "人工接管已完成，已重采屏幕，继续规划...",
+                    ),
+                )
+                return true
+            }
+
+            workingMessages.removeAll { message ->
+                message.role == MessageRole.TOOL && message.toolCallId == toolCall.id
+            }
+            workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, waitingPayload))
+            return false
         }
 
         try {
@@ -130,17 +318,24 @@ class AgentOrchestrator(
                     return@flow
                 }
 
+                awaitPauseIfNeeded()
+
                 val availableTools = toolRegistry.listDefinitions(config.activeMcpServerIds)
                 emit(AgentRunEvent.StateChanged(runId, AgentState.PLANNING, "第 ${stepIndex + 1} 步：模型思考与规划中..."))
 
+                val trimmedMessages = ContextImageTrimmer.trimImages(
+                    messages = workingMessages.toList(),
+                    maxRetainedImageMessages = config.maxRetainedImageSteps,
+                )
                 val llmStart = System.currentTimeMillis()
                 var completedResponse: LlmResponse? = null
 
                 llmGateway.stream(
                     routing = routing,
                     request = LlmRequest(
-                        messages = workingMessages.toList(),
+                        messages = trimmedMessages,
                         tools = availableTools,
+                        preferVision = trimmedMessages.any { it.hasImages },
                     ),
                 ).collect { streamEvent ->
                     currentCoroutineContext().ensureActive()
@@ -204,11 +399,27 @@ class AgentOrchestrator(
 
                 workingMessages.add(LlmMessage.assistant(response.text, response.toolCalls))
 
-                for (toolCall in response.toolCalls) {
+                val appendSkippedAfterTakeover: (Int) -> Unit = { currentIdx ->
+                    val skippedPayload = json.encodeToString(
+                        JsonObject.serializer(),
+                        buildJsonObject {
+                            put("status", "skipped_after_human_takeover")
+                            put("reason", "屏幕状态已因人工接管更新，请基于最新屏幕重新规划")
+                        },
+                    )
+                    for (remainingIdx in (currentIdx + 1) until response.toolCalls.size) {
+                        val skipped = response.toolCalls[remainingIdx]
+                        workingMessages.add(LlmMessage.toolResult(skipped.id, skipped.name, skippedPayload))
+                    }
+                }
+
+                toolLoop@ for ((toolIdx, toolCall) in response.toolCalls.withIndex()) {
                     currentCoroutineContext().ensureActive()
                     if (stepIndex >= config.maxSteps) {
                         break
                     }
+
+                    awaitPauseIfNeeded()
 
                     val argsJson = json.encodeToString(JsonObject.serializer(), toolCall.arguments)
                     val agentTool = toolRegistry.getTool(toolCall.name)
@@ -232,108 +443,123 @@ class AgentOrchestrator(
                         emit(AgentRunEvent.StepRecorded(missingStep))
                         workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, missingContent))
                         stepIndex++
-                        continue
+                        continue@toolLoop
+                    }
+
+                    val isDeviceTool = agentTool.definition.source == ToolSource.DEVICE
+                    val latestScreen = if (isDeviceTool) deviceGateway?.getLatestScreenState() else null
+                    val guiContext = if (isDeviceTool) {
+                        val nodeId = toolCall.arguments.intArgOrNull("node_id")
+                        val pointX = toolCall.arguments.intArgOrNull("x")
+                        val pointY = toolCall.arguments.intArgOrNull("y")
+                        val targetNode = when {
+                            nodeId != null -> deviceGateway?.resolveNodeById(nodeId)
+                            pointX != null && pointY != null ->
+                                deviceGateway?.resolveNodeAtNormalizedPoint(pointX, pointY)
+                            else -> null
+                        }
+                        GuiSafetyContext(
+                            screenState = latestScreen,
+                            targetNode = targetNode,
+                            inputText = toolCall.arguments.stringArgOrNull("text"),
+                            isSecureScreen = latestScreen?.isSecureScreen ?: false,
+                        )
+                    } else {
+                        null
                     }
 
                     val evaluation = safetyGuard.evaluate(
                         tool = agentTool.definition,
                         request = ToolCallRequest(toolCall.id, toolCall.name, toolCall.arguments),
+                        guiContext = guiContext,
                     )
 
-                    val effectiveDecision: SafetyDecision = when (evaluation.decision) {
-                        SafetyDecision.CONFIRM_REQUIRED -> {
-                            val approvalReq = ApprovalRequest(
-                                id = UUID.randomUUID().toString(),
-                                runId = runId,
-                                stepIndex = stepIndex,
-                                toolName = toolCall.name,
-                                arguments = toolCall.arguments,
-                                riskHint = evaluation.effectiveRisk,
-                                reason = evaluation.reason,
-                                serverId = agentTool.definition.serverId,
-                            )
-                            emit(
-                                AgentRunEvent.StateChanged(
-                                    runId = runId,
-                                    state = AgentState.WAITING_APPROVAL,
-                                    statusMessage = "等待人工确认高危工具：${toolCall.name}",
-                                ),
-                            )
-                            emit(AgentRunEvent.ApprovalRequested(approvalReq))
-
-                            val approvalStart = System.currentTimeMillis()
-                            val approvalResp = approvalHandler.requestApproval(approvalReq)
-                            val approvalDuration = (System.currentTimeMillis() - approvalStart).coerceAtLeast(1)
-
-                            if (!approvalResp.approved) {
-                                val denyReason = approvalResp.reason?.takeIf { it.isNotBlank() } ?: "用户拒绝了该高危操作"
-                                val denialPayload = json.encodeToString(
-                                    JsonObject.serializer(),
-                                    buildJsonObject {
-                                        put("status", "denied_by_user")
-                                        put("tool", toolCall.name)
-                                        put("reason", denyReason)
-                                    },
-                                )
-                                val deniedStep = ExecutionStep(
-                                    id = UUID.randomUUID().toString(),
-                                    runId = runId,
-                                    stepIndex = stepIndex,
-                                    stepType = ExecutionStepType.APPROVAL,
-                                    toolName = toolCall.name,
-                                    toolArgsJson = argsJson,
-                                    toolResultJson = denialPayload,
-                                    thoughtText = "用户拒绝执行：${evaluation.reason}",
-                                    safetyDecision = SafetyDecision.DENIED,
-                                    durationMs = approvalDuration,
-                                )
-                                emit(AgentRunEvent.StepRecorded(deniedStep))
-                                workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, denialPayload))
-                                stepIndex++
-                                continue
-                            }
-                            SafetyDecision.APPROVED
+                    if (evaluation.decision == SafetyDecision.HUMAN_TAKEOVER) {
+                        val resumed = performHumanTakeover(
+                            reason = evaluation.reason,
+                            triggerType = evaluation.takeoverTriggerType ?: TakeoverTriggerType.MODEL_REQUESTED,
+                            takeoverStepIndex = stepIndex,
+                            toolCall = toolCall,
+                            argsJson = argsJson,
+                            latestScreen = latestScreen,
+                        )
+                        stepIndex++
+                        if (resumed) {
+                            appendSkippedAfterTakeover(toolIdx)
+                            break@toolLoop
                         }
+                        continue@toolLoop
+                    }
 
-                        SafetyDecision.HUMAN_TAKEOVER -> {
-                            val takeoverPayload = json.encodeToString(
+                    var effectiveDecision = SafetyDecision.SAFE
+                    if (evaluation.decision == SafetyDecision.CONFIRM_REQUIRED) {
+                        val approvalReq = ApprovalRequest(
+                            id = UUID.randomUUID().toString(),
+                            runId = runId,
+                            stepIndex = stepIndex,
+                            toolName = toolCall.name,
+                            arguments = toolCall.arguments,
+                            riskHint = evaluation.effectiveRisk,
+                            reason = evaluation.reason,
+                            serverId = agentTool.definition.serverId,
+                        )
+                        emit(
+                            AgentRunEvent.StateChanged(
+                                runId = runId,
+                                state = AgentState.WAITING_APPROVAL,
+                                statusMessage = "等待人工确认高危工具：${toolCall.name}",
+                            ),
+                        )
+                        emit(AgentRunEvent.ApprovalRequested(approvalReq))
+
+                        val approvalStart = System.currentTimeMillis()
+                        val approvalResp = approvalHandler.requestApproval(approvalReq)
+                        val approvalDuration = (System.currentTimeMillis() - approvalStart).coerceAtLeast(1)
+
+                        if (!approvalResp.approved) {
+                            val denyReason = approvalResp.reason?.takeIf { it.isNotBlank() } ?: "用户拒绝了该高危操作"
+                            val denialPayload = json.encodeToString(
                                 JsonObject.serializer(),
                                 buildJsonObject {
-                                    put("status", "human_takeover_required")
-                                    put("reason", evaluation.reason)
+                                    put("status", "denied_by_user")
+                                    put("tool", toolCall.name)
+                                    put("reason", denyReason)
                                 },
                             )
-                            emit(
-                                AgentRunEvent.StateChanged(
-                                    runId = runId,
-                                    state = AgentState.WAITING_HUMAN_TAKEOVER,
-                                    statusMessage = evaluation.reason,
-                                ),
-                            )
-                            val takeoverStep = ExecutionStep(
+                            val deniedStep = ExecutionStep(
                                 id = UUID.randomUUID().toString(),
                                 runId = runId,
                                 stepIndex = stepIndex,
-                                stepType = ExecutionStepType.HUMAN_TAKEOVER,
+                                stepType = ExecutionStepType.APPROVAL,
+                                foregroundPackage = latestScreen?.foregroundApp?.packageName,
+                                uiTreeSnapshot = latestScreen?.compactTreeText,
+                                screenshotPath = latestScreen?.screenshotPath,
                                 toolName = toolCall.name,
                                 toolArgsJson = argsJson,
-                                toolResultJson = takeoverPayload,
-                                safetyDecision = SafetyDecision.HUMAN_TAKEOVER,
+                                toolResultJson = denialPayload,
+                                thoughtText = "用户拒绝执行：${evaluation.reason}",
+                                safetyDecision = SafetyDecision.DENIED,
+                                durationMs = approvalDuration,
                             )
-                            emit(AgentRunEvent.StepRecorded(takeoverStep))
-                            workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, takeoverPayload))
+                            emit(AgentRunEvent.StepRecorded(deniedStep))
+                            workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, denialPayload))
                             stepIndex++
-                            continue
+                            continue@toolLoop
                         }
-
-                        else -> SafetyDecision.SAFE
+                        effectiveDecision = SafetyDecision.APPROVED
                     }
+
+                    awaitPauseIfNeeded()
 
                     emit(
                         AgentRunEvent.StateChanged(
                             runId = runId,
-                            state = AgentState.EXECUTING_TOOL,
-                            statusMessage = "正在调用工具：${toolCall.name}",
+                            state = if (isDeviceTool) AgentState.EXECUTING_GUI else AgentState.EXECUTING_TOOL,
+                            statusMessage = if (isDeviceTool) {
+                                "正在执行设备操作：${toolCall.name}"
+                            } else {
+                                "正在调用工具：${toolCall.name}"
+                            },
                         ),
                     )
                     val toolStart = System.currentTimeMillis()
@@ -351,11 +577,15 @@ class AgentOrchestrator(
                     }
                     val toolDuration = (System.currentTimeMillis() - toolStart).coerceAtLeast(1)
 
+                    val postScreen = if (isDeviceTool) deviceGateway?.getLatestScreenState() else null
                     val step = ExecutionStep(
                         id = UUID.randomUUID().toString(),
                         runId = runId,
                         stepIndex = stepIndex,
                         stepType = ExecutionStepType.TOOL_CALL,
+                        foregroundPackage = postScreen?.foregroundApp?.packageName,
+                        uiTreeSnapshot = postScreen?.compactTreeText,
+                        screenshotPath = postScreen?.screenshotPath,
                         toolName = toolCall.name,
                         toolArgsJson = argsJson,
                         toolResultJson = result.content,
@@ -364,15 +594,106 @@ class AgentOrchestrator(
                         durationMs = toolDuration,
                     )
                     emit(AgentRunEvent.StepRecorded(step))
-                    workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, result.content))
-                    stepIndex++
+
+                    if (isDeviceTool) {
+                        if (postScreen?.isSecureScreen == true) {
+                            stepIndex++
+                            val resumed = performHumanTakeover(
+                                reason = "当前界面受 FLAG_SECURE 保护，需人工接管完成操作",
+                                triggerType = TakeoverTriggerType.SECURE_SCREEN,
+                                takeoverStepIndex = stepIndex,
+                                toolCall = toolCall,
+                                argsJson = argsJson,
+                                latestScreen = postScreen,
+                            )
+                            stepIndex++
+                            if (resumed) {
+                                appendSkippedAfterTakeover(toolIdx)
+                                break@toolLoop
+                            }
+                            continue@toolLoop
+                        }
+
+                        workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, result.content))
+
+                        if (postScreen?.hasSomImage == true) {
+                            appendSomObservation(
+                                screen = postScreen,
+                                force = toolCall.name == DeviceToolNames.GET_SCREEN,
+                            )
+                        }
+
+                        if (toolCall.name in mutatingGuiToolNames) {
+                            val signature = postScreen?.screenSignature.orEmpty()
+                            if (signature.isNotBlank()) {
+                                when (
+                                    stuckDetector.recordPostActionSignature(
+                                        signature = signature,
+                                        alreadyVisual = postScreen?.hasSomImage == true,
+                                    )
+                                ) {
+                                    StuckEscalation.UPGRADE_TO_SOM -> {
+                                        val somScreen = deviceGateway?.captureScreen(
+                                            includeVisual = true,
+                                            forceVisual = true,
+                                            runId = runId,
+                                            stepIndex = stepIndex,
+                                        )
+                                        if (somScreen != null) {
+                                            if (somScreen.isSecureScreen) {
+                                                stepIndex++
+                                                val resumed = performHumanTakeover(
+                                                    reason = "当前界面受 FLAG_SECURE 保护，需人工接管完成操作",
+                                                    triggerType = TakeoverTriggerType.SECURE_SCREEN,
+                                                    takeoverStepIndex = stepIndex,
+                                                    toolCall = toolCall,
+                                                    argsJson = argsJson,
+                                                    latestScreen = somScreen,
+                                                )
+                                                stepIndex++
+                                                if (resumed) {
+                                                    appendSkippedAfterTakeover(toolIdx)
+                                                    break@toolLoop
+                                                }
+                                                continue@toolLoop
+                                            }
+                                            appendSomObservation(
+                                                screen = somScreen,
+                                                force = true,
+                                                textOverride = "[SoM 视觉截图观测] 当前应用: ${somScreen.foregroundApp?.packageName ?: "unknown"}。连续 ${config.stuckThreshold} 次操作后屏幕仍未发生变化，已自动采集 Set-of-Mark 标注截图辅助视觉定位。编号角标与 UI 树 node_id 一致，坐标空间为归一化 [0, 1000]。",
+                                            )
+                                        }
+                                    }
+
+                                    StuckEscalation.INJECT_RECOVERY_HINT -> {
+                                        workingMessages.add(
+                                            LlmMessage.user(
+                                                "系统观察提示：当前屏幕在连续 ${config.stuckThreshold} 次操作后仍未发生变化。请尝试调用 device.navigate(action=\"back\") 返回上一页、使用 device.swipe 滚动页面、切换其他执行路径，或调用 device.request_human_takeover 请求人工接管；请勿继续重复相同的无效操作。",
+                                            ),
+                                        )
+                                    }
+
+                                    StuckEscalation.NONE -> Unit
+                                }
+                            }
+                        }
+                        stepIndex++
+                    } else {
+                        workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, result.content))
+                        stepIndex++
+                    }
                 }
             }
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
+                val cancellationMessage = if (ce.message == "用户在人工接管阶段取消了任务") {
+                    ce.message ?: "任务已被用户停止"
+                } else {
+                    "任务已被用户停止"
+                }
                 val cancelledRun = buildRun(
                     status = AgentState.CANCELLED,
-                    errorMessage = "任务已被用户停止",
+                    errorMessage = cancellationMessage,
                     finishedAt = System.currentTimeMillis(),
                 )
                 onCancelled?.invoke(cancelledRun)
@@ -407,9 +728,12 @@ class AgentOrchestrator(
             """
             你是运行在 Android 手机端侧的个人智能助手（Mobile Agent）。
             请严格遵循以下执行原则：
-            1. 工具优先策略：如果已连接的远程 MCP 工具（命名空间 mcp.<serverId>.<toolName>）能够直接查询信息或完成任务，必须优先调用 MCP 工具。
-            2. 安全协作：当高危工具调用被用户拒绝时，尊重用户的决定，不得绕过安全确认重复强制执行，应向用户说明情况或提供替代方案。
-            3. 高效收敛：在收集到足够信息后，直接给出清晰、简洁、准确的最终回答。
+            1. 工具优先策略（Tool/MCP First）：如果已连接的远程 MCP 工具（命名空间 mcp.<serverId>.<toolName>）能够直接查询信息或完成任务，必须优先调用 mcp.* 工具。
+            2. 操屏兜底策略（GUI Automation Fallback）：仅当没有对应 MCP 能力且任务必须操作手机端 App 时，才使用 device.* 操屏工具；先通过 device.get_screen / device.list_apps 理解当前界面，再执行点击、输入、滑动等操作。
+            3. 归一化坐标规则：device.click_point、device.long_press、device.swipe 使用 [0, 1000] 归一化坐标空间（左上角为 (0, 0)，右下角为 (1000, 1000)）。
+            4. SoM 视觉定位规则：优先使用 UI 树中的 device.click_node(node_id=...) 点击目标；收到 Set-of-Mark（SoM）编号标注截图时，编号角标与 UI 树 node_id 一致，应优先按 node_id 操作，仅当目标不在任何标注框内时再使用 device.click_point(x, y) 归一化坐标。
+            5. 安全与人工接管协作：支付、下单、发送、删除等高风险操作需要用户审批；遇到 FLAG_SECURE 安全界面、密码框、验证码/OTP、指纹/面容验证时系统会自动暂停等待人工接管，不得尝试绕过或重复执行；需要用户手动操作时调用 device.request_human_takeover 并提供清晰原因。高危工具调用被用户拒绝时，尊重用户决定，不得绕过安全确认重复强制执行，应向用户说明情况或提供替代方案；人工接管完成后基于重采屏幕状态继续规划。
+            6. 卡死恢复与高效收敛：若系统提示屏幕连续多次未变化，应尝试使用 device.navigate(action="back") 返回、device.swipe 滚动、切换操作路径或调用 device.request_human_takeover，不要重复相同的无效动作；收集到足够信息后，直接给出清晰、简洁、准确的最终回答。
             """.trimIndent(),
         )
 
@@ -436,3 +760,9 @@ class AgentOrchestrator(
         return sb.toString().trim()
     }
 }
+
+private fun JsonObject.intArgOrNull(name: String): Int? =
+    (this[name] as? JsonPrimitive)?.contentOrNull?.trim()?.toIntOrNull()
+
+private fun JsonObject.stringArgOrNull(name: String): String? =
+    (this[name] as? JsonPrimitive)?.contentOrNull

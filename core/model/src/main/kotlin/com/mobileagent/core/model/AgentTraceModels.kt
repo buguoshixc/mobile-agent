@@ -52,6 +52,31 @@ data class ApprovalResponse(
 )
 
 @Serializable
+enum class TakeoverTriggerType {
+    SECURE_SCREEN,
+    PASSWORD_INPUT,
+    CAPTCHA_OR_OTP,
+    MODEL_REQUESTED,
+}
+
+@Serializable
+data class TakeoverRequest(
+    val id: String,
+    val runId: String,
+    val stepIndex: Int,
+    val reason: String,
+    val triggerType: TakeoverTriggerType = TakeoverTriggerType.MODEL_REQUESTED,
+    val foregroundPackage: String? = null,
+)
+
+@Serializable
+data class TakeoverResponse(
+    val requestId: String,
+    val resumed: Boolean,
+    val userNote: String? = null,
+)
+
+@Serializable
 enum class ExecutionStepType {
     PLANNING,
     LLM_RESPONSE,

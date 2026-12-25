@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">Mobile Agent</string>
+    <string name="accessibility_service_label">Mobile Agent 操屏助手</string>
+    <string name="accessibility_service_description">用于读取屏幕界面结构、执行模拟点击/滑动/输入操作及按需截图。仅在主动运行任务时生效，遇到安全页面、密码框或验证码时自动暂停并交由人工接管。</string>
 </resources>

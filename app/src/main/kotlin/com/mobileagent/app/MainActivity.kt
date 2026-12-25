@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -24,6 +25,8 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.mobileagent.app.ui.automation.AutomationScreen
+import com.mobileagent.app.ui.automation.AutomationViewModel
 import com.mobileagent.app.ui.chat.ChatScreen
 import com.mobileagent.app.ui.chat.ChatViewModel
 import com.mobileagent.app.ui.mcp.McpScreen
@@ -56,6 +59,7 @@ private enum class TopDestination(
     CHAT("chat", "对话", Icons.Default.ChatBubble),
     MCP("mcp", "MCP", Icons.Default.Extension),
     MODELS("models", "模型", Icons.Default.Tune),
+    AUTOMATION("automation", "操屏", Icons.Default.TouchApp),
 }
 
 @Composable
@@ -68,6 +72,7 @@ private fun MobileAgentAppRoot() {
     val chatViewModel: ChatViewModel = koinViewModel()
     val modelsViewModel: ModelsViewModel = koinViewModel()
     val mcpViewModel: McpViewModel = koinViewModel()
+    val automationViewModel: AutomationViewModel = koinViewModel()
 
     Scaffold(
         bottomBar = {
@@ -116,6 +121,9 @@ private fun MobileAgentAppRoot() {
             }
             composable(TopDestination.MODELS.route) {
                 ModelsScreen(viewModel = modelsViewModel)
+            }
+            composable(TopDestination.AUTOMATION.route) {
+                AutomationScreen(viewModel = automationViewModel)
             }
             composable(
                 route = "trace/{runId}",

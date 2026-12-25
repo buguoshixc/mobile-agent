@@ -1,7 +1,9 @@
 package com.mobileagent.app.ui.trace
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -10,7 +12,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +43,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -49,6 +55,7 @@ import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
 import com.mobileagent.core.model.SafetyDecision
 import kotlinx.coroutines.launch
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -227,6 +234,14 @@ private fun StepTraceCard(step: ExecutionStep) {
 
             if (expanded) {
                 Spacer(modifier = Modifier.height(10.dp))
+                step.foregroundPackage?.takeIf { it.isNotBlank() }?.let { pkg ->
+                    Text(
+                        text = "前台应用：$pkg",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
                 step.thoughtText?.takeIf { it.isNotBlank() }?.let { thought ->
                     TraceBlock(label = "思考 / 说明", content = thought)
                 }
@@ -238,7 +253,98 @@ private fun StepTraceCard(step: ExecutionStep) {
                     Spacer(modifier = Modifier.height(6.dp))
                     TraceBlock(label = "工具出参 / 结果", content = result, monospace = true)
                 }
+                SomScreenshotPreview(screenshotPath = step.screenshotPath)
+                step.uiTreeSnapshot?.takeIf { it.isNotBlank() }?.let { tree ->
+                    Spacer(modifier = Modifier.height(6.dp))
+                    CollapsibleTraceBlock(
+                        label = "UI 树快照（${tree.length} 字符）",
+                        content = tree,
+                    )
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun SomScreenshotPreview(screenshotPath: String?) {
+    val bitmap = remember(screenshotPath) {
+        screenshotPath?.takeIf { it.isNotBlank() }?.let { path ->
+            val file = File(path)
+            if (file.exists()) {
+                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+            } else {
+                null
+            }
+        }
+    }
+    if (bitmap != null) {
+        Spacer(modifier = Modifier.height(6.dp))
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = "SoM 标注截图",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Image(
+                bitmap = bitmap,
+                contentDescription = "SoM 标注截图预览",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .background(
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                        RoundedCornerShape(8.dp),
+                    ),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CollapsibleTraceBlock(
+    label: String,
+    content: String,
+) {
+    var expanded by remember(label, content) { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded }
+                .padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                contentDescription = if (expanded) "收起 UI 树快照" else "展开 UI 树快照",
+                modifier = Modifier.size(18.dp),
+            )
+        }
+        if (expanded) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = content,
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                        RoundedCornerShape(8.dp),
+                    )
+                    .padding(8.dp),
+            )
         }
     }
 }

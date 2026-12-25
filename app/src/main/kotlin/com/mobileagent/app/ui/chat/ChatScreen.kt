@@ -25,6 +25,8 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Forum
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material.icons.filled.Warning
@@ -65,6 +67,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ChatMessage
 import com.mobileagent.core.model.MessageRole
+import com.mobileagent.core.model.TakeoverRequest
+import com.mobileagent.core.model.TakeoverTriggerType
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
@@ -84,6 +88,7 @@ fun ChatScreen(
     val runState by viewModel.runUiState.collectAsStateWithLifecycle()
     val profiles by viewModel.modelProfiles.collectAsStateWithLifecycle()
     val pendingApproval by viewModel.pendingApproval.collectAsStateWithLifecycle()
+    val pendingTakeover by viewModel.pendingTakeover.collectAsStateWithLifecycle()
 
     var inputText by remember { mutableStateOf("") }
     var showSessionMenu by remember { mutableStateOf(false) }
@@ -246,6 +251,7 @@ fun ChatScreen(
                 item(key = "live-run-card") {
                     LiveRunCard(
                         runState = runState,
+                        onTogglePause = { viewModel.togglePause() },
                         onStop = { viewModel.stopCurrentRun() },
                         onOpenTrace = {
                             runState.activeRunId?.let(onOpenTrace)
@@ -307,6 +313,14 @@ fun ChatScreen(
             onDeny = { reason -> viewModel.respondApproval(approved = false, reason = reason) },
         )
     }
+
+    pendingTakeover?.let { req ->
+        HumanTakeoverDialog(
+            request = req,
+            onResume = { note -> viewModel.respondTakeover(resumed = true, userNote = note) },
+            onCancel = { viewModel.respondTakeover(resumed = false) },
+        )
+    }
 }
 
 @Composable
@@ -322,13 +336,13 @@ private fun EmptyChatPlaceholder(
     ) {
         Column(modifier = Modifier.padding(20.dp)) {
             Text(
-                text = "Mobile Agent · Milestone 1",
+                text = "Mobile Agent · Milestone 2",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "端侧 ReAct 编排引擎 + 远程 MCP 工具闭环已就绪。支持多供应商大模型（OpenAI / Gemini / Anthropic）、流式输出、高危工具弹窗审批与完整轨迹回放。",
+                text = "GUI 操屏 + 悬浮窗 + 安全接管闭环已就绪。支持无障碍 / Shizuku 双后端跨 App 操屏、精简 UI 树与 SoM 视觉感知、悬浮状态条（暂停 / 急停）、高危操作确认与人工接管恢复。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -393,6 +407,7 @@ private fun ChatMessageBubble(
 @Composable
 private fun LiveRunCard(
     runState: ChatRunUiState,
+    onTogglePause: () -> Unit,
     onStop: () -> Unit,
     onOpenTrace: () -> Unit,
 ) {
@@ -412,7 +427,7 @@ private fun LiveRunCard(
                 Spacer(modifier = Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${runState.agentState.name} · 已执行 ${runState.liveSteps.size} 步",
+                        text = "${runState.agentState.name}${if (runState.isPaused) " · 已暂停" else ""} · 已执行 ${runState.liveSteps.size} 步",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
                     )
@@ -420,6 +435,24 @@ private fun LiveRunCard(
                         text = runState.statusMessage,
                         style = MaterialTheme.typography.bodySmall,
                     )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = onTogglePause) {
+                    Icon(
+                        imageVector = if (runState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(if (runState.isPaused) "继续" else "暂停")
                 }
                 TextButton(onClick = onOpenTrace) {
                     Text("轨迹")
@@ -545,6 +578,98 @@ private fun HighRiskApprovalDialog(
         dismissButton = {
             OutlinedButton(onClick = { onDeny(denyReason.takeIf { it.isNotBlank() }) }) {
                 Text("拒绝")
+            }
+        },
+    )
+}
+
+@Composable
+private fun HumanTakeoverDialog(
+    request: TakeoverRequest,
+    onResume: (String?) -> Unit,
+    onCancel: () -> Unit,
+) {
+    var note by remember(request.id) { mutableStateOf("") }
+    val triggerLabel = remember(request.triggerType) {
+        when (request.triggerType) {
+            TakeoverTriggerType.SECURE_SCREEN -> "FLAG_SECURE 安全页面"
+            TakeoverTriggerType.PASSWORD_INPUT -> "密码输入"
+            TakeoverTriggerType.CAPTCHA_OR_OTP -> "验证码/生物识别"
+            TakeoverTriggerType.MODEL_REQUESTED -> "模型请求人工协助"
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { /* 必须显式选择继续或取消任务 */ },
+        icon = {
+            Icon(
+                Icons.Default.Warning,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.tertiary,
+            )
+        },
+        title = {
+            Text(text = "需要人工接管")
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Text(
+                        text = "触发类型：$triggerLabel",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    )
+                }
+                Text(
+                    text = "接管原因：${request.reason}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                request.foregroundPackage?.takeIf { it.isNotBlank() }?.let { pkg ->
+                    Text(
+                        text = "当前前台应用：$pkg",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Text(
+                    text = "悬浮窗保持非阻断模式，请直接在当前页面完成登录、验证或安全操作，完成后点击下方按钮继续执行。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text("给模型的补充说明（可选）") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onResume(note.takeIf { it.isNotBlank() }) },
+            ) {
+                Text("我已完成，继续")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(
+                onClick = onCancel,
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error,
+                ),
+            ) {
+                Text("取消任务")
             }
         },
     )

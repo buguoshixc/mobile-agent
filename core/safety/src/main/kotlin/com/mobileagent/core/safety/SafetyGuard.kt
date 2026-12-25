@@ -1,15 +1,20 @@
 package com.mobileagent.core.safety
 
 import com.mobileagent.core.model.SafetyDecision
+import com.mobileagent.core.model.TakeoverTriggerType
 import com.mobileagent.core.model.ToolCallRequest
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolRiskHint
 import com.mobileagent.core.model.ToolRiskOverride
+import com.mobileagent.core.model.ToolSource
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 data class SafetyEvaluation(
     val decision: SafetyDecision,
     val effectiveRisk: ToolRiskHint,
     val reason: String,
+    val takeoverTriggerType: TakeoverTriggerType? = null,
 )
 
 class SafetyGuard(
@@ -18,13 +23,30 @@ class SafetyGuard(
     fun evaluate(
         tool: ToolDefinition,
         request: ToolCallRequest,
+        guiContext: GuiSafetyContext? = null,
     ): SafetyEvaluation {
         if (tool.riskHint == ToolRiskHint.HUMAN_TAKEOVER) {
+            val modelReason = (request.arguments["reason"] as? JsonPrimitive)
+                ?.contentOrNull
+                ?.takeIf { it.isNotBlank() }
             return SafetyEvaluation(
                 decision = SafetyDecision.HUMAN_TAKEOVER,
                 effectiveRisk = ToolRiskHint.HUMAN_TAKEOVER,
-                reason = "该工具需要人工接管完成操作",
+                reason = modelReason ?: "该工具需要人工接管完成操作",
+                takeoverTriggerType = TakeoverTriggerType.MODEL_REQUESTED,
             )
+        }
+
+        if (tool.source == ToolSource.DEVICE) {
+            val detected = HumanTakeoverDetector.detect(tool.name, request.arguments, guiContext)
+            if (detected != null) {
+                return SafetyEvaluation(
+                    decision = SafetyDecision.HUMAN_TAKEOVER,
+                    effectiveRisk = ToolRiskHint.HUMAN_TAKEOVER,
+                    reason = detected.reason,
+                    takeoverTriggerType = detected.triggerType,
+                )
+            }
         }
 
         when (tool.riskOverride) {
@@ -45,6 +67,17 @@ class SafetyGuard(
             }
 
             ToolRiskOverride.AUTO -> Unit
+        }
+
+        if (tool.source == ToolSource.DEVICE && tool.name in interactiveDeviceTools) {
+            val guiKeywordHit = detectGuiHighRiskAction(guiContext, request.arguments)
+            if (guiKeywordHit != null) {
+                return SafetyEvaluation(
+                    decision = SafetyDecision.CONFIRM_REQUIRED,
+                    effectiveRisk = ToolRiskHint.DESTRUCTIVE,
+                    reason = guiKeywordHit,
+                )
+            }
         }
 
         return when (tool.riskHint) {
@@ -93,5 +126,51 @@ class SafetyGuard(
                 reason = "该工具需要人工接管",
             )
         }
+    }
+
+    private fun detectGuiHighRiskAction(
+        guiContext: GuiSafetyContext?,
+        arguments: kotlinx.serialization.json.JsonObject,
+    ): String? {
+        val targetNode = guiContext?.targetNode
+        val label = targetNode?.label.orEmpty()
+        if (label.isNotBlank()) {
+            val matched = HighRiskKeywordDetector.findMatchedKeyword(label)
+            if (matched != null) {
+                return "目标元素「$label」命中高危关键词「$matched」，需人工审批确认"
+            }
+        }
+
+        val viewId = targetNode?.viewId.orEmpty()
+        if (viewId.isNotBlank()) {
+            val matched = HighRiskKeywordDetector.findMatchedKeyword(viewId)
+            if (matched != null) {
+                return "目标元素标识「$viewId」命中高危关键词「$matched」，需人工审批确认"
+            }
+        }
+
+        val inputText = guiContext?.inputText.orEmpty()
+        if (inputText.isNotBlank()) {
+            val matched = HighRiskKeywordDetector.findMatchedKeyword(inputText)
+            if (matched != null) {
+                return "输入文本命中高危关键词「$matched」，需人工审批确认"
+            }
+        }
+
+        val argsText = arguments.toString()
+        val matchedInArgs = HighRiskKeywordDetector.findMatchedKeyword(argsText)
+        if (matchedInArgs != null) {
+            return "操作参数命中高危关键词「$matchedInArgs」，需人工审批确认"
+        }
+        return null
+    }
+
+    private companion object {
+        val interactiveDeviceTools = setOf(
+            "device.click_node",
+            "device.click_point",
+            "device.long_press",
+            "device.input_text",
+        )
     }
 }
