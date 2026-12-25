@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -409,6 +410,13 @@ private fun RomKeepAliveGuideCard(
     onLaunchStepTargets: (KeepAliveChecklistStep) -> Unit,
 ) {
     val guide = uiState.selectedRomGuide
+    val romListState = rememberLazyListState()
+    LaunchedEffect(uiState.selectedRomFamily) {
+        val targetIndex = RomFamily.entries.indexOf(uiState.selectedRomFamily)
+        if (targetIndex >= 0) {
+            romListState.animateScrollToItem(targetIndex)
+        }
+    }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -437,7 +445,10 @@ private fun RomKeepAliveGuideCard(
                 }
             }
 
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            LazyRow(
+                state = romListState,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 items(RomFamily.entries) { family ->
                     FilterChip(
                         selected = uiState.selectedRomFamily == family,
@@ -799,7 +810,7 @@ private fun ScreenDiagnosticCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    text = "屏幕尺寸：${diagnostic.screenWidth} × ${diagnostic.screenHeight} · 精简节点：${diagnostic.nodeCount} 个",
+                    text = "屏幕尺寸：${diagnostic.screenWidth} × ${diagnostic.screenHeight} · 精简节点：${diagnostic.nodeCount} 个 · 耗时：${diagnostic.captureDurationMs} ms",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -877,17 +888,24 @@ private fun DeviceToolsCard(tools: List<ToolDefinition>) {
                         .padding(10.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Text(
                             text = tool.name,
                             fontFamily = FontFamily.Monospace,
                             style = MaterialTheme.typography.labelMedium,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                         Text(
                             text = tool.riskHint.name,
                             style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false,
                             color = when (tool.riskHint) {
                                 ToolRiskHint.READ_ONLY -> MaterialTheme.colorScheme.secondary
                                 ToolRiskHint.MUTATING -> MaterialTheme.colorScheme.primary

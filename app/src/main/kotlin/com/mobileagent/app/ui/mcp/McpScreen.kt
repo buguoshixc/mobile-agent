@@ -243,30 +243,37 @@ private fun McpServerCard(
                 )
             }
 
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                AssistChip(
-                    onClick = onTest,
-                    enabled = !isBusy,
-                    label = { Text("连接测试") },
-                    leadingIcon = {
-                        if (isBusy) {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(16.dp))
-                        }
-                    },
-                )
-                AssistChip(
-                    onClick = onRefreshTools,
-                    enabled = !isBusy,
-                    label = { Text("刷新工具 (${tools.size})") },
-                    leadingIcon = {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    },
-                )
+                FlowRow(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    AssistChip(
+                        onClick = onTest,
+                        enabled = !isBusy,
+                        label = { Text("连接测试") },
+                        leadingIcon = {
+                            if (isBusy) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                            }
+                        },
+                    )
+                    AssistChip(
+                        onClick = onRefreshTools,
+                        enabled = !isBusy,
+                        label = { Text("刷新工具 (${tools.size})") },
+                        leadingIcon = {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        },
+                    )
+                }
                 IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Default.Edit, contentDescription = "编辑", modifier = Modifier.size(18.dp))
                 }

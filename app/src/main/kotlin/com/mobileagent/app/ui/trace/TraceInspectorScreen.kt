@@ -156,7 +156,13 @@ fun TraceInspectorScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("轨迹回放 (Trace Inspector)") },
+                title = {
+                    Text(
+                        text = "轨迹回放",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")

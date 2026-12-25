@@ -125,7 +125,7 @@ fun MemoryScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 88.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "global-preferences") {
@@ -146,7 +146,10 @@ fun MemoryScreen(
             }
 
             item(key = "app-hints-header") {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(
+                    modifier = Modifier.padding(end = 68.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
                         text = "按包名 App 提示词（按需注入）",
                         style = MaterialTheme.typography.titleMedium,
