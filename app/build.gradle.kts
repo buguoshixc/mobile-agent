@@ -42,8 +42,8 @@ android {
         applicationId = "com.mobileagent.app"
         minSdk = 30
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.2.0"
+        versionCode = 7
+        versionName = "0.2.1"
     }
 
     if (hasReleaseSigning) {
