@@ -1,0 +1,163 @@
+package com.mobileagent.core.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface SessionDao {
+    @Query("SELECT * FROM sessions ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<SessionEntity>>
+
+    @Query("SELECT * FROM sessions WHERE id = :id")
+    suspend fun getById(id: String): SessionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: SessionEntity)
+
+    @Query("UPDATE sessions SET title = :title, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateTitle(id: String, title: String, updatedAt: Long)
+
+    @Query("UPDATE sessions SET updatedAt = :updatedAt WHERE id = :id")
+    suspend fun touch(id: String, updatedAt: Long)
+
+    @Query("DELETE FROM sessions WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface MessageDao {
+    @Query("SELECT * FROM messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
+    fun observeBySession(sessionId: String): Flow<List<MessageEntity>>
+
+    @Query("SELECT * FROM messages WHERE sessionId = :sessionId ORDER BY timestamp ASC")
+    suspend fun getBySession(sessionId: String): List<MessageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: MessageEntity)
+
+    @Query("DELETE FROM messages WHERE sessionId = :sessionId")
+    suspend fun deleteBySession(sessionId: String)
+}
+
+@Dao
+interface ExecutionRunDao {
+    @Query("SELECT * FROM execution_runs WHERE sessionId = :sessionId ORDER BY startedAt DESC")
+    fun observeBySession(sessionId: String): Flow<List<ExecutionRunEntity>>
+
+    @Query("SELECT * FROM execution_runs WHERE id = :runId")
+    fun observeById(runId: String): Flow<ExecutionRunEntity?>
+
+    @Query("SELECT * FROM execution_runs WHERE id = :runId")
+    suspend fun getById(runId: String): ExecutionRunEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: ExecutionRunEntity)
+}
+
+@Dao
+interface ExecutionStepDao {
+    @Query("SELECT * FROM execution_steps WHERE runId = :runId ORDER BY stepIndex ASC, timestamp ASC")
+    fun observeByRun(runId: String): Flow<List<ExecutionStepEntity>>
+
+    @Query("SELECT * FROM execution_steps WHERE runId = :runId ORDER BY stepIndex ASC, timestamp ASC")
+    suspend fun getByRun(runId: String): List<ExecutionStepEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: ExecutionStepEntity)
+}
+
+@Dao
+interface McpServerDao {
+    @Query("SELECT * FROM mcp_servers ORDER BY createdAt ASC")
+    fun observeAll(): Flow<List<McpServerEntity>>
+
+    @Query("SELECT * FROM mcp_servers ORDER BY createdAt ASC")
+    suspend fun getAll(): List<McpServerEntity>
+
+    @Query("SELECT * FROM mcp_servers WHERE id = :id")
+    suspend fun getById(id: String): McpServerEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: McpServerEntity)
+
+    @Query("UPDATE mcp_servers SET enabled = :enabled, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun setEnabled(id: String, enabled: Boolean, updatedAt: Long)
+
+    @Query("UPDATE mcp_servers SET lastLatencyMs = :latencyMs, lastError = :lastError, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateStatus(id: String, latencyMs: Long?, lastError: String?, updatedAt: Long)
+
+    @Query("DELETE FROM mcp_servers WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface McpToolDao {
+    @Query("SELECT * FROM mcp_tools ORDER BY serverId ASC, toolName ASC")
+    fun observeAll(): Flow<List<McpToolEntity>>
+
+    @Query("SELECT * FROM mcp_tools WHERE serverId = :serverId ORDER BY toolName ASC")
+    fun observeByServer(serverId: String): Flow<List<McpToolEntity>>
+
+    @Query("SELECT * FROM mcp_tools WHERE serverId = :serverId ORDER BY toolName ASC")
+    suspend fun getByServer(serverId: String): List<McpToolEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(entities: List<McpToolEntity>)
+
+    @Query("UPDATE mcp_tools SET enabled = :enabled WHERE serverId = :serverId AND toolName = :toolName")
+    suspend fun setEnabled(serverId: String, toolName: String, enabled: Boolean)
+
+    @Query("UPDATE mcp_tools SET riskOverride = :riskOverride WHERE serverId = :serverId AND toolName = :toolName")
+    suspend fun setRiskOverride(serverId: String, toolName: String, riskOverride: String)
+
+    @Query("DELETE FROM mcp_tools WHERE serverId = :serverId")
+    suspend fun deleteByServer(serverId: String)
+}
+
+@Dao
+interface ModelProfileDao {
+    @Query("SELECT * FROM model_profiles ORDER BY createdAt ASC")
+    fun observeAll(): Flow<List<ModelProfileEntity>>
+
+    @Query("SELECT * FROM model_profiles ORDER BY createdAt ASC")
+    suspend fun getAll(): List<ModelProfileEntity>
+
+    @Query("SELECT * FROM model_profiles WHERE id = :id")
+    suspend fun getById(id: String): ModelProfileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: ModelProfileEntity)
+
+    @Query("UPDATE model_profiles SET isDefaultPlanner = 0")
+    suspend fun clearDefaultPlanner()
+
+    @Query("UPDATE model_profiles SET isDefaultPlanner = 1, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun markDefaultPlanner(id: String, updatedAt: Long)
+
+    @Query("UPDATE model_profiles SET isDefaultVision = 0")
+    suspend fun clearDefaultVision()
+
+    @Query("UPDATE model_profiles SET isDefaultVision = 1, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun markDefaultVision(id: String, updatedAt: Long)
+
+    @Query("DELETE FROM model_profiles WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
+interface MemoryEntryDao {
+    @Query("SELECT * FROM memory_entries ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<MemoryEntryEntity>>
+
+    @Query("SELECT * FROM memory_entries WHERE enabled = 1 ORDER BY updatedAt DESC")
+    suspend fun getEnabled(): List<MemoryEntryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: MemoryEntryEntity)
+
+    @Query("DELETE FROM memory_entries WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
