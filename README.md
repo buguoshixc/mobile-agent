@@ -1,5 +1,10 @@
 # Mobile Agent
 
+[![CI](https://github.com/buguoshixc/mobile-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/buguoshixc/mobile-agent/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+![Android](https://img.shields.io/badge/Android-11%2B%20(API%2030%2B)-3DDC84.svg)
+![Kotlin](https://img.shields.io/badge/Kotlin-2.1-7F52FF.svg)
+
 一个面向个人自用与极客开源社区的 **Android 原生混合型 Agent 工具**（BYOK）：**优先通过远程 MCP 工具直达任务，遇到无开放接口的封闭 App 时自动回退到跨 App GUI 自动化操屏**。
 
 > **最低平台要求**：Android 11+（`minSdk = 30`，`targetSdk = 35`）  
@@ -62,12 +67,25 @@ mobile-agent/
 需要 JDK 17 与 Android SDK（API 35），在根目录 `local.properties` 配置 `sdk.dir` 后执行：
 
 ```powershell
-# 运行全模块纯 JVM 单元测试
+# 运行全模块单元测试
 .\gradlew.bat test
+
+# 运行 Android Lint 检查
+.\gradlew.bat :app:lintDebug
 
 # 构建 Debug APK（产物位于 app/build/outputs/apk/debug/app-debug.apk）
 .\gradlew.bat :app:assembleDebug
+
+# 构建开启 R8 混淆与资源压缩的 Release APK
+.\gradlew.bat :app:assembleRelease
 ```
+
+> **Release 签名配置（可选）**：
+> - 未配置签名参数时，`:app:assembleRelease` 仍可正常构建并产出未签名的 `app/build/outputs/apk/release/app-release-unsigned.apk`；
+> - 如需本地产出已签名的 `app-release.apk`，可在环境变量或未被 Git 跟踪的 `local.properties` 中配置以下 4 项（环境变量优先，**切勿提交任何 `.jks` 文件或明文密码**）：
+>   - 环境变量：`RELEASE_STORE_FILE`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD`
+>   - `local.properties`：`release.storeFile`、`release.storePassword`、`release.keyAlias`、`release.keyPassword`
+> - **自动发版（GitHub Actions）**：推送 `v*` 标签（如 `git tag v0.3.0 && git push origin v0.3.0`）将触发 `.github/workflows/release.yml` 自动运行测试、构建 Release APK 并创建 GitHub Release；若仓库 Secrets 中已配置 `RELEASE_KEYSTORE_BASE64`、`RELEASE_STORE_PASSWORD`、`RELEASE_KEY_ALIAS`、`RELEASE_KEY_PASSWORD`，将自动产出已签名 APK。
 
 ### 2. 手机端首次配置建议
 
@@ -85,7 +103,10 @@ mobile-agent/
 
 ---
 
-## 许可与隐私说明
+## 参与贡献与安全说明
 
-- 所有 API Key、MCP Token、会话历史、记忆与 SoM 截图均仅保存在本机（凭据经 Android Keystore 加密），不经过任何第三方中转服务器。
-- Trace Inspector 导出的排错日志默认经过 `TraceSanitizer` 自动脱敏（清理 API Key、Bearer Token、密码字段、手机号、邮箱、身份证/卡号与设备绝对路径）。
+- **参与贡献**：欢迎提交 Issue 与 Pull Request！开发环境配置、多模块分工与提交规范请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **安全与隐私**：BYOK 本地加密架构、权限隐私边界及漏洞上报方式请参阅 [SECURITY.md](SECURITY.md)。
+- **开源许可**：本项目基于 [Apache License 2.0](LICENSE) 开源。
+- 所有 API Key、MCP Token、会话历史、记忆与 SoM 截图均仅保存在本机（凭据经 Android Keystore AES-256-GCM 加密），不经过任何第三方中转服务器。
+- Trace Inspector 导出的排错日志默认经过 `TraceSanitizer` 自动脱敏（清理 API Key、Bearer Token、密码字段、验证码、手机号、邮箱、身份证/卡号与设备绝对路径）。

@@ -1,9 +1,38 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.kotlin.serialization)
 }
+
+val localProps = Properties().apply {
+    val localPropsFile = rootProject.file("local.properties")
+    if (localPropsFile.isFile) {
+        localPropsFile.inputStream().use(::load)
+    }
+}
+
+fun resolveSigningProperty(envName: String, localPropName: String): String? =
+    System.getenv(envName)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: localProps.getProperty(localPropName)?.trim()?.takeIf { it.isNotEmpty() }
+
+val releaseStoreFilePath = resolveSigningProperty("RELEASE_STORE_FILE", "release.storeFile")
+val releaseStorePassword = resolveSigningProperty("RELEASE_STORE_PASSWORD", "release.storePassword")
+val releaseKeyAlias = resolveSigningProperty("RELEASE_KEY_ALIAS", "release.keyAlias")
+val releaseKeyPassword = resolveSigningProperty("RELEASE_KEY_PASSWORD", "release.keyPassword")
+
+val releaseStoreFile: File? = releaseStoreFilePath?.let { path ->
+    val candidate = File(path)
+    if (candidate.isAbsolute) candidate else rootProject.file(path)
+}?.takeIf { it.isFile }
+
+val hasReleaseSigning = releaseStoreFile != null &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "com.mobileagent.app"
@@ -17,9 +46,24 @@ android {
         versionName = "0.3.0-m3"
     }
 
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -57,10 +57,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -659,8 +659,9 @@ private fun SomScreenshotPreview(
     onTouchAttachment: (String) -> Unit,
 ) {
     val cleanPath = screenshotPath?.takeIf { it.isNotBlank() } ?: return
-    val imageState by produceState<SomBitmapLoadState>(initialValue = SomBitmapLoadState.Loading, key1 = cleanPath) {
-        value = withContext(Dispatchers.IO) {
+    var imageState by remember(cleanPath) { mutableStateOf<SomBitmapLoadState>(SomBitmapLoadState.Loading) }
+    LaunchedEffect(cleanPath) {
+        imageState = withContext(Dispatchers.IO) {
             val file = File(cleanPath)
             if (!file.exists()) {
                 SomBitmapLoadState.Missing
@@ -773,8 +774,9 @@ private fun FullscreenSomImageDialog(
     screenshotPath: String,
     onDismiss: () -> Unit,
 ) {
-    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = screenshotPath) {
-        value = withContext(Dispatchers.IO) {
+    var bitmap by remember(screenshotPath) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(screenshotPath) {
+        bitmap = withContext(Dispatchers.IO) {
             runCatching { BitmapFactory.decodeFile(screenshotPath)?.asImageBitmap() }.getOrNull()
         }
     }
