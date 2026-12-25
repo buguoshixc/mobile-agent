@@ -21,6 +21,8 @@ import java.util.UUID
 data class ModelsUiState(
     val testingProfileIds: Set<String> = emptySet(),
     val testResults: Map<String, ConnectionTestResult> = emptyMap(),
+    val isTestingDraft: Boolean = false,
+    val draftTestResult: ConnectionTestResult? = null,
     val message: String? = null,
 )
 
@@ -48,9 +50,13 @@ class ModelsViewModel(
         supportsVision: Boolean,
         maxContextTokens: Int,
         customHeaders: Map<String, String>,
+        setAsDefaultPlanner: Boolean? = null,
+        setAsDefaultVision: Boolean? = null,
     ) {
         viewModelScope.launch {
             val existing = existingId?.let { id -> profiles.value.firstOrNull { it.id == id } }
+            val resolvedPlanner = setAsDefaultPlanner ?: existing?.isDefaultPlanner ?: false
+            val resolvedVision = (setAsDefaultVision ?: existing?.isDefaultVision ?: false) && supportsVision
             val profile = ModelProfile(
                 id = existing?.id ?: UUID.randomUUID().toString(),
                 name = name.trim().ifBlank { modelId.trim() },
@@ -59,8 +65,8 @@ class ModelsViewModel(
                 modelId = modelId.trim(),
                 supportsVision = supportsVision,
                 maxContextTokens = maxContextTokens.coerceAtLeast(1024),
-                isDefaultPlanner = existing?.isDefaultPlanner ?: false,
-                isDefaultVision = existing?.isDefaultVision ?: false,
+                isDefaultPlanner = resolvedPlanner,
+                isDefaultVision = resolvedVision,
                 createdAt = existing?.createdAt ?: System.currentTimeMillis(),
                 updatedAt = System.currentTimeMillis(),
             )
@@ -69,8 +75,66 @@ class ModelsViewModel(
                 apiKey = apiKey,
                 customHeaders = customHeaders,
             )
-            _uiState.update { it.copy(message = "已保存模型配置：${profile.name}") }
+            _uiState.update {
+                it.copy(
+                    draftTestResult = null,
+                    message = "已保存模型配置：${profile.name}",
+                )
+            }
         }
+    }
+
+    fun testDraftConnection(
+        name: String,
+        providerType: ProviderType,
+        baseUrl: String,
+        modelId: String,
+        apiKey: String,
+        supportsVision: Boolean,
+        maxContextTokens: Int,
+        customHeaders: Map<String, String>,
+    ) {
+        val trimmedModel = modelId.trim()
+        val trimmedBaseUrl = baseUrl.trim().ifBlank { providerType.defaultBaseUrl() }
+        if (trimmedModel.isEmpty() || trimmedBaseUrl.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    draftTestResult = ConnectionTestResult(
+                        success = false,
+                        latencyMs = 0L,
+                        message = "请先填写 Base URL 与 Model ID",
+                    ),
+                )
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTestingDraft = true, draftTestResult = null) }
+            val draft = ModelProfile(
+                id = "draft-test-${UUID.randomUUID()}",
+                name = name.trim().ifBlank { trimmedModel },
+                providerType = providerType,
+                baseUrl = trimmedBaseUrl,
+                modelId = trimmedModel,
+                supportsVision = supportsVision,
+                maxContextTokens = maxContextTokens.coerceAtLeast(1024),
+            )
+            val result = llmGateway.testConnection(
+                profile = draft,
+                apiKey = apiKey.trim(),
+                customHeaders = customHeaders,
+            )
+            _uiState.update {
+                it.copy(
+                    isTestingDraft = false,
+                    draftTestResult = result,
+                )
+            }
+        }
+    }
+
+    fun clearDraftTestResult() {
+        _uiState.update { it.copy(isTestingDraft = false, draftTestResult = null) }
     }
 
     suspend fun loadSecrets(profileId: String): Pair<String, Map<String, String>> {

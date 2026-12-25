@@ -4,6 +4,7 @@ import com.mobileagent.core.agent.device.DeviceAutomationGateway
 import com.mobileagent.core.agent.device.DeviceToolNames
 import com.mobileagent.core.agent.device.foregroundAppLabel
 import com.mobileagent.core.llm.LlmGateway
+import com.mobileagent.core.llm.ModelPresetSupport
 import com.mobileagent.core.model.AgentState
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ContentPart
@@ -161,6 +162,7 @@ class AgentOrchestrator(
         injectedAppHintIds.addAll(initialAppHints.map { it.id })
         val systemPrompt = buildSystemPrompt(
             config = config,
+            routing = routing,
             initialAppHints = initialAppHints,
             initialForegroundPackage = initialForegroundPackage,
         )
@@ -827,6 +829,7 @@ class AgentOrchestrator(
 
     private fun buildSystemPrompt(
         config: AgentRunConfig,
+        routing: ModelRoutingConfig? = null,
         initialAppHints: List<MemoryEntry> = emptyList(),
         initialForegroundPackage: String? = null,
     ): String {
@@ -858,6 +861,15 @@ class AgentOrchestrator(
             6. 卡死恢复与高效收敛：若系统提示屏幕连续多次未变化，应尝试使用 device.navigate(action="back") 返回、device.swipe 滚动、切换操作路径或调用 device.request_human_takeover，不要重复相同的无效动作；收集到足够信息后，直接给出清晰、简洁、准确的最终回答。
             """.trimIndent(),
         )
+        val guiVisionAddendum = routing?.let {
+            ModelPresetSupport.buildGuiVisionPromptAddendum(
+                planner = it.planner.profile,
+                vision = it.vision?.profile,
+            )
+        }
+        if (guiVisionAddendum != null) {
+            sb.appendLine(guiVisionAddendum)
+        }
         if (globalPreferencesBlock != null) {
             sb.appendLine()
             sb.appendLine(globalPreferencesBlock)

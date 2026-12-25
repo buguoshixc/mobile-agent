@@ -75,6 +75,10 @@ jobs:
           if [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
             APK_NAME="mobile-agent-${VERSION_TAG}.apk"
             cp "app/build/outputs/apk/release/app-release.apk" "release-dist/${APK_NAME}"
+          elif [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            echo "Error: Signing secrets were configured, but signed app-release.apk was not produced."
+            ls -la app/build/outputs/apk/release/ || true
+            exit 1
           elif [ -f "app/build/outputs/apk/release/app-release-unsigned.apk" ]; then
             APK_NAME="mobile-agent-${VERSION_TAG}-unsigned.apk"
             cp "app/build/outputs/apk/release/app-release-unsigned.apk" "release-dist/${APK_NAME}"

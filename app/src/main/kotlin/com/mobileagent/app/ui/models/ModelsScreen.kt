@@ -12,15 +12,21 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -32,6 +38,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -40,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -59,6 +67,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mobileagent.core.model.ConnectionTestResult
+import com.mobileagent.core.model.ModelPreset
+import com.mobileagent.core.model.ModelPresetCatalog
+import com.mobileagent.core.model.ModelPresetCategory
 import com.mobileagent.core.model.ModelProfile
 import com.mobileagent.core.model.ProviderType
 import com.mobileagent.core.model.VoiceEngineType
@@ -78,11 +89,13 @@ fun ModelsScreen(
     val scope = rememberCoroutineScope()
 
     var editingProfile by remember { mutableStateOf<ModelProfile?>(null) }
+    var selectedPreset by remember { mutableStateOf<ModelPreset?>(null) }
     var editingApiKey by remember { mutableStateOf("") }
     var editingHeaders by remember { mutableStateOf("") }
     var showEditor by remember { mutableStateOf(false) }
     var showVoiceEditor by remember { mutableStateOf(false) }
     var editingVoiceApiKey by remember { mutableStateOf("") }
+    var showGuiGuide by remember { mutableStateOf(false) }
 
     LaunchedEffect(uiState.message) {
         uiState.message?.let { msg ->
@@ -100,8 +113,10 @@ fun ModelsScreen(
             FloatingActionButton(
                 onClick = {
                     editingProfile = null
+                    selectedPreset = null
                     editingApiKey = ""
                     editingHeaders = ""
+                    viewModel.clearDraftTestResult()
                     showEditor = true
                 },
             ) {
@@ -117,7 +132,7 @@ fun ModelsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 88.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(key = "routing-summary") {
@@ -144,6 +159,21 @@ fun ModelsScreen(
                         )
                     }
                 }
+            }
+
+            item(key = "quick-presets") {
+                PresetQuickAddCard(
+                    showGuiGuide = showGuiGuide,
+                    onToggleGuiGuide = { showGuiGuide = !showGuiGuide },
+                    onSelectPreset = { preset ->
+                        editingProfile = null
+                        selectedPreset = preset
+                        editingApiKey = ""
+                        editingHeaders = preset.defaultHeaders.entries.joinToString("\n") { "${it.key}: ${it.value}" }
+                        viewModel.clearDraftTestResult()
+                        showEditor = true
+                    },
+                )
             }
 
             item(key = "voice-engine-summary") {
@@ -202,9 +232,9 @@ fun ModelsScreen(
             }
 
             if (profiles.isEmpty()) {
-                item {
+                item(key = "empty-models-hint") {
                     Text(
-                        text = "尚未配置模型，请点击右下角 + 添加 OpenAI-Compatible、Gemini 或 Anthropic 模型。",
+                        text = "尚未配置模型：点选上方任意预设模板粘贴 API Key 即可快速上手，或点击右下角 + 自定义配置。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -223,8 +253,10 @@ fun ModelsScreen(
                         scope.launch {
                             val (key, headers) = viewModel.loadSecrets(profile.id)
                             editingProfile = profile
+                            selectedPreset = null
                             editingApiKey = key
                             editingHeaders = headers.entries.joinToString("\n") { "${it.key}: ${it.value}" }
+                            viewModel.clearDraftTestResult()
                             showEditor = true
                         }
                     },
@@ -237,10 +269,29 @@ fun ModelsScreen(
     if (showEditor) {
         ModelProfileEditorDialog(
             initialProfile = editingProfile,
+            initialPreset = selectedPreset,
             initialApiKey = editingApiKey,
             initialHeadersText = editingHeaders,
-            onDismiss = { showEditor = false },
-            onSave = { name, providerType, baseUrl, modelId, apiKey, supportsVision, maxCtx, headers ->
+            hasExistingProfiles = profiles.isNotEmpty(),
+            isTestingDraft = uiState.isTestingDraft,
+            draftTestResult = uiState.draftTestResult,
+            onTestDraft = { name, providerType, baseUrl, modelId, apiKey, supportsVision, maxCtx, headers ->
+                viewModel.testDraftConnection(
+                    name = name,
+                    providerType = providerType,
+                    baseUrl = baseUrl,
+                    modelId = modelId,
+                    apiKey = apiKey,
+                    supportsVision = supportsVision,
+                    maxContextTokens = maxCtx,
+                    customHeaders = headers,
+                )
+            },
+            onDismiss = {
+                viewModel.clearDraftTestResult()
+                showEditor = false
+            },
+            onSave = { name, providerType, baseUrl, modelId, apiKey, supportsVision, maxCtx, headers, setPlanner, setVision ->
                 viewModel.saveProfile(
                     existingId = editingProfile?.id,
                     name = name,
@@ -251,6 +302,8 @@ fun ModelsScreen(
                     supportsVision = supportsVision,
                     maxContextTokens = maxCtx,
                     customHeaders = headers,
+                    setAsDefaultPlanner = setPlanner,
+                    setAsDefaultVision = setVision,
                 )
                 showEditor = false
             },
@@ -273,6 +326,144 @@ fun ModelsScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun PresetQuickAddCard(
+    showGuiGuide: Boolean,
+    onToggleGuiGuide: () -> Unit,
+    onSelectPreset: (ModelPreset) -> Unit,
+) {
+    val generalPresets = remember { ModelPresetCatalog.byCategory(ModelPresetCategory.GENERAL_PROVIDER) }
+    val guiPresets = remember { ModelPresetCatalog.byCategory(ModelPresetCategory.GUI_VISION_SPECIALIST) }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = "从预设模板快速添加",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            Text(
+                text = "自动填充协议类型、Base URL、推荐 Model ID 与视觉/角色设置，只需粘贴 API Key 即可一键测试连通。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Text(
+                text = ModelPresetCategory.GENERAL_PROVIDER.displayName(),
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                generalPresets.forEach { preset ->
+                    AssistChip(
+                        onClick = { onSelectPreset(preset) },
+                        label = { Text(preset.displayName) },
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PhoneAndroid,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.secondary,
+                    )
+                    Text(
+                        text = ModelPresetCategory.GUI_VISION_SPECIALIST.displayName(),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                TextButton(
+                    onClick = onToggleGuiGuide,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        text = if (showGuiGuide) "收起坐标说明" else "坐标与兼容说明",
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    Icon(
+                        imageVector = if (showGuiGuide) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                guiPresets.forEach { preset ->
+                    AssistChip(
+                        onClick = { onSelectPreset(preset) },
+                        label = { Text(preset.displayName) },
+                    )
+                }
+            }
+
+            if (showGuiGuide) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Info,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        Text(
+                            text = ModelPresetCatalog.GUI_COORDINATE_COMPATIBILITY_SUMMARY,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun ModelProfileCard(
     profile: ModelProfile,
     isTesting: Boolean,
@@ -283,6 +474,10 @@ private fun ModelProfileCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val isGuiSpecialist = remember(profile.modelId, profile.name) {
+        ModelPresetCatalog.isGuiSpecialistModel(profile)
+    }
+
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -305,6 +500,13 @@ private fun ModelProfileCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (isGuiSpecialist) {
+                        Text(
+                            text = "GUI 视觉专精 · 统一归一化 [0, 1000] 坐标映射",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
                 }
                 IconButton(onClick = onEdit) {
                     Icon(Icons.Default.Edit, contentDescription = "编辑")
@@ -358,8 +560,22 @@ private fun ModelProfileCard(
 @Composable
 private fun ModelProfileEditorDialog(
     initialProfile: ModelProfile?,
+    initialPreset: ModelPreset?,
     initialApiKey: String,
     initialHeadersText: String,
+    hasExistingProfiles: Boolean,
+    isTestingDraft: Boolean,
+    draftTestResult: ConnectionTestResult?,
+    onTestDraft: (
+        name: String,
+        providerType: ProviderType,
+        baseUrl: String,
+        modelId: String,
+        apiKey: String,
+        supportsVision: Boolean,
+        maxContextTokens: Int,
+        customHeaders: Map<String, String>,
+    ) -> Unit,
     onDismiss: () -> Unit,
     onSave: (
         name: String,
@@ -370,21 +586,76 @@ private fun ModelProfileEditorDialog(
         supportsVision: Boolean,
         maxContextTokens: Int,
         customHeaders: Map<String, String>,
+        setAsDefaultPlanner: Boolean?,
+        setAsDefaultVision: Boolean?,
     ) -> Unit,
 ) {
-    var providerType by remember { mutableStateOf(initialProfile?.providerType ?: ProviderType.OPENAI_COMPATIBLE) }
-    var name by remember { mutableStateOf(initialProfile?.name ?: "") }
-    var baseUrl by remember { mutableStateOf(initialProfile?.baseUrl ?: providerType.defaultBaseUrl()) }
-    var modelId by remember { mutableStateOf(initialProfile?.modelId ?: "") }
-    var apiKey by remember { mutableStateOf(initialApiKey) }
+    var activePreset by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(initialPreset)
+    }
+    var providerType by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(initialProfile?.providerType ?: initialPreset?.providerType ?: ProviderType.OPENAI_COMPATIBLE)
+    }
+    var name by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(initialProfile?.name ?: initialPreset?.displayName.orEmpty())
+    }
+    var baseUrl by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(initialProfile?.baseUrl ?: initialPreset?.baseUrl ?: providerType.defaultBaseUrl())
+    }
+    var modelId by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(initialProfile?.modelId ?: initialPreset?.recommendedModelId.orEmpty())
+    }
+    var apiKey by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(initialApiKey)
+    }
     var showApiKey by remember { mutableStateOf(false) }
-    var supportsVision by remember { mutableStateOf(initialProfile?.supportsVision ?: true) }
-    var maxContextText by remember { mutableStateOf((initialProfile?.maxContextTokens ?: 128_000).toString()) }
-    var headersText by remember { mutableStateOf(initialHeadersText) }
+    var supportsVision by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(initialProfile?.supportsVision ?: initialPreset?.supportsVision ?: true)
+    }
+    var maxContextText by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf((initialProfile?.maxContextTokens ?: initialPreset?.maxContextTokens ?: 128_000).toString())
+    }
+    var headersText by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(initialHeadersText)
+    }
+    var setAsDefaultPlanner by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(
+            initialProfile?.isDefaultPlanner
+                ?: initialPreset?.recommendedRole?.defaultPlanner
+                ?: !hasExistingProfiles,
+        )
+    }
+    var setAsDefaultVision by remember(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(
+            initialProfile?.isDefaultVision
+                ?: ((initialPreset?.recommendedRole?.defaultVision ?: false) && (initialPreset?.supportsVision ?: false)),
+        )
+    }
+
+    fun applyPreset(preset: ModelPreset) {
+        activePreset = preset
+        providerType = preset.providerType
+        name = preset.displayName
+        baseUrl = preset.baseUrl
+        modelId = preset.recommendedModelId
+        supportsVision = preset.supportsVision
+        maxContextText = preset.maxContextTokens.toString()
+        headersText = preset.defaultHeaders.entries.joinToString("\n") { "${it.key}: ${it.value}" }
+        setAsDefaultPlanner = preset.recommendedRole.defaultPlanner || !hasExistingProfiles
+        setAsDefaultVision = preset.recommendedRole.defaultVision && preset.supportsVision
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (initialProfile == null) "添加模型配置" else "编辑模型配置") },
+        title = {
+            Text(
+                when {
+                    initialProfile != null -> "编辑模型配置"
+                    activePreset != null -> "快速添加：${activePreset!!.displayName}"
+                    else -> "添加模型配置"
+                },
+            )
+        },
         text = {
             Column(
                 modifier = Modifier
@@ -392,6 +663,56 @@ private fun ModelProfileEditorDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                if (initialProfile == null) {
+                    Text("快速预设模板", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        ModelPresetCatalog.PRESETS.forEach { preset ->
+                            FilterChip(
+                                selected = activePreset?.id == preset.id,
+                                onClick = { applyPreset(preset) },
+                                label = { Text(preset.displayName) },
+                            )
+                        }
+                    }
+                }
+
+                activePreset?.let { preset ->
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = if (preset.isGuiSpecialist) {
+                            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                        } else {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                        },
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = "${preset.recommendedRole.displayName()}" +
+                                    (preset.coordinateSpec?.let { " · ${it.displayLabel()}" } ?: ""),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = preset.summary,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            preset.guiCompatibilityNote?.let { note ->
+                                Text(
+                                    text = note,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Text("供应商协议", style = MaterialTheme.typography.labelMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     ProviderType.entries.forEach { type ->
@@ -431,10 +752,25 @@ private fun ModelProfileEditorDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                activePreset?.allModelIdSuggestions?.takeIf { it.size > 1 }?.let { suggestions ->
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        suggestions.forEach { suggestedId ->
+                            FilterChip(
+                                selected = modelId.trim() == suggestedId,
+                                onClick = { modelId = suggestedId },
+                                label = { Text(suggestedId) },
+                            )
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it },
                     label = { Text("API Key（Keystore 加密存储）") },
+                    placeholder = activePreset?.let { preset -> { Text(preset.apiKeyHint) } },
                     singleLine = true,
                     visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
@@ -447,6 +783,47 @@ private fun ModelProfileEditorDialog(
                     },
                     modifier = Modifier.fillMaxWidth(),
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onTestDraft(
+                                name,
+                                providerType,
+                                baseUrl,
+                                modelId,
+                                apiKey,
+                                supportsVision,
+                                maxContextText.toIntOrNull() ?: 128_000,
+                                parseHeadersLines(headersText),
+                            )
+                        },
+                        enabled = !isTestingDraft && modelId.isNotBlank() && baseUrl.isNotBlank(),
+                    ) {
+                        if (isTestingDraft) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("测试中...")
+                        } else {
+                            Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("测试连通")
+                        }
+                    }
+                }
+
+                draftTestResult?.let { res ->
+                    Text(
+                        text = (if (res.success) "✓ " else "✗ ") + "${res.message} (${res.latencyMs}ms)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (res.success) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+                    )
+                }
+
                 OutlinedTextField(
                     value = maxContextText,
                     onValueChange = { maxContextText = it.filter { ch -> ch.isDigit() } },
@@ -460,8 +837,33 @@ private fun ModelProfileEditorDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Text("支持多模态视觉理解 (Vision)", style = MaterialTheme.typography.bodyMedium)
-                    Switch(checked = supportsVision, onCheckedChange = { supportsVision = it })
+                    Switch(
+                        checked = supportsVision,
+                        onCheckedChange = { enabled ->
+                            supportsVision = enabled
+                            if (!enabled) setAsDefaultVision = false
+                        },
+                    )
                 }
+
+                Text("角色分配", style = MaterialTheme.typography.labelMedium)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    FilterChip(
+                        selected = setAsDefaultPlanner,
+                        onClick = { setAsDefaultPlanner = !setAsDefaultPlanner },
+                        label = { Text("设为默认规划模型 (Planner)") },
+                    )
+                    FilterChip(
+                        selected = setAsDefaultVision,
+                        enabled = supportsVision,
+                        onClick = { setAsDefaultVision = !setAsDefaultVision },
+                        label = { Text("设为独立视觉模型 (Vision)") },
+                    )
+                }
+
                 OutlinedTextField(
                     value = headersText,
                     onValueChange = { headersText = it },
@@ -485,6 +887,8 @@ private fun ModelProfileEditorDialog(
                         supportsVision,
                         maxContextText.toIntOrNull() ?: 128_000,
                         headers,
+                        setAsDefaultPlanner,
+                        setAsDefaultVision && supportsVision,
                     )
                 },
                 enabled = modelId.isNotBlank() && baseUrl.isNotBlank(),
