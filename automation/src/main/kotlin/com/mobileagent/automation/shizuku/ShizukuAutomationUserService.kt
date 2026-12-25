@@ -37,6 +37,7 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         val height: Int,
         val virtualDisplay: VirtualDisplay,
         val imageReader: ImageReader,
+        @Volatile var lastFramePng: ByteArray? = null,
     )
 
     private val virtualDisplays = ConcurrentHashMap<Int, VirtualDisplayHolder>()
@@ -360,19 +361,7 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
             return -1
         }
 
-        // Try privileged interactive flags first (trusted + supports touch on Android 11+ shell uid),
-        // then smoothly fall back to standard public/own-content flags if restricted by OEM ROM.
-        val flagCandidates = intArrayOf(
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
-                VIRTUAL_DISPLAY_FLAG_TRUSTED,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY or
-                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH,
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY,
-        )
+        val flagCandidates = buildVirtualDisplayFlagCandidates()
 
         var created: VirtualDisplay? = null
         var lastError: Throwable? = null
@@ -420,6 +409,7 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
 
     override fun releaseVirtualDisplay(displayId: Int): Boolean {
         val holder = virtualDisplays.remove(displayId) ?: return false
+        holder.lastFramePng = null
         runCatching { holder.virtualDisplay.release() }
         runCatching { holder.imageReader.close() }
         return true
@@ -435,29 +425,51 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
     }
 
     private fun resolveContextForDisplayManager(): Context? {
-        appContext?.let { return it }
-        return runCatching {
+        val base = appContext ?: runCatching {
             val activityThreadClass = Class.forName("android.app.ActivityThread")
             val currentThread = activityThreadClass.getMethod("currentActivityThread").invoke(null)
                 ?: activityThreadClass.getMethod("systemMain").invoke(null)
             activityThreadClass.getMethod("getSystemContext").invoke(currentThread) as? Context
-        }.getOrNull()
+        }.getOrNull() ?: return null
+
+        if (shouldUseShellPackageContext(AndroidProcess.myUid())) {
+            // In Shizuku's shell-uid (2000) process, DisplayManagerService enforces that the
+            // calling packageName matches uid 2000 ("com.android.shell"). Using systemContext
+            // ("android") or the host app context triggers SecurityException.
+            runCatching {
+                base.createPackageContext(SHELL_PACKAGE_NAME, Context.CONTEXT_IGNORE_SECURITY)
+            }.getOrNull()?.let { return it }
+
+            return object : android.content.ContextWrapper(base) {
+                override fun getPackageName(): String = SHELL_PACKAGE_NAME
+                override fun getOpPackageName(): String = SHELL_PACKAGE_NAME
+            }
+        }
+        return base
     }
 
     private fun captureFromVirtualDisplayImageReader(displayId: Int): ByteArray? {
         val holder = virtualDisplays[displayId] ?: return null
-        val image = runCatching { holder.imageReader.acquireLatestImage() }.getOrNull() ?: return null
+        var image = runCatching { holder.imageReader.acquireLatestImage() }.getOrNull()
+        if (image == null && holder.lastFramePng == null) {
+            // Give SurfaceFlinger a brief window to deliver the initial frame after launch.
+            runCatching { Thread.sleep(120L) }
+            image = runCatching { holder.imageReader.acquireLatestImage() }.getOrNull()
+        }
+        if (image == null) {
+            return holder.lastFramePng
+        }
         var rawBitmap: Bitmap? = null
         var croppedBitmap: Bitmap? = null
         return try {
             val planes = image.planes
-            if (planes.isEmpty()) return null
-            val buffer = planes[0].buffer ?: return null
+            if (planes.isEmpty()) return holder.lastFramePng
+            val buffer = planes[0].buffer ?: return holder.lastFramePng
             val pixelStride = planes[0].pixelStride
             val rowStride = planes[0].rowStride
             val rowPadding = rowStride - pixelStride * image.width
             val bitmapWidth = image.width + (if (pixelStride > 0) rowPadding / pixelStride else 0)
-            if (bitmapWidth <= 0 || image.height <= 0) return null
+            if (bitmapWidth <= 0 || image.height <= 0) return holder.lastFramePng
 
             val fullBitmap = Bitmap.createBitmap(bitmapWidth, image.height, Bitmap.Config.ARGB_8888)
             rawBitmap = fullBitmap
@@ -472,11 +484,13 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
             }
 
             ByteArrayOutputStream().use { out ->
-                if (!finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
-                out.toByteArray().takeIf { it.isNotEmpty() }
+                if (!finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) return holder.lastFramePng
+                out.toByteArray().takeIf { it.isNotEmpty() }?.also { fresh ->
+                    holder.lastFramePng = fresh
+                } ?: holder.lastFramePng
             }
         } catch (_: Throwable) {
-            null
+            holder.lastFramePng
         } finally {
             runCatching { image.close() }
             runCatching { croppedBitmap?.recycle() }
@@ -699,9 +713,46 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
 
     companion object {
         private const val DEFAULT_DISPLAY_ID = 0
-        private const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = 1 shl 6
-        private const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1 shl 10
+        internal const val SHELL_UID_VALUE = 2000
+        internal const val SHELL_PACKAGE_NAME = "com.android.shell"
+        internal const val VIRTUAL_DISPLAY_FLAG_PUBLIC_VALUE = 1 shl 0
+        internal const val VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY_VALUE = 1 shl 3
+        internal const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = 1 shl 6
+        internal const val VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
+        internal const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1 shl 10
         private const val UI_DUMP_PATH = "/data/local/tmp/mobile_agent_uidump.xml"
+
+        /**
+         * In Shizuku's shell-uid (2000) process, DisplayManagerService enforces that the calling
+         * packageName matches uid 2000 ("com.android.shell").
+         */
+        internal fun shouldUseShellPackageContext(uid: Int): Boolean = uid == SHELL_UID_VALUE
+
+        /**
+         * Ordered flag candidates for VirtualDisplay creation.
+         * Prefers TRUSTED + SUPPORTS_TOUCH + DESTROY_CONTENT_ON_REMOVAL so background apps stay
+         * interactive and do not jump back onto Display 0 as letterboxed windows on release.
+         */
+        internal fun buildVirtualDisplayFlagCandidates(): IntArray = intArrayOf(
+            VIRTUAL_DISPLAY_FLAG_PUBLIC_VALUE or
+                VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY_VALUE or
+                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
+                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL or
+                VIRTUAL_DISPLAY_FLAG_TRUSTED,
+            VIRTUAL_DISPLAY_FLAG_PUBLIC_VALUE or
+                VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY_VALUE or
+                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
+                VIRTUAL_DISPLAY_FLAG_TRUSTED,
+            VIRTUAL_DISPLAY_FLAG_PUBLIC_VALUE or
+                VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY_VALUE or
+                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH or
+                VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL,
+            VIRTUAL_DISPLAY_FLAG_PUBLIC_VALUE or
+                VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY_VALUE or
+                VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH,
+            VIRTUAL_DISPLAY_FLAG_PUBLIC_VALUE or
+                VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY_VALUE,
+        )
         private const val EXIT_START_FAILED = -1
         private const val EXIT_TIMEOUT = -2
         private const val COMMAND_TIMEOUT_MS = 15_000L
