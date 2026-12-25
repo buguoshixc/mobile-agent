@@ -35,7 +35,9 @@
 | :--- | :--- |
 | **纯端侧大脑（BYOK）** | 支持 Android 11+（`minSdk = 30`，`targetSdk = 35`）。所有 API Key 与 MCP 鉴权 Header 仅在本机使用 **Android Keystore（AES-256-GCM）** 加密存储，不经过任何第三方中转服务器。 |
 | **工具优先 + 操屏兜底** | 原生集成远程 **MCP 客户端**（首选 **Streamable HTTP + `Mcp-Session-Id`**，自动兼容回退 **Legacy HTTP + SSE**）；仅在无对应 API 时回退至 `device.*` 跨 App 操屏。 |
-| **Accessibility + Shizuku 双后端** | 默认开箱使用 Android **无障碍服务（AccessibilityService）**，同时支持一键切换 **Shizuku UserService** 增强执行后端。 |
+| **Accessibility + Shizuku 双后端 & 后台虚拟屏** | 默认开箱使用 Android **无障碍服务**，可选 **Shizuku UserService** 增强后端，并支持 **Headless Virtual Display 后台虚拟屏操屏**（主屏正常使用手机、悬浮条实时小预览、遇安全页一键切回主屏接管，ROM 受限或掉线自动平滑降级）。 |
+| **Skills 技能包 + 零 Token 快捷宏重放** | 支持结构化 **Skills**（触发词/包名按需注入、JSON & Markdown 一键导入导出），并可在 Trace 回放页将成功任务一键固化为确定性 **MacroPlan**——再次触发先走零 Token 快路径重放（全程受安全审批/急停约束），遇广告弹窗或界面变化自动无缝交回 LLM 纠偏。 |
+| **双向 MCP（含手机 MCP Server 模式）** | 除作为远程 MCP 客户端调用外部服务外，还支持按需开启轻量嵌入式 Ktor **手机 MCP Server（`/mcp`）**，通过 Keystore 随机 Bearer Token 鉴权、局域网绑定与可选 mDNS 发现，让桌面端 Claude Code / Cursor / Antigravity 直接操控真机并受本机安全审批保护。 |
 | **混合屏幕感知与 SoM 标注** | 默认使用裁剪扁平化的精简 UI 树（低延迟、省 Token）；遇到 WebView / Flutter / 节点缺失或连续卡死时按需升级为编号 **Set-of-Mark（SoM）标注截图**，并自动裁剪历史图片防 Token 爆炸。 |
 | **分级安全护栏与人工接管（HITL）** | 对支付、下单、发送、删除及高危 MCP 工具弹出审批确认卡；遇到 `FLAG_SECURE` 隐私页、密码框、验证码/OTP 或模型主动求助时自动暂停等待人工接管，完成后一键重采屏幕继续。 |
 | **可视化 Trace 与脱敏排错导出** | 按步骤类型筛选查看思考过程、格式化 MCP 报文、可过滤 UI 树、双指缩放 SoM 截图与耗时/Token 统计，支持一键复制/保存/分享经 `TraceSanitizer` 自动脱敏的 JSON 日志。 |
@@ -95,6 +97,7 @@
 - [x] **Milestone 2**：跨 App GUI 操屏（Accessibility / Shizuku）+ 混合 UI 树/SoM 感知 + 悬浮状态条 + 安全审批与人工接管恢复
 - [x] **Milestone 3**：三态贴边悬浮球与快捷输入浮层 + `VoiceInputEngine`（系统/Whisper/Gemini）+ 增强版 Trace Inspector 与脱敏日志导出 + 轻量记忆管理与按需注入 + 权限体检与国产 ROM 保活引导
 - [x] **v0.1.1 开源体验打磨**：打通 GitHub Release 正式签名 APK 发布链路、内置 10 组主流供应商与 GUI 专精模型一键预设与弹窗测连、中英文双语门面与矢量视觉资产
+- [x] **v0.2.0 核心差异化升级**：Shizuku 后台虚拟屏操屏模式（实时预览窗 / 切回主屏接管 / 平滑降级）、结构化 Skills 技能包与轨迹固化宏重放（零 Token 快路径 + 失败无缝交回 LLM）、可选局域网「手机 MCP Server 模式」（Ktor Streamable HTTP + Keystore Bearer Token + NSD + 本机安全审批）
 
 完整架构设计文档请参阅：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
