@@ -160,3 +160,24 @@ interface MemoryEntryDao {
     @Query("DELETE FROM memory_entries WHERE id = :id")
     suspend fun deleteById(id: String)
 }
+
+@Dao
+interface SkillDao {
+    @Query("SELECT * FROM skills ORDER BY updatedAt DESC")
+    fun observeAll(): Flow<List<SkillEntity>>
+
+    @Query("SELECT * FROM skills WHERE enabled = 1 ORDER BY updatedAt DESC")
+    suspend fun getEnabled(): List<SkillEntity>
+
+    @Query("SELECT * FROM skills WHERE id = :id")
+    suspend fun getById(id: String): SkillEntity?
+
+    @Upsert
+    suspend fun upsert(entity: SkillEntity)
+
+    @Upsert
+    suspend fun upsertAll(entities: List<SkillEntity>)
+
+    @Query("DELETE FROM skills WHERE id = :id")
+    suspend fun deleteById(id: String)
+}

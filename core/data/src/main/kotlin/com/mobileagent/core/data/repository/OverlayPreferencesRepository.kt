@@ -1,6 +1,7 @@
 package com.mobileagent.core.data.repository
 
 import android.content.Context
+import com.mobileagent.core.model.ExecutionDisplayMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +25,15 @@ class OverlayPreferencesRepository(context: Context) {
 
     private val _selectedMcpServerIds = MutableStateFlow(loadSelectedMcpServerIds())
     val selectedMcpServerIds: StateFlow<Set<String>?> = _selectedMcpServerIds.asStateFlow()
+
+    private val _executionDisplayMode = MutableStateFlow(loadExecutionDisplayMode())
+    val executionDisplayMode: StateFlow<ExecutionDisplayMode> = _executionDisplayMode.asStateFlow()
+
+    @Synchronized
+    fun setExecutionDisplayMode(mode: ExecutionDisplayMode) {
+        prefs.edit().putString(KEY_EXECUTION_DISPLAY_MODE, mode.name).apply()
+        _executionDisplayMode.value = mode
+    }
 
     @Synchronized
     fun setFloatingBallEnabled(enabled: Boolean) {
@@ -77,12 +87,18 @@ class OverlayPreferencesRepository(context: Context) {
         }.getOrDefault(emptySet())
     }
 
+    private fun loadExecutionDisplayMode(): ExecutionDisplayMode {
+        val raw = prefs.getString(KEY_EXECUTION_DISPLAY_MODE, null) ?: return ExecutionDisplayMode.MAIN_SCREEN
+        return runCatching { ExecutionDisplayMode.valueOf(raw) }.getOrDefault(ExecutionDisplayMode.MAIN_SCREEN)
+    }
+
     private companion object {
         const val PREFS_NAME = "mobile_agent_overlay_prefs"
         const val KEY_FLOATING_BALL_ENABLED = "floatingBallEnabled"
         const val KEY_RECENT_COMMANDS = "recentCommands"
         const val KEY_SELECTED_MCP_SERVER_IDS = "selectedMcpServerIds"
         const val KEY_HAS_CUSTOM_MCP_SELECTION = "hasCustomMcpSelection"
+        const val KEY_EXECUTION_DISPLAY_MODE = "executionDisplayMode"
         const val MAX_RECENT_COMMANDS = 6
     }
 }

@@ -156,3 +156,18 @@ data class MemoryEntryEntity(
     val enabled: Boolean,
     val updatedAt: Long,
 )
+
+@Entity(tableName = "skills")
+data class SkillEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val description: String,
+    val triggerKeywordsJson: String,
+    val packageNamesJson: String,
+    val instructionsMarkdown: String,
+    val mcpToolsJson: String,
+    val macroPlanJson: String?,
+    val enabled: Boolean,
+    val createdAt: Long,
+    val updatedAt: Long,
+)

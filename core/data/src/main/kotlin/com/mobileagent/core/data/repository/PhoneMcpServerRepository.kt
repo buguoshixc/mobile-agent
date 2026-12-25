@@ -1,0 +1,76 @@
+package com.mobileagent.core.data.repository
+
+import android.content.Context
+import com.mobileagent.core.model.PhoneMcpServerConfig
+import com.mobileagent.core.model.SecretStore
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Stores non-sensitive Phone MCP Server configuration in SharedPreferences (default OFF) and
+ * persists the random LAN Bearer Token encrypted in Android Keystore via [SecretStore].
+ */
+class PhoneMcpServerRepository(
+    context: Context,
+    private val secretStore: SecretStore,
+) {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val _config = MutableStateFlow(loadConfig())
+    val config: StateFlow<PhoneMcpServerConfig> = _config.asStateFlow()
+
+    @Synchronized
+    fun updateConfig(update: (PhoneMcpServerConfig) -> PhoneMcpServerConfig): PhoneMcpServerConfig {
+        val next = normalizeConfig(update(_config.value))
+        prefs.edit()
+            .putBoolean(KEY_ENABLED, next.enabled)
+            .putInt(KEY_PORT, next.port)
+            .putBoolean(KEY_MDNS_ENABLED, next.mdnsEnabled)
+            .putBoolean(KEY_USE_VIRTUAL_DISPLAY, next.useVirtualDisplay)
+            .putString(KEY_SERVICE_NAME, next.serviceName)
+            .apply()
+        _config.value = next
+        return next
+    }
+
+    suspend fun getOrCreateBearerToken(generator: () -> String): String {
+        val existing = secretStore.getSecret(SECRET_KEY_BEARER_TOKEN)?.trim()
+        if (!existing.isNullOrEmpty()) return existing
+        val created = generator()
+        secretStore.putSecret(SECRET_KEY_BEARER_TOKEN, created)
+        return created
+    }
+
+    suspend fun regenerateBearerToken(generator: () -> String): String {
+        val fresh = generator()
+        secretStore.putSecret(SECRET_KEY_BEARER_TOKEN, fresh)
+        return fresh
+    }
+
+    private fun loadConfig(): PhoneMcpServerConfig = normalizeConfig(
+        PhoneMcpServerConfig(
+            enabled = prefs.getBoolean(KEY_ENABLED, false),
+            port = prefs.getInt(KEY_PORT, PhoneMcpServerConfig.DEFAULT_PORT),
+            mdnsEnabled = prefs.getBoolean(KEY_MDNS_ENABLED, false),
+            useVirtualDisplay = prefs.getBoolean(KEY_USE_VIRTUAL_DISPLAY, false),
+            serviceName = prefs.getString(KEY_SERVICE_NAME, PhoneMcpServerConfig.DEFAULT_SERVICE_NAME)
+                ?: PhoneMcpServerConfig.DEFAULT_SERVICE_NAME,
+        ),
+    )
+
+    private fun normalizeConfig(config: PhoneMcpServerConfig): PhoneMcpServerConfig = config.copy(
+        port = config.port.coerceIn(PhoneMcpServerConfig.MIN_PORT, PhoneMcpServerConfig.MAX_PORT),
+        serviceName = config.serviceName.trim().ifEmpty { PhoneMcpServerConfig.DEFAULT_SERVICE_NAME },
+    )
+
+    companion object {
+        private const val PREFS_NAME = "mobile_agent_phone_mcp_server_prefs"
+        private const val KEY_ENABLED = "enabled"
+        private const val KEY_PORT = "port"
+        private const val KEY_MDNS_ENABLED = "mdnsEnabled"
+        private const val KEY_USE_VIRTUAL_DISPLAY = "useVirtualDisplay"
+        private const val KEY_SERVICE_NAME = "serviceName"
+        const val SECRET_KEY_BEARER_TOKEN = "phone_mcp_server_bearer_token"
+    }
+}

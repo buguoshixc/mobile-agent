@@ -6,6 +6,7 @@ import com.mobileagent.core.model.ChatSession
 import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
 import com.mobileagent.core.model.ExecutionStepType
+import com.mobileagent.core.model.MacroPlan
 import com.mobileagent.core.model.McpAuthType
 import com.mobileagent.core.model.McpServerConfig
 import com.mobileagent.core.model.McpToolAnnotations
@@ -17,6 +18,7 @@ import com.mobileagent.core.model.MessageRole
 import com.mobileagent.core.model.ModelProfile
 import com.mobileagent.core.model.ProviderType
 import com.mobileagent.core.model.SafetyDecision
+import com.mobileagent.core.model.SkillDefinition
 import com.mobileagent.core.model.ToolRiskHint
 import com.mobileagent.core.model.ToolRiskOverride
 import kotlinx.serialization.builtins.ListSerializer
@@ -228,5 +230,38 @@ fun MemoryEntry.toEntity(): MemoryEntryEntity = MemoryEntryEntity(
     title = title,
     content = content,
     enabled = enabled,
+    updatedAt = updatedAt,
+)
+
+fun SkillEntity.toModel(): SkillDefinition = SkillDefinition(
+    id = id,
+    name = name,
+    description = description,
+    triggerKeywords = runCatching { DataJson.decodeFromString(stringListSerializer, triggerKeywordsJson) }
+        .getOrDefault(emptyList()),
+    packageNames = runCatching { DataJson.decodeFromString(stringListSerializer, packageNamesJson) }
+        .getOrDefault(emptyList()),
+    instructionsMarkdown = instructionsMarkdown,
+    mcpTools = runCatching { DataJson.decodeFromString(stringListSerializer, mcpToolsJson) }
+        .getOrDefault(emptyList()),
+    macroPlan = macroPlanJson?.takeIf { it.isNotBlank() }?.let { raw ->
+        runCatching { DataJson.decodeFromString(MacroPlan.serializer(), raw) }.getOrNull()
+    },
+    enabled = enabled,
+    createdAt = createdAt,
+    updatedAt = updatedAt,
+)
+
+fun SkillDefinition.toEntity(): SkillEntity = SkillEntity(
+    id = id,
+    name = name,
+    description = description,
+    triggerKeywordsJson = DataJson.encodeToString(stringListSerializer, triggerKeywords),
+    packageNamesJson = DataJson.encodeToString(stringListSerializer, packageNames),
+    instructionsMarkdown = instructionsMarkdown,
+    mcpToolsJson = DataJson.encodeToString(stringListSerializer, mcpTools),
+    macroPlanJson = macroPlan?.let { DataJson.encodeToString(MacroPlan.serializer(), it) },
+    enabled = enabled,
+    createdAt = createdAt,
     updatedAt = updatedAt,
 )
