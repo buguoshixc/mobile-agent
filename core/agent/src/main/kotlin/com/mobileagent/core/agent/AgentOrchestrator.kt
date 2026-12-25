@@ -20,6 +20,7 @@ import com.mobileagent.core.model.MessageRole
 import com.mobileagent.core.model.ModelRoutingConfig
 import com.mobileagent.core.model.SafetyDecision
 import com.mobileagent.core.model.ScreenState
+import com.mobileagent.core.model.SkillDefinition
 import com.mobileagent.core.model.TakeoverRequest
 import com.mobileagent.core.model.TakeoverTriggerType
 import com.mobileagent.core.model.TokenUsage
@@ -48,9 +49,11 @@ data class AgentRunConfig(
     val systemPromptOverride: String? = null,
     val activeMcpServerIds: Set<String>? = null,
     val memories: List<MemoryEntry> = emptyList(),
+    val skills: List<SkillDefinition> = emptyList(),
     val maxRetainedImageSteps: Int = 2,
     val stuckThreshold: Int = 3,
     val initialForegroundPackage: String? = null,
+    val startingStepIndex: Int = 0,
 )
 
 sealed interface AgentRunEvent {
@@ -128,7 +131,7 @@ class AgentOrchestrator(
     ): Flow<AgentRunEvent> = flow {
         val startedAt = System.currentTimeMillis()
         var totalUsage = TokenUsage()
-        var stepIndex = 0
+        var stepIndex = config.startingStepIndex.coerceAtLeast(0)
         val stuckDetector = StuckDetector(config.stuckThreshold)
 
         fun buildRun(status: AgentState, errorMessage: String? = null, finishedAt: Long? = null): ExecutionRun =
@@ -160,10 +163,19 @@ class AgentOrchestrator(
             alreadyInjectedIds = injectedAppHintIds,
         )
         injectedAppHintIds.addAll(initialAppHints.map { it.id })
+        val injectedSkillIds = mutableSetOf<String>()
+        val initialSkills = SkillPromptInjector.matchRelevantSkills(
+            skills = config.skills,
+            foregroundPackage = initialForegroundPackage,
+            conversationTexts = conversationTexts,
+            alreadyInjectedIds = injectedSkillIds,
+        )
+        injectedSkillIds.addAll(initialSkills.map { it.id })
         val systemPrompt = buildSystemPrompt(
             config = config,
             routing = routing,
             initialAppHints = initialAppHints,
+            initialSkills = initialSkills,
             initialForegroundPackage = initialForegroundPackage,
         )
         val workingMessages = mutableListOf<LlmMessage>().apply {
@@ -221,6 +233,7 @@ class AgentOrchestrator(
             if (candidatePackages.isEmpty()) return
 
             val newHints = mutableListOf<MemoryEntry>()
+            val newSkills = mutableListOf<SkillDefinition>()
             var matchedPackage: String? = null
             for (pkg in candidatePackages) {
                 val matched = MemoryPromptInjector.matchRelevantAppHints(
@@ -230,16 +243,30 @@ class AgentOrchestrator(
                     alreadyInjectedIds = injectedAppHintIds + newHints.map { it.id }.toSet(),
                 )
                 newHints.addAll(matched)
-                if (matched.isNotEmpty()) {
+                val matchedSkills = SkillPromptInjector.matchRelevantSkills(
+                    skills = config.skills,
+                    foregroundPackage = pkg,
+                    conversationTexts = conversationTexts,
+                    alreadyInjectedIds = injectedSkillIds + newSkills.map { it.id }.toSet(),
+                )
+                newSkills.addAll(matchedSkills)
+                if (matched.isNotEmpty() || matchedSkills.isNotEmpty()) {
                     matchedPackage = pkg
                 }
             }
-            if (newHints.isEmpty()) return
-
-            injectedAppHintIds.addAll(newHints.map { it.id })
             val blockPackage = matchedPackage ?: candidatePackages.first()
-            val block = MemoryPromptInjector.renderAppHintsBlock(newHints, blockPackage) ?: return
-            sink.add(LlmMessage.user(block))
+            if (newHints.isNotEmpty()) {
+                injectedAppHintIds.addAll(newHints.map { it.id })
+                MemoryPromptInjector.renderAppHintsBlock(newHints, blockPackage)?.let {
+                    sink.add(LlmMessage.user(it))
+                }
+            }
+            if (newSkills.isNotEmpty()) {
+                injectedSkillIds.addAll(newSkills.map { it.id })
+                SkillPromptInjector.renderSkillsBlock(newSkills, blockPackage)?.let {
+                    sink.add(LlmMessage.user(it))
+                }
+            }
         }
 
         suspend fun awaitPauseIfNeeded() {
@@ -831,6 +858,7 @@ class AgentOrchestrator(
         config: AgentRunConfig,
         routing: ModelRoutingConfig? = null,
         initialAppHints: List<MemoryEntry> = emptyList(),
+        initialSkills: List<SkillDefinition> = emptyList(),
         initialForegroundPackage: String? = null,
     ): String {
         val globalPreferencesBlock = MemoryPromptInjector.renderGlobalPreferences(config.memories)
@@ -838,8 +866,12 @@ class AgentOrchestrator(
             hints = initialAppHints,
             foregroundPackage = initialForegroundPackage,
         )
+        val skillsBlock = SkillPromptInjector.renderSkillsBlock(
+            skills = initialSkills,
+            foregroundPackage = initialForegroundPackage,
+        )
         if (!config.systemPromptOverride.isNullOrBlank()) {
-            val memoryBlocks = listOfNotNull(globalPreferencesBlock, appHintsBlock)
+            val memoryBlocks = listOfNotNull(globalPreferencesBlock, appHintsBlock, skillsBlock)
             if (memoryBlocks.isEmpty()) return config.systemPromptOverride
             return buildString {
                 append(config.systemPromptOverride.trimEnd())
@@ -877,6 +909,10 @@ class AgentOrchestrator(
         if (appHintsBlock != null) {
             sb.appendLine()
             sb.appendLine(appHintsBlock)
+        }
+        if (skillsBlock != null) {
+            sb.appendLine()
+            sb.appendLine(skillsBlock)
         }
         return sb.toString().trim()
     }
