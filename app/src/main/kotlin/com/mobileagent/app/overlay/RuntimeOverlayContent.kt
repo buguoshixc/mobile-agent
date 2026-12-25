@@ -832,6 +832,7 @@ private fun RunningOverlay(
     onDrag: (Float, Float) -> Unit,
 ) {
     val currentOnDrag by rememberUpdatedState(onDrag)
+    val suppressDialogCards by InAppDialogHostTracker.chatDialogHostActive.collectAsStateWithLifecycle()
     val approval = state.pendingApproval
     val takeover = state.pendingTakeover
     val isPaused = state.isPaused
@@ -935,7 +936,7 @@ private fun RunningOverlay(
             }
         }
 
-        if (approval != null) {
+        if (approval != null && !suppressDialogCards) {
             val argsPreview = remember(approval.id) { formatArgsPreview(approval.arguments) }
             Surface(
                 shape = RoundedCornerShape(16.dp),
@@ -1006,7 +1007,7 @@ private fun RunningOverlay(
             }
         }
 
-        if (takeover != null) {
+        if (takeover != null && !suppressDialogCards) {
             Surface(
                 shape = RoundedCornerShape(16.dp),
                 color = AmberContainer,

@@ -1,6 +1,9 @@
 package com.mobileagent.app.overlay
 
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -38,8 +41,32 @@ object OverlayWindowFocusPolicy {
     fun watchesOutsideTouch(mode: OverlayMode, hidden: Boolean): Boolean =
         !hidden && mode == OverlayMode.QUICK_INPUT
 
+    /**
+     * Required alongside [watchesOutsideTouch] on focusable overlay windows: without
+     * FLAG_NOT_TOUCH_MODAL, Android treats a focusable window as touch-modal and never delivers
+     * MotionEvent.ACTION_OUTSIDE when tapping outside the quick-input sheet.
+     */
+    fun isNotTouchModal(mode: OverlayMode, hidden: Boolean): Boolean =
+        !hidden && mode == OverlayMode.QUICK_INPUT
+
+    fun shouldFitImeInsets(mode: OverlayMode, hidden: Boolean): Boolean =
+        !hidden && mode == OverlayMode.QUICK_INPUT
+
     fun shouldDismissImeOnTransition(from: OverlayMode, to: OverlayMode): Boolean =
         from == OverlayMode.QUICK_INPUT && to != OverlayMode.QUICK_INPUT
+}
+
+/**
+ * Tracks whether the in-app [ChatScreen] is currently resumed and hosting full-featured approval /
+ * human-takeover dialogs so the system overlay does not render a duplicate card on top of it.
+ */
+object InAppDialogHostTracker {
+    private val _chatDialogHostActive = MutableStateFlow(false)
+    val chatDialogHostActive: StateFlow<Boolean> = _chatDialogHostActive.asStateFlow()
+
+    fun setChatDialogHostActive(active: Boolean) {
+        _chatDialogHostActive.value = active
+    }
 }
 
 /**

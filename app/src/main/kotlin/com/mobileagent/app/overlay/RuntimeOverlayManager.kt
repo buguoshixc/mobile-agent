@@ -3,12 +3,15 @@ package com.mobileagent.app.overlay
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
+import android.os.Build
 import android.provider.Settings
 import android.view.Choreographer
 import android.view.ContextThemeWrapper
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
@@ -285,7 +288,11 @@ class RuntimeOverlayManager(
             }
         }
         val view = OverlayRootView(themedContext).apply {
+            setViewTreeLifecycleOwner(owner)
+            setViewTreeViewModelStoreOwner(owner)
+            setViewTreeSavedStateRegistryOwner(owner)
             onOutsideTouch = { handleOutsideTouch() }
+            onBackPressed = { handleCollapseQuickInput() }
             addView(
                 content,
                 FrameLayout.LayoutParams(
@@ -320,7 +327,9 @@ class RuntimeOverlayManager(
         } catch (_: Throwable) {
             runCatching { content.disposeComposition() }
             clearViewTreeOwners(content)
+            clearViewTreeOwners(view)
             view.onOutsideTouch = null
+            view.onBackPressed = null
             view.removeAllViews()
             overlayView = null
             composeView = null
@@ -361,6 +370,7 @@ class RuntimeOverlayManager(
             hideSoftInputFromOverlay(view)
             listener?.let { view.removeOnLayoutChangeListener(it) }
             view.onOutsideTouch = null
+            view.onBackPressed = null
         }
         if (content != null) {
             runCatching { content.disposeComposition() }
@@ -378,6 +388,9 @@ class RuntimeOverlayManager(
         }
         if (content != null) {
             clearViewTreeOwners(content)
+        }
+        if (view != null) {
+            clearViewTreeOwners(view)
         }
         view?.removeAllViews()
         owner?.destroy()
@@ -432,15 +445,29 @@ class RuntimeOverlayManager(
         mode: OverlayMode,
     ) {
         val hidden = avoidanceGate.isHidden
-        var flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        val fitIme = OverlayWindowFocusPolicy.shouldFitImeInsets(mode, hidden)
+        var flags = if (fitIme) 0 else WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
         if (!OverlayWindowFocusPolicy.isFocusable(mode, hidden)) {
             flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         }
         if (!OverlayWindowFocusPolicy.isTouchable(mode, hidden)) {
             flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
         }
+        if (OverlayWindowFocusPolicy.isNotTouchModal(mode, hidden)) {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+        }
         if (OverlayWindowFocusPolicy.watchesOutsideTouch(mode, hidden)) {
             flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            params.fitInsetsTypes = if (fitIme) {
+                WindowInsets.Type.statusBars() or
+                    WindowInsets.Type.navigationBars() or
+                    WindowInsets.Type.ime()
+            } else {
+                WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
+            }
+            params.isFitInsetsIgnoringVisibility = false
         }
         when (mode) {
             OverlayMode.HIDDEN -> Unit
@@ -460,6 +487,7 @@ class RuntimeOverlayManager(
                 params.width = WindowManager.LayoutParams.MATCH_PARENT
                 params.height = WindowManager.LayoutParams.WRAP_CONTENT
                 params.flags = flags
+                @Suppress("DEPRECATION")
                 params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 params.x = 0
@@ -867,6 +895,7 @@ class RuntimeOverlayManager(
 
     private class OverlayRootView(context: Context) : FrameLayout(context) {
         var onOutsideTouch: (() -> Unit)? = null
+        var onBackPressed: (() -> Unit)? = null
 
         init {
             clipChildren = false
@@ -879,6 +908,16 @@ class RuntimeOverlayManager(
                 return true
             }
             return super.dispatchTouchEvent(ev)
+        }
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                    onBackPressed?.invoke()
+                }
+                return true
+            }
+            return super.dispatchKeyEvent(event)
         }
     }
 

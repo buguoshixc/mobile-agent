@@ -1,6 +1,7 @@
 package com.mobileagent.app
 
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -26,6 +27,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.mobileagent.app.service.AgentForegroundService
 import com.mobileagent.app.ui.automation.AutomationScreen
 import com.mobileagent.app.ui.automation.AutomationViewModel
 import com.mobileagent.app.ui.chat.ChatScreen
@@ -39,12 +41,19 @@ import com.mobileagent.app.ui.models.ModelsViewModel
 import com.mobileagent.app.ui.theme.MobileAgentTheme
 import com.mobileagent.app.ui.trace.TraceInspectorScreen
 import com.mobileagent.app.ui.trace.TraceInspectorViewModel
+import com.mobileagent.core.data.repository.OverlayPreferencesRepository
+import org.koin.android.ext.android.inject
 import org.koin.androidx.compose.koinViewModel
 import org.koin.core.parameter.parametersOf
 
 class MainActivity : ComponentActivity() {
+    private val overlayPreferencesRepository: OverlayPreferencesRepository by inject()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (overlayPreferencesRepository.floatingBallEnabled.value && Settings.canDrawOverlays(this)) {
+            AgentForegroundService.enableFloatingBall(this)
+        }
         enableEdgeToEdge()
         setContent {
             MobileAgentTheme {

@@ -32,6 +32,21 @@ class OverlayRuntimePolicyTest {
         assertFalse(OverlayWindowFocusPolicy.watchesOutsideTouch(OverlayMode.FLOATING_BALL, hidden = false))
         assertFalse(OverlayWindowFocusPolicy.watchesOutsideTouch(OverlayMode.RUNNING, hidden = false))
 
+        assertTrue(OverlayWindowFocusPolicy.isNotTouchModal(OverlayMode.QUICK_INPUT, hidden = false))
+        assertFalse(OverlayWindowFocusPolicy.isNotTouchModal(OverlayMode.QUICK_INPUT, hidden = true))
+        assertFalse(OverlayWindowFocusPolicy.isNotTouchModal(OverlayMode.FLOATING_BALL, hidden = false))
+        assertFalse(OverlayWindowFocusPolicy.isNotTouchModal(OverlayMode.RUNNING, hidden = false))
+
+        assertTrue(OverlayWindowFocusPolicy.shouldFitImeInsets(OverlayMode.QUICK_INPUT, hidden = false))
+        assertFalse(OverlayWindowFocusPolicy.shouldFitImeInsets(OverlayMode.QUICK_INPUT, hidden = true))
+        assertFalse(OverlayWindowFocusPolicy.shouldFitImeInsets(OverlayMode.FLOATING_BALL, hidden = false))
+        assertFalse(OverlayWindowFocusPolicy.shouldFitImeInsets(OverlayMode.RUNNING, hidden = false))
+
+        InAppDialogHostTracker.setChatDialogHostActive(true)
+        assertTrue(InAppDialogHostTracker.chatDialogHostActive.value)
+        InAppDialogHostTracker.setChatDialogHostActive(false)
+        assertFalse(InAppDialogHostTracker.chatDialogHostActive.value)
+
         assertTrue(
             OverlayWindowFocusPolicy.shouldDismissImeOnTransition(
                 from = OverlayMode.QUICK_INPUT,
