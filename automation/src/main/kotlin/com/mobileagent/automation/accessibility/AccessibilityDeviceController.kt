@@ -145,12 +145,51 @@ class AccessibilityDeviceController(
     override suspend fun dumpUiNodes(): List<RawUiNode> =
         dumpUiNodes(includeOwnApp = false)
 
-    override suspend fun dumpUiNodes(includeOwnApp: Boolean): List<RawUiNode> {
+    override suspend fun dumpUiNodes(includeOwnApp: Boolean): List<RawUiNode> =
+        dumpUiNodesForDisplay(Display.DEFAULT_DISPLAY, includeOwnApp)
+
+    suspend fun getForegroundAppForDisplay(
+        displayId: Int,
+        includeOwnApp: Boolean = false,
+    ): ForegroundAppInfo? {
+        if (displayId <= Display.DEFAULT_DISPLAY) {
+            return getForegroundApp(includeOwnApp)
+        }
+        val service = AccessibilityServiceHolder.getService() ?: return null
+        val ownPackage = context.packageName
+        val windows = runCatching { service.windowsOnAllDisplays?.get(displayId) }.getOrNull().orEmpty()
+        if (windows.isEmpty()) return null
+        val ordered = windows.sortedWith(
+            compareByDescending<AccessibilityWindowInfo> { it.isActive }
+                .thenByDescending { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .thenBy { it.id },
+        )
+        for (window in ordered) {
+            val root = runCatching { window.root }.getOrNull() ?: continue
+            val pkg = root.packageName?.toString()?.takeIf { it.isNotBlank() } ?: continue
+            if (!includeOwnApp && pkg == ownPackage) continue
+            if (!shouldIncludeWindow(window, root, ownPackage)) continue
+            return ForegroundAppInfo(
+                packageName = pkg,
+                appName = resolveAppLabel(pkg),
+            )
+        }
+        return null
+    }
+
+    suspend fun dumpUiNodesForDisplay(
+        displayId: Int,
+        includeOwnApp: Boolean = false,
+    ): List<RawUiNode> {
         val service = AccessibilityServiceHolder.getService() ?: return emptyList()
         val ownPackage = context.packageName
         val excludedPackage = if (includeOwnApp) null else ownPackage
         return try {
-            val roots = collectWindowRoots(service, ownPackage, includeOwnApp)
+            val roots = if (displayId > Display.DEFAULT_DISPLAY) {
+                collectWindowRootsForDisplay(service, displayId, ownPackage, includeOwnApp)
+            } else {
+                collectWindowRoots(service, ownPackage, includeOwnApp)
+            }
             val result = ArrayList<RawUiNode>()
             for ((windowId, root) in roots) {
                 if (result.size >= MAX_TREE_NODES) break
@@ -790,6 +829,32 @@ class AccessibilityDeviceController(
     // endregion
 
     // region UI tree collection
+
+    private fun collectWindowRootsForDisplay(
+        service: AccessibilityService,
+        displayId: Int,
+        ownPackage: String,
+        includeOwnApp: Boolean,
+    ): List<Pair<Int, AccessibilityNodeInfo>> {
+        val windows = runCatching { service.windowsOnAllDisplays?.get(displayId) }.getOrNull().orEmpty()
+        if (windows.isEmpty()) return emptyList()
+        val roots = ArrayList<Pair<Int, AccessibilityNodeInfo>>()
+        val ordered = windows.sortedWith(
+            compareByDescending<AccessibilityWindowInfo> { it.isActive }
+                .thenByDescending { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                .thenBy { it.id },
+        )
+        for (window in ordered) {
+            val root = runCatching { window.root }.getOrNull() ?: continue
+            val rootPackage = root.packageName?.toString()
+            if (rootPackage == ownPackage) {
+                if (!includeOwnApp || window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            }
+            if (!shouldIncludeWindow(window, root, ownPackage)) continue
+            roots.add(window.id to root)
+        }
+        return roots
+    }
 
     private fun collectWindowRoots(
         service: AccessibilityService,

@@ -17,4 +17,19 @@ interface IShizukuAutomationService {
     boolean startApp(String packageName) = 9;
     String getForegroundComponent() = 10;
     ParcelFileDescriptor takeScreenshotPfd() = 11;
+
+    // v0.2 Headless Virtual Display & displayId-routed automation primitives
+    int createVirtualDisplay(String name, int width, int height, int densityDpi) = 12;
+    boolean releaseVirtualDisplay(int displayId) = 13;
+    ParcelFileDescriptor takeScreenshotPfdForDisplay(int displayId) = 14;
+    String dumpUiHierarchyXmlForDisplay(int displayId) = 15;
+    boolean tapOnDisplay(int displayId, int x, int y) = 16;
+    boolean longPressOnDisplay(int displayId, int x, int y, long durationMs) = 17;
+    boolean swipeOnDisplay(int displayId, int x1, int y1, int x2, int y2, long durationMs) = 18;
+    boolean inputTextAsciiOnDisplay(int displayId, String text) = 19;
+    boolean pressKeyCodeOnDisplay(int displayId, int keyCode) = 20;
+    boolean startAppOnDisplay(int displayId, String packageName) = 21;
+    String getForegroundComponentForDisplay(int displayId) = 22;
+    boolean bringAppToMainDisplay(String packageName) = 23;
+    String getLastVirtualDisplayError() = 24;
 }

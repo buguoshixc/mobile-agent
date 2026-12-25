@@ -1,0 +1,244 @@
+package com.mobileagent.automation
+
+import com.mobileagent.core.model.ExecutionDisplayMode
+import com.mobileagent.core.model.ForegroundAppInfo
+import com.mobileagent.core.model.InstalledAppInfo
+import com.mobileagent.core.model.RawUiNode
+import com.mobileagent.core.model.UiBounds
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class VirtualDisplayRoutingTest {
+
+    private class FakeAccessibilityController(
+        var available: Boolean = true,
+    ) : DeviceController {
+        override val backendType: ControllerBackend = ControllerBackend.ACCESSIBILITY
+        var clickCalls = 0
+        var openAppCalls = mutableListOf<String>()
+
+        override suspend fun isAvailable(): Boolean = available
+        override suspend fun getDisplaySize(): Pair<Int, Int> = 1080 to 2400
+        override suspend fun getForegroundApp(): ForegroundAppInfo? =
+            ForegroundAppInfo("com.main.app", "MainApp")
+
+        override suspend fun listInstalledApps(query: String?): List<InstalledAppInfo> = emptyList()
+        override suspend fun dumpUiNodes(): List<RawUiNode> = listOf(
+            RawUiNode(nodeKey = "w1:0", text = "Main", bounds = UiBounds(0, 0, 100, 100), isClickable = true),
+        )
+
+        override suspend fun takeScreenshot(): ScreenshotResult =
+            ScreenshotResult.Success(1080, 2400, byteArrayOf(7, 7, 7))
+
+        override suspend fun click(x: Int, y: Int): ActionResult {
+            clickCalls++
+            return ActionResult.Success
+        }
+
+        override suspend fun longPress(x: Int, y: Int, durationMs: Long): ActionResult = ActionResult.Success
+        override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): ActionResult =
+            ActionResult.Success
+
+        override suspend fun inputText(text: String, targetNodeKey: String?, submit: Boolean): ActionResult =
+            ActionResult.Success
+
+        override suspend fun pressKey(key: SystemKey): ActionResult = ActionResult.Success
+        override suspend fun openApp(packageName: String): ActionResult {
+            openAppCalls.add(packageName)
+            return ActionResult.Success
+        }
+
+        override suspend fun waitForUiStable(minDelayMs: Long, quietWindowMs: Long, maxTimeoutMs: Long) = Unit
+    }
+
+    private class FakeVirtualShizukuController(
+        var available: Boolean = true,
+        var createResult: VirtualDisplayCreateResult = VirtualDisplayCreateResult.Created(
+            VirtualDisplayAllocation(displayId = 9, width = 720, height = 1600, densityDpi = 320),
+        ),
+        var screenshotResult: ScreenshotResult = ScreenshotResult.Success(720, 1600, byteArrayOf(1, 2, 3, 4)),
+    ) : VirtualDisplayCapableController {
+        override val backendType: ControllerBackend = ControllerBackend.SHIZUKU
+        var activeDisplayId: Int? = null
+        var targetDisplayId: Int = 0
+        var clickCalls = 0
+        var clickDisplayIds = mutableListOf<Int>()
+        var broughtToMainPackages = mutableListOf<String>()
+        var releasedCount = 0
+
+        override suspend fun ensureVirtualDisplay(
+            name: String,
+            width: Int,
+            height: Int,
+            densityDpi: Int,
+        ): VirtualDisplayCreateResult {
+            if (createResult is VirtualDisplayCreateResult.Created) {
+                activeDisplayId = (createResult as VirtualDisplayCreateResult.Created).allocation.displayId
+            }
+            return createResult
+        }
+
+        override suspend fun releaseVirtualDisplay(): Boolean {
+            releasedCount++
+            activeDisplayId = null
+            targetDisplayId = 0
+            return true
+        }
+
+        override fun activeVirtualDisplayId(): Int? = activeDisplayId
+
+        override suspend fun setTargetDisplayId(displayId: Int) {
+            targetDisplayId = displayId
+        }
+
+        override suspend fun bringAppToMainDisplay(packageName: String): ActionResult {
+            broughtToMainPackages.add(packageName)
+            return ActionResult.Success
+        }
+
+        override suspend fun captureDisplayPreviewJpeg(displayId: Int): ByteArray? =
+            if (displayId > 0) byteArrayOf(9, 8, 7) else null
+
+        override suspend fun isAvailable(): Boolean = available
+        override suspend fun getDisplaySize(): Pair<Int, Int> =
+            if (targetDisplayId > 0) 720 to 1600 else 1080 to 2400
+
+        override suspend fun getForegroundApp(): ForegroundAppInfo? =
+            ForegroundAppInfo("com.virtual.app", "VirtualApp")
+
+        override suspend fun listInstalledApps(query: String?): List<InstalledAppInfo> = emptyList()
+        override suspend fun dumpUiNodes(): List<RawUiNode> = emptyList()
+        override suspend fun takeScreenshot(): ScreenshotResult = screenshotResult
+        override suspend fun click(x: Int, y: Int): ActionResult {
+            if (!available) return ActionResult.Failure("Shizuku disconnected")
+            clickCalls++
+            clickDisplayIds.add(targetDisplayId)
+            return ActionResult.Success
+        }
+
+        override suspend fun longPress(x: Int, y: Int, durationMs: Long): ActionResult = ActionResult.Success
+        override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): ActionResult =
+            ActionResult.Success
+
+        override suspend fun inputText(text: String, targetNodeKey: String?, submit: Boolean): ActionResult =
+            ActionResult.Success
+
+        override suspend fun pressKey(key: SystemKey): ActionResult = ActionResult.Success
+        override suspend fun openApp(packageName: String): ActionResult = ActionResult.Success
+        override suspend fun waitForUiStable(minDelayMs: Long, quietWindowMs: Long, maxTimeoutMs: Long) = Unit
+    }
+
+    @Test
+    fun mainScreenModeUsesMainDisplayWithoutCreatingVirtualDisplay() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController()
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.MAIN_SCREEN)
+
+        val state = router.prepareDisplayForRun()
+        assertFalse(state.isVirtualDisplayActive)
+        assertEquals(ExecutionDisplayMode.MAIN_SCREEN, state.activeMode)
+        assertNull(state.fallbackReason)
+        assertNull(shizuku.activeVirtualDisplayId())
+    }
+
+    @Test
+    fun virtualDisplayModeRoutesActionsAndUpdatesPreviewAndBringsAppToMain() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController()
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+
+        val state = router.prepareDisplayForRun()
+        assertTrue(state.isVirtualDisplayActive)
+        assertEquals(9, state.displayId)
+        assertEquals(720 to 1600, router.getDisplaySize())
+        assertNull(state.fallbackReason)
+
+        assertEquals(ActionResult.Success, router.click(200, 300))
+        assertEquals(listOf(9), shizuku.clickDisplayIds)
+        assertEquals(0, a11y.clickCalls)
+
+        val shot = router.takeScreenshot()
+        assertTrue(shot is ScreenshotResult.Success)
+        assertNotNull(router.virtualDisplayPreviewFrame.value)
+
+        assertEquals(ActionResult.Success, router.bringAppToMainScreen("com.virtual.app"))
+        assertEquals(listOf("com.virtual.app"), shizuku.broughtToMainPackages)
+
+        router.releaseVirtualDisplay()
+        assertEquals(1, shizuku.releasedCount)
+        assertFalse(router.displaySessionState.value.isVirtualDisplayActive)
+    }
+
+    @Test
+    fun degradesGracefullyWithReasonWhenRomRejectsVirtualDisplay() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController(
+            createResult = VirtualDisplayCreateResult.Unavailable("MIUI SecurityException: virtual display denied"),
+        )
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+
+        val state = router.prepareDisplayForRun()
+        assertFalse(state.isVirtualDisplayActive)
+        assertEquals(ExecutionDisplayMode.MAIN_SCREEN, state.activeMode)
+        assertNotNull(state.fallbackReason)
+        assertTrue(state.fallbackReason!!.contains("MIUI SecurityException"))
+
+        assertEquals(ActionResult.Success, router.click(100, 100))
+        assertEquals(1, a11y.clickCalls)
+    }
+
+    @Test
+    fun degradesGracefullyWhenShizukuUnavailableInAutoMode() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController(available = false)
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.AUTO)
+
+        val state = router.prepareDisplayForRun()
+        assertFalse(state.isVirtualDisplayActive)
+        assertEquals(ExecutionDisplayMode.MAIN_SCREEN, state.activeMode)
+        assertNotNull(state.fallbackReason)
+        assertTrue(state.fallbackReason!!.contains("Shizuku"))
+    }
+
+    @Test
+    fun degradesMidFlightToAccessibilityWhenShizukuDropsDuringVirtualDisplayRun() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController()
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+
+        val prepared = router.prepareDisplayForRun()
+        assertTrue(prepared.isVirtualDisplayActive)
+
+        // Simulate Shizuku dying mid-run.
+        shizuku.available = false
+        val result = router.click(50, 50)
+        assertEquals(ActionResult.Success, result)
+        assertEquals(1, a11y.clickCalls)
+        assertFalse(router.displaySessionState.value.isVirtualDisplayActive)
+        assertNotNull(router.displaySessionState.value.fallbackReason)
+    }
+
+    @Test
+    fun neverBypassesFlagSecureOnVirtualDisplay() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController(
+            screenshotResult = ScreenshotResult.SecureScreenBlocked,
+        )
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+        router.prepareDisplayForRun()
+
+        val shot = router.takeScreenshot()
+        assertEquals(ScreenshotResult.SecureScreenBlocked, shot)
+    }
+}
