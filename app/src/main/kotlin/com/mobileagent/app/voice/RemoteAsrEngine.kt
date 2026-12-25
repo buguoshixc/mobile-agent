@@ -10,14 +10,17 @@ import com.mobileagent.core.data.repository.VoiceSettingsRepository
 import com.mobileagent.core.llm.RemoteAsrClient
 import com.mobileagent.core.llm.RemoteAsrRequest
 import com.mobileagent.core.llm.WavAudioEncoder
+import com.mobileagent.core.model.TraceSanitizer
 import com.mobileagent.core.model.VoiceEngineType
 import com.mobileagent.core.model.VoiceInputEngine
 import com.mobileagent.core.model.VoiceSettings
 import com.mobileagent.core.model.VoiceState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -38,7 +41,8 @@ class RemoteAsrEngine(
     @SuppressLint("MissingPermission")
     override fun startListening(): Flow<VoiceState> = channelFlow {
         val session = RecordingSession()
-        activeSession.set(session)
+        // Atomically stop any prior overlapping recording session so two AudioRecords never fight.
+        activeSession.getAndSet(session)?.cancelAndUnblock()
         try {
             send(VoiceState.Preparing)
             val settings = voiceSettingsRepository.getSettings()
@@ -100,24 +104,23 @@ class RemoteAsrEngine(
                 },
                 onFailure = { error ->
                     if (error is CancellationException) throw error
-                    val detail = error.message?.takeIf { it.isNotBlank() } ?: "请检查网络与 API 配置"
+                    val rawDetail = error.message?.takeIf { it.isNotBlank() } ?: "请检查网络与 API 配置"
+                    val detail = TraceSanitizer.sanitizeText(rawDetail)
                     send(VoiceState.Error("语音转写失败：$detail"))
                 },
             )
         } finally {
+            session.cancelAndUnblock()
             activeSession.compareAndSet(session, null)
         }
     }
 
     override suspend fun stopListening() {
-        activeSession.get()?.isRecording?.set(false)
+        activeSession.get()?.stopGracefully()
     }
 
     override fun cancel() {
-        activeSession.get()?.let { session ->
-            session.cancelled.set(true)
-            session.isRecording.set(false)
-        }
+        activeSession.get()?.cancelAndUnblock()
     }
 
     private suspend fun resolveRemoteConfig(settings: VoiceSettings): ResolvedRemoteConfig {
@@ -150,13 +153,13 @@ class RemoteAsrEngine(
         )
     }
 
+    @SuppressLint("MissingPermission")
     private suspend fun kotlinx.coroutines.channels.ProducerScope<VoiceState>.recordPcm(
         session: RecordingSession,
     ): ByteArray? {
         val output = ByteArrayOutputStream()
-        var audioRecord: AudioRecord? = null
         try {
-            if (session.cancelled.get()) return null
+            if (session.cancelled.get() || !currentCoroutineContext().isActive) return null
             val minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_ENCODING)
             if (minBufferSize <= 0) {
                 send(VoiceState.Error("当前设备无法初始化录音，请检查麦克风后重试"))
@@ -170,16 +173,24 @@ class RemoteAsrEngine(
                 AUDIO_ENCODING,
                 bufferSize,
             )
-            audioRecord = record
+            session.attachAudioRecord(record)
             if (record.state != AudioRecord.STATE_INITIALIZED) {
                 send(VoiceState.Error("无法启动麦克风录音，请检查麦克风是否被占用后重试"))
+                return null
+            }
+            if (session.cancelled.get() || !session.isRecording.get() || !currentCoroutineContext().isActive) {
                 return null
             }
 
             val buffer = ByteArray(CHUNK_BYTES)
             var totalBytes = 0
             record.startRecording()
-            while (session.isRecording.get() && !session.cancelled.get() && totalBytes < MAX_PCM_BYTES) {
+            while (
+                session.isRecording.get() &&
+                !session.cancelled.get() &&
+                currentCoroutineContext().isActive &&
+                totalBytes < MAX_PCM_BYTES
+            ) {
                 val remaining = MAX_PCM_BYTES - totalBytes
                 val read = record.read(buffer, 0, minOf(buffer.size, remaining))
                 if (read > 0) {
@@ -188,10 +199,14 @@ class RemoteAsrEngine(
                     val amplitude = WavAudioEncoder.calculateNormalizedAmplitude(buffer, read)
                     send(VoiceState.Recording(amplitude))
                 } else if (read < 0) {
+                    if (totalBytes == 0 && !session.cancelled.get() && session.isRecording.get()) {
+                        send(VoiceState.Error("麦克风录音读取异常（错误码 $read），请重试"))
+                        return null
+                    }
                     break
                 }
             }
-            if (session.cancelled.get()) return null
+            if (session.cancelled.get() || !currentCoroutineContext().isActive) return null
             return output.toByteArray()
         } catch (ce: CancellationException) {
             throw ce
@@ -204,19 +219,11 @@ class RemoteAsrEngine(
             )
             return null
         } catch (t: Throwable) {
-            send(VoiceState.Error("录音失败：${t.message ?: "未知错误"}"))
+            val detail = TraceSanitizer.sanitizeText(t.message ?: "未知错误")
+            send(VoiceState.Error("录音失败：$detail"))
             return null
         } finally {
-            val record = audioRecord
-            if (record != null) {
-                runCatching {
-                    if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        record.stop()
-                    }
-                }
-                runCatching { record.release() }
-            }
-            session.isRecording.set(false)
+            session.releaseAudioRecord()
         }
     }
 
@@ -229,6 +236,57 @@ class RemoteAsrEngine(
     private class RecordingSession {
         val isRecording = AtomicBoolean(true)
         val cancelled = AtomicBoolean(false)
+
+        private val recordLock = Any()
+        private var audioRecord: AudioRecord? = null
+        private var released = false
+
+        fun attachAudioRecord(record: AudioRecord) {
+            synchronized(recordLock) {
+                if (released) {
+                    runCatching { record.release() }
+                    return
+                }
+                audioRecord = record
+            }
+        }
+
+        fun stopGracefully() {
+            isRecording.set(false)
+            synchronized(recordLock) {
+                val record = audioRecord ?: return
+                if (!released && record.state == AudioRecord.STATE_INITIALIZED &&
+                    record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                ) {
+                    runCatching { record.stop() }
+                }
+            }
+        }
+
+        fun cancelAndUnblock() {
+            cancelled.set(true)
+            stopGracefully()
+        }
+
+        fun releaseAudioRecord() {
+            isRecording.set(false)
+            synchronized(recordLock) {
+                if (released) return
+                released = true
+                val record = audioRecord
+                audioRecord = null
+                if (record != null) {
+                    runCatching {
+                        if (record.state == AudioRecord.STATE_INITIALIZED &&
+                            record.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                        ) {
+                            record.stop()
+                        }
+                    }
+                    runCatching { record.release() }
+                }
+            }
+        }
     }
 
     private companion object {

@@ -38,8 +38,12 @@ class VoiceInputCoordinator(
             VoiceEngineType.REMOTE_OPENAI_WHISPER,
             VoiceEngineType.REMOTE_GEMINI_AUDIO -> remoteEngine
         }
+        val previousEngine = activeEngine
         val token = sessionGeneration.incrementAndGet()
         activeEngine = engine
+        if (previousEngine != null && previousEngine !== engine) {
+            runCatching { previousEngine.cancel() }
+        }
         return engine.startListening().onCompletion {
             if (sessionGeneration.get() == token && activeEngine === engine) {
                 activeEngine = null

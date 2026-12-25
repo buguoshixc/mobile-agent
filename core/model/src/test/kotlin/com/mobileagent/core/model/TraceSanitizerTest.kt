@@ -342,4 +342,43 @@ class TraceSanitizerTest {
             exportedSteps[1].jsonObject.getValue("screenshotPath").jsonPrimitive.content,
         )
     }
+
+    @Test
+    fun sanitizeTextCoversUrlQuerySecretsGoogleHeadersBasicAuthAwsPemAndOtpCodes() {
+        val input = """
+            GET https://generativelanguage.googleapis.com/v1beta/models/gemini:generateContent?key=secret-query-key&alt=sse
+            x-goog-api-key: goog-header-secret
+            Mcp-Session-Id: sess-secret-999
+            Authorization: Basic dXNlcjpwYXNzMTIzNDU2
+            inline auth Basic c2VjcmV0OnBhc3N3b3Jk
+            aws=AKIAIOSFODNN7EXAMPLE
+            gh=gho_1234567890abcdef
+            {"clientSecret":"cs-999","private_key":"pk-888","pin":"1234","cvv":987}
+            您的短信验证码：482910，请勿泄露。Verification code: 654321
+            -----BEGIN PRIVATE KEY-----
+            MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC
+            -----END PRIVATE KEY-----
+        """.trimIndent()
+
+        val output = TraceSanitizer.sanitizeText(input)
+
+        assertFalse(output.contains("secret-query-key"))
+        assertFalse(output.contains("goog-header-secret"))
+        assertFalse(output.contains("sess-secret-999"))
+        assertFalse(output.contains("dXNlcjpwYXNzMTIzNDU2"))
+        assertFalse(output.contains("c2VjcmV0OnBhc3N3b3Jk"))
+        assertFalse(output.contains("AKIAIOSFODNN7EXAMPLE"))
+        assertFalse(output.contains("gho_1234567890abcdef"))
+        assertFalse(output.contains("cs-999"))
+        assertFalse(output.contains("pk-888"))
+        assertFalse(output.contains("482910"))
+        assertFalse(output.contains("654321"))
+        assertFalse(output.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"))
+
+        assertTrue(output.contains("?key=[REDACTED]&alt=sse"))
+        assertTrue(output.contains("x-goog-api-key: [REDACTED]"))
+        assertTrue(output.contains("Mcp-Session-Id: [REDACTED]"))
+        assertTrue(output.contains("Basic [REDACTED]"))
+        assertTrue(output.contains("[REDACTED_OTP]"))
+    }
 }

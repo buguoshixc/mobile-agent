@@ -1,5 +1,6 @@
 package com.mobileagent.core.llm
 
+import com.mobileagent.core.model.TraceSanitizer
 import com.mobileagent.core.model.VoiceEngineType
 import io.ktor.client.HttpClient
 import io.ktor.client.request.forms.MultiPartFormDataContent
@@ -98,8 +99,9 @@ class RemoteAsrClient(private val httpClient: HttpClient) {
         }
         val rawBody = response.bodyAsText()
         if (!response.status.isSuccess()) {
+            val safeBody = TraceSanitizer.sanitizeText(rawBody.take(500))
             throw IllegalStateException(
-                "OpenAI Whisper 转写失败 (${response.status.value}): ${rawBody.take(500)}",
+                "OpenAI Whisper 转写失败 (${response.status.value}): $safeBody",
             )
         }
         return parseWhisperResponse(rawBody)
@@ -121,7 +123,7 @@ class RemoteAsrClient(private val httpClient: HttpClient) {
     private suspend fun transcribeWithGeminiAudio(request: RemoteAsrRequest): String {
         val baseUrl = request.baseUrl.trim().trimEnd('/')
         val cleanModelId = request.modelId.trim().removePrefix("models/")
-        val endpoint = "$baseUrl/models/$cleanModelId:generateContent?key=${request.apiKey}"
+        val endpoint = "$baseUrl/models/$cleanModelId:generateContent"
         val promptText = request.prompt.trim().ifBlank { DEFAULT_GEMINI_TRANSCRIPTION_PROMPT }
         val encodedAudio = Base64.getEncoder().encodeToString(request.audioBytes)
         val payload = buildJsonObject {
@@ -155,12 +157,16 @@ class RemoteAsrClient(private val httpClient: HttpClient) {
         }
         val response = httpClient.post(endpoint) {
             contentType(ContentType.Application.Json)
+            if (request.apiKey.isNotBlank()) {
+                header("x-goog-api-key", request.apiKey)
+            }
             setBody(json.encodeToString(JsonObject.serializer(), payload))
         }
         val rawBody = response.bodyAsText()
         if (!response.status.isSuccess()) {
+            val safeBody = TraceSanitizer.sanitizeText(rawBody.take(500))
             throw IllegalStateException(
-                "Gemini 音频转写失败 (${response.status.value}): ${rawBody.take(500)}",
+                "Gemini 音频转写失败 (${response.status.value}): $safeBody",
             )
         }
         return parseGeminiResponse(rawBody)

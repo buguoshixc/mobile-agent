@@ -141,9 +141,11 @@ class RemoteAsrClientTest {
     fun geminiAudioSendsInlineDataAndParsesJoinedCandidateText() = runTest {
         val audioBytes = "hello-audio".toByteArray()
         var capturedUrl = ""
+        var capturedApiKeyHeader = ""
         var capturedBody = ""
         val engine = MockEngine { request ->
             capturedUrl = request.url.toString()
+            capturedApiKeyHeader = request.headers["x-goog-api-key"].orEmpty()
             capturedBody = request.body.toByteArray().decodeToString()
             respond(
                 content = """
@@ -183,9 +185,11 @@ class RemoteAsrClientTest {
             assertTrue(result.isSuccess)
             assertEquals("你好世界", result.getOrNull())
             assertEquals(
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=gem-test-key",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
                 capturedUrl,
             )
+            assertFalse(capturedUrl.contains("gem-test-key"))
+            assertEquals("gem-test-key", capturedApiKeyHeader)
             val body = Json.parseToJsonElement(capturedBody).jsonObject
             val parts = body.getValue("contents").jsonArray[0].jsonObject
                 .getValue("parts").jsonArray

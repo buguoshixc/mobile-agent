@@ -18,6 +18,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class AndroidSpeechRecognizerEngine(
     context: Context,
@@ -26,8 +27,10 @@ class AndroidSpeechRecognizerEngine(
 
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val sessionSeq = AtomicLong(0L)
 
-    // All recognizer interactions happen on the main thread.
+    // All recognizer interactions happen strictly on the main thread.
+    @Volatile
     private var session: RecognizerSession? = null
 
     override fun startListening(): Flow<VoiceState> = callbackFlow {
@@ -52,8 +55,7 @@ class AndroidSpeechRecognizerEngine(
 
         session?.let { previous ->
             session = null
-            runCatching { previous.recognizer.cancel() }
-            previous.destroy()
+            previous.cancelAndDestroy()
             previous.closeFlow()
         }
 
@@ -65,7 +67,17 @@ class AndroidSpeechRecognizerEngine(
             awaitClose { }
             return@callbackFlow
         }
-        val currentSession = RecognizerSession(recognizer) { close() }
+        val sessionId = sessionSeq.incrementAndGet()
+        val currentSession = RecognizerSession(
+            id = sessionId,
+            recognizer = recognizer,
+            mainHandler = mainHandler,
+            closeChannel = { close() },
+            onWatchdogTimeout = {
+                trySend(VoiceState.Error("系统语音识别响应超时，请重试"))
+                close()
+            },
+        )
         session = currentSession
 
         var lastAmplitude = 0f
@@ -92,9 +104,13 @@ class AndroidSpeechRecognizerEngine(
 
             override fun onBufferReceived(buffer: ByteArray?) = Unit
 
-            override fun onEndOfSpeech() = Unit
+            override fun onEndOfSpeech() {
+                trySend(VoiceState.Transcribing)
+                currentSession.armResultWatchdog()
+            }
 
             override fun onError(error: Int) {
+                currentSession.clearResultWatchdog()
                 trySend(
                     VoiceState.Error(
                         message = friendlyErrorMessage(error),
@@ -105,6 +121,7 @@ class AndroidSpeechRecognizerEngine(
             }
 
             override fun onResults(results: Bundle?) {
+                currentSession.clearResultWatchdog()
                 val text = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
@@ -145,24 +162,28 @@ class AndroidSpeechRecognizerEngine(
             if (session === currentSession) {
                 session = null
             }
-            currentSession.destroy()
+            currentSession.cancelAndDestroy()
         }
     }.flowOn(Dispatchers.Main.immediate)
 
     override suspend fun stopListening() {
         withContext(Dispatchers.Main.immediate) {
             val current = session ?: return@withContext
+            current.armResultWatchdog()
             runCatching { current.recognizer.stopListening() }
         }
     }
 
     override fun cancel() {
+        // Capture target session BEFORE posting to Main so an off-main cancel() can never kill a
+        // newer session started synchronously on the Main thread.
+        val target = session ?: return
         runOnMain {
-            val current = session ?: return@runOnMain
-            session = null
-            runCatching { current.recognizer.cancel() }
-            current.destroy()
-            current.closeFlow()
+            if (session === target) {
+                session = null
+            }
+            target.cancelAndDestroy()
+            target.closeFlow()
         }
     }
 
@@ -188,19 +209,66 @@ class AndroidSpeechRecognizerEngine(
     }
 
     private class RecognizerSession(
+        val id: Long,
         val recognizer: SpeechRecognizer,
+        private val mainHandler: Handler,
         private val closeChannel: () -> Unit,
+        private val onWatchdogTimeout: () -> Unit,
     ) {
         private val destroyed = AtomicBoolean(false)
+        private val watchdogRunnable = Runnable {
+            if (!destroyed.get()) {
+                cancelAndDestroy()
+                onWatchdogTimeout()
+            }
+        }
+
+        fun armResultWatchdog() {
+            if (destroyed.get()) return
+            runOnMain {
+                if (destroyed.get()) return@runOnMain
+                mainHandler.removeCallbacks(watchdogRunnable)
+                mainHandler.postDelayed(watchdogRunnable, STOP_RESULT_TIMEOUT_MS)
+            }
+        }
+
+        fun clearResultWatchdog() {
+            mainHandler.removeCallbacks(watchdogRunnable)
+        }
+
+        fun cancelAndDestroy() {
+            if (!destroyed.compareAndSet(false, true)) return
+            runOnMain {
+                mainHandler.removeCallbacks(watchdogRunnable)
+                runCatching { recognizer.cancel() }
+                runCatching { recognizer.setRecognitionListener(null) }
+                runCatching { recognizer.destroy() }
+            }
+        }
 
         fun destroy() {
             if (!destroyed.compareAndSet(false, true)) return
-            runCatching { recognizer.setRecognitionListener(null) }
-            runCatching { recognizer.destroy() }
+            runOnMain {
+                mainHandler.removeCallbacks(watchdogRunnable)
+                runCatching { recognizer.setRecognitionListener(null) }
+                runCatching { recognizer.destroy() }
+            }
         }
 
         fun closeFlow() {
             runCatching { closeChannel() }
         }
+
+        private fun runOnMain(block: () -> Unit) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                block()
+            } else {
+                mainHandler.post(block)
+            }
+        }
+    }
+
+    private companion object {
+        const val STOP_RESULT_TIMEOUT_MS = 10_000L
     }
 }
