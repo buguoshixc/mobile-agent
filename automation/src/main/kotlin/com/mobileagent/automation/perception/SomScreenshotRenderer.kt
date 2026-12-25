@@ -36,6 +36,9 @@ class SomScreenshotRenderer(
     private val maxCacheBytes: Long = MAX_TRACE_CACHE_BYTES,
     private val maxCacheAgeMs: Long = TraceAttachmentCacheManager.DEFAULT_MAX_AGE_MS,
 ) {
+    val targetMaxLongEdgePx: Int
+        get() = maxLongEdgePx
+
     fun render(
         screenshot: Bitmap,
         nodes: List<CompactUiNode>,
@@ -46,7 +49,7 @@ class SomScreenshotRenderer(
         stepIndex: Int? = null,
         timestampMs: Long = System.currentTimeMillis(),
     ): SomRenderResult? {
-        if (screenshot.width <= 0 || screenshot.height <= 0) return null
+        if (screenshot.isRecycled || screenshot.width <= 0 || screenshot.height <= 0) return null
         val (canvasWidth, canvasHeight) = SomCoordinateMapper.scaleForSom(
             originalWidth = screenshot.width,
             originalHeight = screenshot.height,

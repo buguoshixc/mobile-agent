@@ -23,17 +23,24 @@ import com.mobileagent.automation.NoOpOverlayAvoidanceController
 import com.mobileagent.automation.OverlayAvoidanceController
 import com.mobileagent.automation.ScreenshotResult
 import com.mobileagent.automation.SystemKey
+import com.mobileagent.automation.perception.ScreenshotRetryPolicy
+import com.mobileagent.automation.perception.ScreenshotSecurityDetector
 import com.mobileagent.core.model.ForegroundAppInfo
 import com.mobileagent.core.model.InstalledAppInfo
 import com.mobileagent.core.model.RawUiNode
+import com.mobileagent.core.model.SomCoordinateMapper
 import com.mobileagent.core.model.UiBounds
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
+import kotlin.math.max
 
 /**
  * Default [DeviceController] backend built on Android's AccessibilityService API.
@@ -45,8 +52,10 @@ class AccessibilityDeviceController(
     private val context: Context,
     private val overlayAvoidance: OverlayAvoidanceController = NoOpOverlayAvoidanceController,
     private val stabilityWaiter: UiStabilityWaiter = UiStabilityWaiter(),
+    private val screenshotRetryPolicy: ScreenshotRetryPolicy = ScreenshotRetryPolicy(),
 ) : DeviceController {
     override val backendType: ControllerBackend = ControllerBackend.ACCESSIBILITY
+    private val lastScreenshotAttemptMs = AtomicLong(0L)
 
     override suspend fun isAvailable(): Boolean = AccessibilityServiceHolder.getService() != null
 
@@ -157,7 +166,7 @@ class AccessibilityDeviceController(
     override suspend fun takeScreenshot(): ScreenshotResult = overlayAvoidance.withHiddenForAction {
         val service = AccessibilityServiceHolder.getService()
             ?: return@withHiddenForAction ScreenshotResult.Error("无障碍服务未连接")
-        takeScreenshotInternal(service, retriesLeft = 1)
+        takeScreenshotInternal(service)
     }
 
     override suspend fun click(x: Int, y: Int): ActionResult = performGesture {
@@ -205,20 +214,34 @@ class AccessibilityDeviceController(
             null
         } ?: return ActionResult.Failure("未找到可输入文本的目标节点")
 
+        val wasFocused = runCatching { target.isFocused }.getOrDefault(false)
         focusNode(target)
+        var activeTarget = target
+        if (!wasFocused) {
+            delay(FOCUS_SETTLE_DELAY_MS)
+            runCatching { activeTarget.refresh() }
+            if (!runCatching { activeTarget.isFocused }.getOrDefault(false)) {
+                val newlyFocused = runCatching {
+                    service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                }.getOrNull()
+                if (newlyFocused != null && runCatching { newlyFocused.isEditable }.getOrDefault(false)) {
+                    activeTarget = newlyFocused
+                }
+            }
+        }
 
         val setTextArgs = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         val setTextOk = try {
-            target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArgs)
+            activeTarget.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArgs)
         } catch (t: Throwable) {
             false
         }
         val inputOk = if (setTextOk) {
             true
         } else {
-            pasteFromClipboard(target, text)
+            pasteFromClipboard(service, activeTarget, text)
         }
         if (!inputOk) {
             return ActionResult.Failure("设置文本失败：ACTION_SET_TEXT 与剪贴板粘贴均未生效")
@@ -227,12 +250,12 @@ class AccessibilityDeviceController(
         if (submit) {
             // Best effort: the node may be refreshed by the app after the text change.
             try {
-                target.refresh()
+                activeTarget.refresh()
             } catch (_: Throwable) {
                 // Ignore stale-node refresh failures and still try to submit.
             }
             try {
-                target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                activeTarget.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
             } catch (_: Throwable) {
                 // ACTION_IME_ENTER is best effort; some IMEs/fields do not support it.
             }
@@ -288,28 +311,60 @@ class AccessibilityDeviceController(
 
     // region Screenshot
 
-    private suspend fun takeScreenshotInternal(service: AccessibilityService, retriesLeft: Int): ScreenshotResult {
-        return when (val capture = captureOnce(service)) {
-            is ScreenshotCapture.Success -> encodeScreenshot(capture.result)
-            is ScreenshotCapture.Failure -> when {
-                capture.errorCode == ERROR_CODE_SECURE_WINDOW -> ScreenshotResult.SecureScreenBlocked
-                capture.errorCode == ERROR_CODE_INTERVAL_TOO_SHORT && retriesLeft > 0 -> {
-                    delay(SCREENSHOT_INTERVAL_RETRY_DELAY_MS)
-                    takeScreenshotInternal(service, retriesLeft - 1)
+    private suspend fun takeScreenshotInternal(service: AccessibilityService): ScreenshotResult {
+        val proactiveDelay = screenshotRetryPolicy.requiredProactiveDelayMs(
+            lastAttemptMs = lastScreenshotAttemptMs.get(),
+            nowMs = System.currentTimeMillis(),
+        )
+        if (proactiveDelay > 0L) {
+            delay(proactiveDelay)
+        }
+
+        var attempt = 0
+        while (true) {
+            lastScreenshotAttemptMs.set(System.currentTimeMillis())
+            when (val capture = captureOnce(service)) {
+                is ScreenshotCapture.Success -> {
+                    return withContext(Dispatchers.Default) {
+                        encodeScreenshot(capture.result)
+                    }
                 }
-                capture.errorReason != null ->
-                    ScreenshotResult.Error("takeScreenshot failed: ${capture.errorReason}")
-                else -> ScreenshotResult.Error("takeScreenshot failed: code=${capture.errorCode}")
+
+                is ScreenshotCapture.Failure -> when {
+                    capture.errorCode == ERROR_CODE_SECURE_WINDOW -> return ScreenshotResult.SecureScreenBlocked
+                    capture.errorCode == ERROR_CODE_INTERVAL_TOO_SHORT -> {
+                        val backoffMs = screenshotRetryPolicy.retryDelayForAttempt(attempt)
+                        if (backoffMs != null) {
+                            attempt++
+                            delay(backoffMs)
+                            continue
+                        }
+                        return ScreenshotResult.Error(
+                            "takeScreenshot failed: rate-limited after $attempt retries (code=${capture.errorCode})",
+                        )
+                    }
+
+                    capture.errorReason != null ->
+                        return ScreenshotResult.Error("takeScreenshot failed: ${capture.errorReason}")
+
+                    else -> return ScreenshotResult.Error("takeScreenshot failed: code=${capture.errorCode}")
+                }
             }
         }
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     private suspend fun captureOnce(service: AccessibilityService): ScreenshotCapture =
         suspendCancellableCoroutine { continuation ->
             val callback = object : AccessibilityService.TakeScreenshotCallback {
                 override fun onSuccess(screenshot: AndroidScreenshotResult) {
                     if (continuation.isActive) {
-                        continuation.resume(ScreenshotCapture.Success(screenshot))
+                        continuation.resume(ScreenshotCapture.Success(screenshot)) { _, _, _ ->
+                            // Coroutine cancelled concurrently with resume: prevent HardwareBuffer FD leak.
+                            runCatching { screenshot.hardwareBuffer.close() }
+                        }
+                    } else {
+                        runCatching { screenshot.hardwareBuffer.close() }
                     }
                 }
 
@@ -337,6 +392,7 @@ class AccessibilityDeviceController(
         val hardwareBuffer = result.hardwareBuffer
         var hardwareBitmap: Bitmap? = null
         var softwareBitmap: Bitmap? = null
+        var scaledBitmap: Bitmap? = null
         try {
             val wrapped = Bitmap.wrapHardwareBuffer(hardwareBuffer, result.colorSpace)
                 ?: return ScreenshotResult.Error("takeScreenshot returned an unusable hardware buffer")
@@ -344,15 +400,44 @@ class AccessibilityDeviceController(
             val copied = wrapped.copy(Bitmap.Config.ARGB_8888, false)
                 ?: return ScreenshotResult.Error("takeScreenshot failed to copy hardware bitmap")
             softwareBitmap = copied
+            // Release hardware wrapper eagerly so native graphics memory drops before scaling/encoding.
+            runCatching { wrapped.recycle() }
+            hardwareBitmap = null
+
+            // Android 11-13 returns an all-black content surface instead of ERROR_TAKE_SCREENSHOT_SECURE_WINDOW.
+            val looksSecure = ScreenshotSecurityDetector.isBlankOrSecurePixels(copied.width, copied.height) { x, y ->
+                copied.getPixel(x, y)
+            }
+            if (looksSecure) {
+                return ScreenshotResult.SecureScreenBlocked
+            }
+
+            val targetBitmap = if (max(copied.width, copied.height) > MAX_SCREENSHOT_LONG_EDGE_PX) {
+                val (scaledW, scaledH) = SomCoordinateMapper.scaleForSom(
+                    originalWidth = copied.width,
+                    originalHeight = copied.height,
+                    maxLongEdgePx = MAX_SCREENSHOT_LONG_EDGE_PX,
+                )
+                val scaled = Bitmap.createScaledBitmap(copied, scaledW, scaledH, true)
+                scaledBitmap = scaled
+                if (scaled !== copied) {
+                    runCatching { copied.recycle() }
+                    softwareBitmap = null
+                }
+                scaled
+            } else {
+                copied
+            }
+
             val bytes = ByteArrayOutputStream().use { out ->
-                val compressed = copied.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_JPEG_QUALITY, out)
+                val compressed = targetBitmap.compress(Bitmap.CompressFormat.JPEG, SCREENSHOT_JPEG_QUALITY, out)
                 if (!compressed) return ScreenshotResult.Error("takeScreenshot failed to compress JPEG")
                 out.toByteArray()
             }
             if (bytes.isEmpty()) return ScreenshotResult.Error("takeScreenshot produced empty JPEG data")
             return ScreenshotResult.Success(
-                width = copied.width,
-                height = copied.height,
+                width = targetBitmap.width,
+                height = targetBitmap.height,
                 imageBytes = bytes,
                 mimeType = JPEG_MIME_TYPE,
             )
@@ -361,6 +446,7 @@ class AccessibilityDeviceController(
         } finally {
             runCatching { hardwareBitmap?.recycle() }
             runCatching { softwareBitmap?.recycle() }
+            runCatching { scaledBitmap?.recycle() }
             runCatching { hardwareBuffer.close() }
         }
     }
@@ -526,25 +612,67 @@ class AccessibilityDeviceController(
         }
     }
 
-    private suspend fun pasteFromClipboard(target: AccessibilityNodeInfo, text: String): Boolean {
-        val clipboardWritten = withContext(Dispatchers.Main) {
+    private suspend fun pasteFromClipboard(
+        service: AccessibilityService,
+        target: AccessibilityNodeInfo,
+        text: String,
+    ): Boolean {
+        val (clipboardWritten, previousClip) = withContext(Dispatchers.Main.immediate) {
             try {
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                // Prefer the AccessibilityService context over bare Application context for better
+                // Android 10+ background clipboard write reliability across OEM ROMs.
+                val clipboard = (service.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+                    ?: (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
                 if (clipboard == null) {
-                    false
+                    false to null
                 } else {
+                    val saved = runCatching { clipboard.primaryClip }.getOrNull()
                     clipboard.setPrimaryClip(ClipData.newPlainText(INPUT_CLIP_LABEL, text))
-                    true
+                    true to saved
                 }
             } catch (t: Throwable) {
-                false
+                false to null
             }
         }
         if (!clipboardWritten) return false
-        return try {
-            target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-        } catch (t: Throwable) {
-            false
+
+        var pasted = false
+        try {
+            delay(CLIPBOARD_SETTLE_DELAY_MS)
+            runCatching { target.refresh() }
+            pasted = try {
+                target.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            } catch (t: Throwable) {
+                false
+            }
+            if (!pasted) {
+                val focused = runCatching {
+                    service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                }.getOrNull()
+                if (focused != null) {
+                    pasted = try {
+                        focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                    } catch (t: Throwable) {
+                        false
+                    }
+                }
+            }
+            return pasted
+        } finally {
+            if (previousClip != null) {
+                withContext(NonCancellable) {
+                    if (pasted) {
+                        delay(CLIPBOARD_RESTORE_DELAY_MS)
+                    }
+                    withContext(Dispatchers.Main.immediate) {
+                        runCatching {
+                            val clipboard = (service.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+                                ?: (context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager)
+                            clipboard?.setPrimaryClip(previousClip)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -779,8 +907,11 @@ class AccessibilityDeviceController(
         private const val CLICK_DURATION_MS = 60L
         private const val MAX_GESTURE_DURATION_MS = 60_000L
         private const val OPEN_APP_MIN_DELAY_MS = 600L
+        private const val FOCUS_SETTLE_DELAY_MS = 120L
+        private const val CLIPBOARD_SETTLE_DELAY_MS = 60L
+        private const val CLIPBOARD_RESTORE_DELAY_MS = 150L
         private const val SCREENSHOT_JPEG_QUALITY = 85
-        private const val SCREENSHOT_INTERVAL_RETRY_DELAY_MS = 1050L
+        private const val MAX_SCREENSHOT_LONG_EDGE_PX = 1440
         private const val JPEG_MIME_TYPE = "image/jpeg"
         private const val INPUT_CLIP_LABEL = "mobile_agent_input"
 

@@ -98,8 +98,20 @@ class HybridScreenPerceptor(
         runId: String?,
         stepIndex: Int?,
     ): SomRenderResult? {
+        val bytes = screenshot.imageBytes
         val bitmap = try {
-            BitmapFactory.decodeByteArray(screenshot.imageBytes, 0, screenshot.imageBytes.size)
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+            val sampleSize = BitmapDownsampleCalculator.calculateInSampleSize(
+                srcWidth = boundsOpts.outWidth,
+                srcHeight = boundsOpts.outHeight,
+                maxLongEdgePx = somRenderer.targetMaxLongEdgePx,
+            )
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
         } catch (t: Throwable) {
             null
         } ?: return null

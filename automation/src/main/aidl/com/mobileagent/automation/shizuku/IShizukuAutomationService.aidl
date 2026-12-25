@@ -1,5 +1,7 @@
 package com.mobileagent.automation.shizuku;
 
+import android.os.ParcelFileDescriptor;
+
 interface IShizukuAutomationService {
     // AIDL requires either every method or no method to declare a transaction id. All methods use
     // explicit ids so destroy() can keep Shizuku's reserved id 16777114.
@@ -14,4 +16,5 @@ interface IShizukuAutomationService {
     boolean pressKeyCode(int keyCode) = 8;
     boolean startApp(String packageName) = 9;
     String getForegroundComponent() = 10;
+    ParcelFileDescriptor takeScreenshotPfd() = 11;
 }

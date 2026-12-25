@@ -10,8 +10,10 @@ import android.content.pm.PackageManager
 import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Color
+import android.os.DeadObjectException
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.RemoteException
 import android.view.WindowManager
 import com.mobileagent.automation.ActionResult
 import com.mobileagent.automation.ControllerBackend
@@ -23,12 +25,20 @@ import com.mobileagent.automation.SystemKey
 import com.mobileagent.automation.accessibility.AccessibilityDeviceController
 import com.mobileagent.automation.accessibility.AccessibilityServiceHolder
 import com.mobileagent.automation.accessibility.UiStabilityWaiter
+import com.mobileagent.automation.perception.BitmapDownsampleCalculator
+import com.mobileagent.automation.perception.ScreenshotSecurityDetector
 import com.mobileagent.core.model.ForegroundAppInfo
 import com.mobileagent.core.model.InstalledAppInfo
 import com.mobileagent.core.model.RawUiNode
+import com.mobileagent.core.model.SomCoordinateMapper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -36,6 +46,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import java.io.ByteArrayOutputStream
 import java.util.Locale
+import kotlin.coroutines.resume
+import kotlin.math.max
 
 /**
  * Optional high-privilege [DeviceController] backend that drives a shell-uid Shizuku UserService
@@ -52,15 +64,25 @@ class ShizukuDeviceController(
 
     private val userServiceArgs: Shizuku.UserServiceArgs = Shizuku.UserServiceArgs(
         ComponentName(context, ShizukuAutomationUserService::class.java),
-    ).daemon(false).processNameSuffix("automation").debuggable(false).version(1)
+    ).daemon(false).processNameSuffix("automation").debuggable(false).version(USER_SERVICE_VERSION)
 
+    private val ipcScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bindMutex = Mutex()
     private val connectionLock = Any()
 
     @Volatile
     private var userService: IShizukuAutomationService? = null
 
+    private var boundBinder: IBinder? = null
     private var pendingConnection: CompletableDeferred<IShizukuAutomationService?>? = null
+
+    private val deathRecipient = IBinder.DeathRecipient {
+        invalidateDeadService()
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        invalidateDeadService()
+    }
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -71,8 +93,18 @@ class ShizukuDeviceController(
                     null
                 }
             }
-            userService = service
             synchronized(connectionLock) {
+                unlinkBoundBinderLocked()
+                if (binder != null && service != null) {
+                    val linked = runCatching {
+                        binder.linkToDeath(deathRecipient, 0)
+                        true
+                    }.getOrDefault(false)
+                    if (linked) {
+                        boundBinder = binder
+                    }
+                }
+                userService = service
                 pendingConnection?.let { waiter ->
                     if (!waiter.isCompleted) waiter.complete(service)
                 }
@@ -81,14 +113,12 @@ class ShizukuDeviceController(
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            userService = null
-            synchronized(connectionLock) {
-                pendingConnection?.let { waiter ->
-                    if (!waiter.isCompleted) waiter.complete(null)
-                }
-                pendingConnection = null
-            }
+            invalidateDeadService()
         }
+    }
+
+    init {
+        runCatching { Shizuku.addBinderDeadListener(binderDeadListener) }
     }
 
     // region Shizuku availability & lifecycle
@@ -118,13 +148,7 @@ class ShizukuDeviceController(
      * Releases the bound UserService. Safe to call repeatedly (e.g. from a service's onDestroy).
      */
     fun unbind() {
-        synchronized(connectionLock) {
-            pendingConnection?.let { waiter ->
-                if (!waiter.isCompleted) waiter.complete(null)
-            }
-            pendingConnection = null
-        }
-        userService = null
+        invalidateDeadService()
         try {
             Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
         } catch (_: Throwable) {
@@ -134,11 +158,43 @@ class ShizukuDeviceController(
 
     override suspend fun isAvailable(): Boolean = isShizukuBinderAlive() && hasShizukuPermission()
 
+    private fun invalidateDeadService() {
+        synchronized(connectionLock) {
+            unlinkBoundBinderLocked()
+            userService = null
+            pendingConnection?.let { waiter ->
+                if (!waiter.isCompleted) waiter.complete(null)
+            }
+            pendingConnection = null
+        }
+    }
+
+    private fun unlinkBoundBinderLocked() {
+        val currentBinder = boundBinder
+        boundBinder = null
+        if (currentBinder != null) {
+            runCatching { currentBinder.unlinkToDeath(deathRecipient, 0) }
+        }
+    }
+
+    private fun currentLiveService(): IShizukuAutomationService? {
+        val existing = userService ?: return null
+        val alive = runCatching {
+            val binder = existing.asBinder()
+            binder != null && binder.isBinderAlive && binder.pingBinder()
+        }.getOrDefault(false)
+        if (!alive) {
+            invalidateDeadService()
+            return null
+        }
+        return existing
+    }
+
     private suspend fun obtainUserService(): IShizukuAutomationService? {
-        userService?.let { return it }
+        currentLiveService()?.let { return it }
         if (!isShizukuBinderAlive() || !hasShizukuPermission()) return null
         return bindMutex.withLock {
-            userService?.let { return@withLock it }
+            currentLiveService()?.let { return@withLock it }
             if (!isShizukuBinderAlive() || !hasShizukuPermission()) return@withLock null
 
             val waiter = CompletableDeferred<IShizukuAutomationService?>()
@@ -148,14 +204,13 @@ class ShizukuDeviceController(
                 val bound = withTimeoutOrNull(BIND_TIMEOUT_MS) { waiter.await() }
                 if (bound == null) {
                     // Timed out or the service died while connecting: release the half-open binding.
-                    try {
-                        Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
-                    } catch (_: Throwable) {
-                        // Best effort cleanup.
-                    }
+                    runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
                 }
                 bound
             } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
+                }
                 throw e
             } catch (t: Throwable) {
                 null
@@ -164,6 +219,36 @@ class ShizukuDeviceController(
                     if (pendingConnection === waiter) pendingConnection = null
                 }
             }
+        }
+    }
+
+    /**
+     * Executes a blocking Binder IPC call in a cancellable wrapper so Emergency Stop immediately
+     * cancels waiting coroutines (and restores overlay visibility in `finally`) instead of blocking
+     * for 15-20s on a hung shell command.
+     */
+    private suspend fun <T> runCancellableIpc(
+        fallback: T,
+        block: () -> T,
+    ): T = suspendCancellableCoroutine { continuation ->
+        val job = ipcScope.launch {
+            val outcome = try {
+                block()
+            } catch (e: DeadObjectException) {
+                invalidateDeadService()
+                fallback
+            } catch (e: RemoteException) {
+                invalidateDeadService()
+                fallback
+            } catch (t: Throwable) {
+                fallback
+            }
+            if (continuation.isActive) {
+                continuation.resume(outcome)
+            }
+        }
+        continuation.invokeOnCancellation {
+            job.cancel()
         }
     }
 
@@ -206,11 +291,14 @@ class ShizukuDeviceController(
             }
         }
 
-        val component = try {
-            obtainUserService()?.getForegroundComponent()
-        } catch (t: Throwable) {
+        val service = obtainUserService()
+        val component = if (service != null) {
+            runCancellableIpc(null) { service.getForegroundComponent() }
+                ?.trim()
+                ?.takeIf { it.contains('/') }
+        } else {
             null
-        }?.trim()?.takeIf { it.contains('/') }
+        }
         if (component != null) {
             val pkg = component.substringBefore('/').trim()
             if (pkg.isNotEmpty()) {
@@ -288,13 +376,7 @@ class ShizukuDeviceController(
         }
 
         val service = obtainUserService() ?: return emptyList()
-        val xml = withContext(Dispatchers.IO) {
-            try {
-                service.dumpUiHierarchyXml()
-            } catch (t: Throwable) {
-                null
-            }
-        }
+        val xml = runCancellableIpc(null) { service.dumpUiHierarchyXml() }
         if (xml.isNullOrBlank()) return emptyList()
         return withContext(Dispatchers.Default) {
             try {
@@ -308,13 +390,8 @@ class ShizukuDeviceController(
     override suspend fun takeScreenshot(): ScreenshotResult = overlayAvoidance.withHiddenForAction {
         val service = obtainUserService()
             ?: return@withHiddenForAction ScreenshotResult.Error("Shizuku 用户服务未连接")
-        val pngBytes = withContext(Dispatchers.IO) {
-            try {
-                service.takeScreenshotPng()
-            } catch (t: Throwable) {
-                null
-            }
-        } ?: return@withHiddenForAction ScreenshotResult.Error("Shizuku 截屏失败：未返回数据")
+        val pngBytes = runCancellableIpc(null) { readScreenshotBytesFromService(service) }
+            ?: return@withHiddenForAction ScreenshotResult.Error("Shizuku 截屏失败：未返回数据")
         if (pngBytes.isEmpty()) return@withHiddenForAction ScreenshotResult.SecureScreenBlocked
         withContext(Dispatchers.Default) { decodeAndCompressScreenshot(pngBytes) }
     }
@@ -356,15 +433,15 @@ class ShizukuDeviceController(
             ?: return ActionResult.Failure("Shizuku 用户服务未连接")
         return try {
             val inputOk = if (isPureAsciiText(text)) {
-                withContext(Dispatchers.IO) { service.inputTextAscii(text) }
+                runCancellableIpc(false) { service.inputTextAscii(text) }
             } else {
                 // Unicode text cannot be sent through `input text`; write the clipboard and paste.
                 val clipboardOk = setClipboardOnMain(text)
-                clipboardOk && withContext(Dispatchers.IO) { service.pressKeyCode(KEYCODE_PASTE) }
+                clipboardOk && runCancellableIpc(false) { service.pressKeyCode(KEYCODE_PASTE) }
             }
             if (!inputOk) return ActionResult.Failure("Shizuku 文本输入失败")
             if (submit) {
-                val enterOk = withContext(Dispatchers.IO) { service.pressKeyCode(KEYCODE_ENTER) }
+                val enterOk = runCancellableIpc(false) { service.pressKeyCode(KEYCODE_ENTER) }
                 if (!enterOk) return ActionResult.Failure("文本已输入，但 Shizuku 发送回车键失败")
             }
             waitForUiStable()
@@ -386,13 +463,7 @@ class ShizukuDeviceController(
         if (service == null) {
             return accessibilityFallback?.pressKey(key) ?: ActionResult.Failure("Shizuku 用户服务未连接")
         }
-        val executed = withContext(Dispatchers.IO) {
-            try {
-                service.pressKeyCode(keyCode)
-            } catch (t: Throwable) {
-                false
-            }
-        }
+        val executed = runCancellableIpc(false) { service.pressKeyCode(keyCode) }
         if (executed) {
             waitForUiStable()
             return ActionResult.Success
@@ -404,13 +475,7 @@ class ShizukuDeviceController(
         if (packageName.isBlank()) return ActionResult.Failure("包名不能为空")
         val service = obtainUserService()
         if (service != null) {
-            val started = withContext(Dispatchers.IO) {
-                try {
-                    service.startApp(packageName)
-                } catch (t: Throwable) {
-                    false
-                }
-            }
+            val started = runCancellableIpc(false) { service.startApp(packageName) }
             if (started) {
                 waitForUiStable(minDelayMs = OPEN_APP_MIN_DELAY_MS)
                 return ActionResult.Success
@@ -443,6 +508,23 @@ class ShizukuDeviceController(
 
     // region Helpers
 
+    private fun readScreenshotBytesFromService(service: IShizukuAutomationService): ByteArray? {
+        // Prefer ParcelFileDescriptor transfer to avoid Android Binder's 1MB TransactionTooLargeException.
+        val pfd: ParcelFileDescriptor? = try {
+            service.takeScreenshotPfd()
+        } catch (e: DeadObjectException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (pfd != null) {
+            return ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                input.readBytes()
+            }
+        }
+        return service.takeScreenshotPng()
+    }
+
     private suspend fun runShellAction(
         actionName: String,
         action: (IShizukuAutomationService) -> Boolean,
@@ -450,13 +532,7 @@ class ShizukuDeviceController(
         val service = obtainUserService()
             ?: return ActionResult.Failure("Shizuku 用户服务未连接")
         val executed = overlayAvoidance.withHiddenForAction {
-            withContext(Dispatchers.IO) {
-                try {
-                    action(service)
-                } catch (t: Throwable) {
-                    false
-                }
-            }
+            runCancellableIpc(false) { action(service) }
         }
         if (!executed) return ActionResult.Failure("Shizuku $actionName 执行失败")
         waitForUiStable()
@@ -468,7 +544,7 @@ class ShizukuDeviceController(
         return text.all { it.code in ASCII_PRINTABLE_MIN..ASCII_PRINTABLE_MAX }
     }
 
-    private suspend fun setClipboardOnMain(text: String): Boolean = withContext(Dispatchers.Main) {
+    private suspend fun setClipboardOnMain(text: String): Boolean = withContext(Dispatchers.Main.immediate) {
         try {
             val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             if (clipboard == null) {
@@ -483,56 +559,66 @@ class ShizukuDeviceController(
     }
 
     private fun decodeAndCompressScreenshot(pngBytes: ByteArray): ScreenshotResult {
-        val bitmap = try {
-            BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
-        } catch (t: Throwable) {
-            null
-        } ?: return ScreenshotResult.Error("Shizuku 截屏解码失败")
+        var decodedBitmap: Bitmap? = null
+        var scaledBitmap: Bitmap? = null
         try {
-            if (looksLikeBlankOrSecureScreen(bitmap)) {
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size, boundsOpts)
+            val sampleSize = BitmapDownsampleCalculator.calculateInSampleSize(
+                srcWidth = boundsOpts.outWidth,
+                srcHeight = boundsOpts.outHeight,
+                maxLongEdgePx = MAX_SCREENSHOT_LONG_EDGE_PX,
+            )
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val bitmap = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size, decodeOpts)
+                ?: return ScreenshotResult.Error("Shizuku 截屏解码失败")
+            decodedBitmap = bitmap
+
+            val looksSecure = ScreenshotSecurityDetector.isBlankOrSecurePixels(bitmap.width, bitmap.height) { x, y ->
+                bitmap.getPixel(x, y)
+            }
+            if (looksSecure) {
                 return ScreenshotResult.SecureScreenBlocked
             }
+
+            val targetBitmap = if (max(bitmap.width, bitmap.height) > MAX_SCREENSHOT_LONG_EDGE_PX) {
+                val (scaledW, scaledH) = SomCoordinateMapper.scaleForSom(
+                    originalWidth = bitmap.width,
+                    originalHeight = bitmap.height,
+                    maxLongEdgePx = MAX_SCREENSHOT_LONG_EDGE_PX,
+                )
+                val scaled = Bitmap.createScaledBitmap(bitmap, scaledW, scaledH, true)
+                scaledBitmap = scaled
+                if (scaled !== bitmap) {
+                    runCatching { bitmap.recycle() }
+                    decodedBitmap = null
+                }
+                scaled
+            } else {
+                bitmap
+            }
+
             val bytes = ByteArrayOutputStream().use { out ->
-                val compressed = bitmap.compress(Bitmap.CompressFormat.JPEG, SHIZUKU_SCREENSHOT_JPEG_QUALITY, out)
+                val compressed = targetBitmap.compress(Bitmap.CompressFormat.JPEG, SHIZUKU_SCREENSHOT_JPEG_QUALITY, out)
                 if (!compressed) return ScreenshotResult.Error("Shizuku 截屏压缩失败")
                 out.toByteArray()
             }
             if (bytes.isEmpty()) return ScreenshotResult.Error("Shizuku 截屏压缩结果为空")
             return ScreenshotResult.Success(
-                width = bitmap.width,
-                height = bitmap.height,
+                width = targetBitmap.width,
+                height = targetBitmap.height,
                 imageBytes = bytes,
                 mimeType = JPEG_MIME_TYPE,
             )
         } catch (t: Throwable) {
             return ScreenshotResult.Error("Shizuku 截屏处理异常: ${t.message ?: t.javaClass.simpleName}")
         } finally {
-            runCatching { bitmap.recycle() }
+            runCatching { decodedBitmap?.recycle() }
+            runCatching { scaledBitmap?.recycle() }
         }
-    }
-
-    /**
-     * `screencap` returns an all-black frame for secure (FLAG_SECURE) content on most devices;
-     * treat a uniformly black/transparent grid as a blocked capture so the caller can request
-     * human takeover instead of blindly tapping.
-     */
-    private fun looksLikeBlankOrSecureScreen(bitmap: Bitmap): Boolean {
-        if (bitmap.width <= 0 || bitmap.height <= 0) return true
-        val stepX = (bitmap.width / SECURE_SCREEN_SAMPLE_GRID).coerceAtLeast(1)
-        val stepY = (bitmap.height / SECURE_SCREEN_SAMPLE_GRID).coerceAtLeast(1)
-        var y = 0
-        while (y < bitmap.height) {
-            var x = 0
-            while (x < bitmap.width) {
-                val pixel = bitmap.getPixel(x, y)
-                val alpha = Color.alpha(pixel)
-                val rgb = Color.red(pixel) or Color.green(pixel) or Color.blue(pixel)
-                if (alpha != 0 && rgb != 0) return false
-                x += stepX
-            }
-            y += stepY
-        }
-        return true
     }
 
     private fun resolveAppLabel(pkg: String): String {
@@ -548,13 +634,14 @@ class ShizukuDeviceController(
     // endregion
 
     companion object {
+        private const val USER_SERVICE_VERSION = 2
         private const val BIND_TIMEOUT_MS = 5_000L
         private const val DEFAULT_PERMISSION_REQUEST_CODE = 1001
         private const val SHIZUKU_SCREENSHOT_JPEG_QUALITY = 85
+        private const val MAX_SCREENSHOT_LONG_EDGE_PX = 1440
         private const val OPEN_APP_MIN_DELAY_MS = 600L
         private const val JPEG_MIME_TYPE = "image/jpeg"
         private const val CLIP_LABEL = "mobile_agent_input"
-        private const val SECURE_SCREEN_SAMPLE_GRID = 24
         private const val ASCII_PRINTABLE_MIN = 0x20
         private const val ASCII_PRINTABLE_MAX = 0x7E
         private const val KEYCODE_HOME = 3

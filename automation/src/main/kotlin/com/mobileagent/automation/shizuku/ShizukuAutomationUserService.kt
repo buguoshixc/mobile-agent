@@ -1,11 +1,14 @@
 package com.mobileagent.automation.shizuku
 
 import android.content.Context
+import android.os.ParcelFileDescriptor
+import android.os.Process as AndroidProcess
 import androidx.annotation.Keep
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.system.exitProcess
 
 /**
@@ -37,6 +40,8 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         return formatCommandOutput(output)
     }
 
+    private val screenshotSeq = AtomicLong(0)
+
     override fun takeScreenshotPng(): ByteArray? {
         val output = runCommand(SCREENSHOT_TIMEOUT_MS, "/system/bin/screencap", "-p")
         val pngBytes = output.snapshotStdout()
@@ -44,6 +49,26 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
             pngBytes
         } else {
             null
+        }
+    }
+
+    override fun takeScreenshotPfd(): ParcelFileDescriptor? {
+        val file = File(
+            "/data/local/tmp/mobile_agent_screencap_${AndroidProcess.myPid()}_${screenshotSeq.incrementAndGet()}.png",
+        )
+        runCatching { if (file.exists()) file.delete() }
+        val output = runCommand(SCREENSHOT_TIMEOUT_MS, "/system/bin/screencap", "-p", file.absolutePath)
+        return try {
+            if (output.exitCode != 0 || !file.exists() || file.length() <= 0L) {
+                null
+            } else {
+                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            // Unlink immediately while the returned FD keeps the underlying inode alive.
+            runCatching { if (file.exists()) file.delete() }
         }
     }
 
