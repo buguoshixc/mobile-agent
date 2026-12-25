@@ -4,13 +4,16 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
 import android.provider.Settings
+import android.view.Choreographer
 import android.view.ContextThemeWrapper
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
@@ -35,7 +38,6 @@ import com.mobileagent.core.model.VoiceState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -46,9 +48,11 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
 data class OverlayUiSnapshot(
@@ -89,13 +93,16 @@ class RuntimeOverlayManager(
     private val appContext = context.applicationContext
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
-    private val hiddenMutex = Mutex()
-    @Volatile
-    private var hiddenDepth = 0
+    private val avoidanceGate = OverlayAvoidanceGate(
+        onHide = { setOverlayHidden(true) },
+        onRestore = { setOverlayHidden(false) },
+    )
 
     // All view/WindowManager fields are only touched on the main thread.
     private var windowManager: WindowManager? = null
     private var overlayView: OverlayRootView? = null
+    private var composeView: ComposeView? = null
+    private var layoutChangeListener: View.OnLayoutChangeListener? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var viewTreeOwner: OverlayViewTreeOwner? = null
     private var callbacks: OverlayCallbacks? = null
@@ -204,7 +211,7 @@ class RuntimeOverlayManager(
                 onTakeoverCancel = onTakeoverCancel,
             )
             if (!Settings.canDrawOverlays(appContext)) {
-                _overlayMode.value = mode
+                updateOverlayModeInternal(OverlayMode.HIDDEN)
                 return@launch
             }
             if (mode == OverlayMode.HIDDEN) {
@@ -231,32 +238,8 @@ class RuntimeOverlayManager(
         }
     }
 
-    override suspend fun <T> withHiddenForAction(block: suspend () -> T): T {
-        hiddenMutex.withLock {
-            if (hiddenDepth == 0) {
-                // Keep the hide transition non-cancellable so a cancelled caller can never leave
-                // the overlay stuck in GONE / FLAG_NOT_TOUCHABLE state.
-                withContext(NonCancellable) {
-                    setOverlayHidden(true)
-                }
-            }
-            hiddenDepth++
-        }
-        try {
-            return block()
-        } finally {
-            withContext(NonCancellable) {
-                hiddenMutex.withLock {
-                    if (hiddenDepth > 0) {
-                        hiddenDepth--
-                        if (hiddenDepth == 0) {
-                            setOverlayHidden(false)
-                        }
-                    }
-                }
-            }
-        }
-    }
+    override suspend fun <T> withHiddenForAction(block: suspend () -> T): T =
+        avoidanceGate.withHidden(block)
 
     private fun attachOverlayInternal(stateFlow: StateFlow<AgentRuntimeState>, mode: OverlayMode) {
         if (!Settings.canDrawOverlays(appContext)) return
@@ -265,6 +248,7 @@ class RuntimeOverlayManager(
         val owner = OverlayViewTreeOwner()
         val themedContext = ContextThemeWrapper(appContext, R.style.Theme_MobileAgent)
         val content = ComposeView(themedContext).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
@@ -321,23 +305,33 @@ class RuntimeOverlayManager(
         )
 
         overlayView = view
+        composeView = content
         windowManager = wm
         layoutParams = params
         viewTreeOwner = owner
         _overlayMode.value = mode
         configureLayoutParamsForMode(params, mode)
-        view.visibility = if (hiddenDepth > 0) View.GONE else View.VISIBLE
+        val hidden = avoidanceGate.isHidden
+        view.alpha = if (hidden) 0f else 1f
+        view.visibility = if (hidden) View.GONE else View.VISIBLE
         try {
             wm.addView(view, params)
+            owner.markResumed()
         } catch (_: Throwable) {
+            runCatching { content.disposeComposition() }
+            clearViewTreeOwners(content)
+            view.onOutsideTouch = null
+            view.removeAllViews()
             overlayView = null
+            composeView = null
             windowManager = null
             layoutParams = null
             viewTreeOwner = null
+            _overlayMode.value = OverlayMode.HIDDEN
             owner.destroy()
             return
         }
-        view.addOnLayoutChangeListener { v, l, t, r, b, ol, ot, or, ob ->
+        val listener = View.OnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
             val oldWidth = or - ol
             val oldHeight = ob - ot
             val newWidth = r - l
@@ -346,14 +340,31 @@ class RuntimeOverlayManager(
                 onFloatingBallLayoutSizeChanged(newWidth, newHeight)
             }
         }
+        layoutChangeListener = listener
+        view.addOnLayoutChangeListener(listener)
     }
 
     private fun detachOverlayInternal() {
         val view = overlayView
+        val content = composeView
+        val listener = layoutChangeListener
         val wm = windowManager
+        val owner = viewTreeOwner
         overlayView = null
+        composeView = null
+        layoutChangeListener = null
         windowManager = null
         layoutParams = null
+        viewTreeOwner = null
+        callbacks = null
+        if (view != null) {
+            hideSoftInputFromOverlay(view)
+            listener?.let { view.removeOnLayoutChangeListener(it) }
+            view.onOutsideTouch = null
+        }
+        if (content != null) {
+            runCatching { content.disposeComposition() }
+        }
         if (view != null && wm != null) {
             try {
                 wm.removeViewImmediate(view)
@@ -365,11 +376,32 @@ class RuntimeOverlayManager(
                 }
             }
         }
-        viewTreeOwner?.destroy()
-        viewTreeOwner = null
+        if (content != null) {
+            clearViewTreeOwners(content)
+        }
+        view?.removeAllViews()
+        owner?.destroy()
+    }
+
+    private fun clearViewTreeOwners(view: View) {
+        view.setViewTreeLifecycleOwner(null)
+        view.setViewTreeViewModelStoreOwner(null)
+        view.setViewTreeSavedStateRegistryOwner(null)
+    }
+
+    private fun hideSoftInputFromOverlay(view: View) {
+        runCatching {
+            view.clearFocus()
+            val imm = appContext.getSystemService(InputMethodManager::class.java)
+            val token = view.windowToken
+            if (imm != null && token != null) {
+                imm.hideSoftInputFromWindow(token, 0)
+            }
+        }
     }
 
     private fun updateOverlayModeInternal(mode: OverlayMode) {
+        val previousMode = _overlayMode.value
         _overlayMode.value = mode
         if (mode == OverlayMode.HIDDEN) {
             cancelVoiceInternal()
@@ -381,8 +413,13 @@ class RuntimeOverlayManager(
         val view = overlayView ?: return
         val params = layoutParams ?: return
         val wm = windowManager ?: return
+        if (OverlayWindowFocusPolicy.shouldDismissImeOnTransition(previousMode, mode)) {
+            hideSoftInputFromOverlay(view)
+        }
         configureLayoutParamsForMode(params, mode)
-        view.visibility = if (hiddenDepth > 0) View.GONE else View.VISIBLE
+        val hidden = avoidanceGate.isHidden
+        view.alpha = if (hidden) 0f else 1f
+        view.visibility = if (hidden) View.GONE else View.VISIBLE
         try {
             wm.updateViewLayout(view, params)
         } catch (_: Throwable) {
@@ -394,15 +431,24 @@ class RuntimeOverlayManager(
         params: WindowManager.LayoutParams,
         mode: OverlayMode,
     ) {
-        val hiddenFlag = if (hiddenDepth > 0) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0
+        val hidden = avoidanceGate.isHidden
+        var flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        if (!OverlayWindowFocusPolicy.isFocusable(mode, hidden)) {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        }
+        if (!OverlayWindowFocusPolicy.isTouchable(mode, hidden)) {
+            flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        }
+        if (OverlayWindowFocusPolicy.watchesOutsideTouch(mode, hidden)) {
+            flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+        }
         when (mode) {
             OverlayMode.HIDDEN -> Unit
 
             OverlayMode.FLOATING_BALL -> {
                 params.width = WindowManager.LayoutParams.WRAP_CONTENT
                 params.height = WindowManager.LayoutParams.WRAP_CONTENT
-                params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or hiddenFlag
+                params.flags = flags
                 params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED
                 params.gravity = Gravity.TOP or Gravity.START
                 val anchor = ensureBallAnchor()
@@ -413,8 +459,7 @@ class RuntimeOverlayManager(
             OverlayMode.QUICK_INPUT -> {
                 params.width = WindowManager.LayoutParams.MATCH_PARENT
                 params.height = WindowManager.LayoutParams.WRAP_CONTENT
-                params.flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or hiddenFlag
+                params.flags = flags
                 params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                 params.x = 0
@@ -424,8 +469,7 @@ class RuntimeOverlayManager(
             OverlayMode.RUNNING -> {
                 params.width = WindowManager.LayoutParams.WRAP_CONTENT
                 params.height = WindowManager.LayoutParams.WRAP_CONTENT
-                params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or hiddenFlag
+                params.flags = flags
                 params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED
                 params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
                 if (runningY == null) {
@@ -567,11 +611,24 @@ class RuntimeOverlayManager(
         val view = overlayView ?: return
         val params = layoutParams ?: return
         val wm = windowManager ?: return
-        runningX = params.x + dx.roundToInt()
+        val metrics = appContext.resources.displayMetrics
+        val viewWidth = view.width.takeIf { it > 0 } ?: dpToPx(RUNNING_MIN_WIDTH_DP)
+        val viewHeight = view.height.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
         val currentY = runningY ?: params.y
-        runningY = (currentY + dy.roundToInt()).coerceAtLeast(0)
-        params.x = runningX
-        params.y = runningY ?: 0
+        val (clampedX, clampedY) = OverlayEdgeSnapper.clampRunningPosition(
+            x = params.x + dx.roundToInt(),
+            y = currentY + dy.roundToInt(),
+            screenWidth = metrics.widthPixels,
+            screenHeight = metrics.heightPixels,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            topMargin = dpToPx(BALL_TOP_MARGIN_DP),
+            bottomMargin = dpToPx(BALL_BOTTOM_MARGIN_DP),
+        )
+        runningX = clampedX
+        runningY = clampedY
+        params.x = clampedX
+        params.y = clampedY
         try {
             wm.updateViewLayout(view, params)
         } catch (_: Throwable) {
@@ -748,18 +805,26 @@ class RuntimeOverlayManager(
             val params = layoutParams ?: return@withContext false
             val wm = windowManager ?: return@withContext false
             if (hidden) {
+                view.alpha = 0f
                 view.visibility = View.GONE
-                params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                params.flags = params.flags or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 try {
                     wm.updateViewLayout(view, params)
                 } catch (_: Throwable) {
                     // Window may be mid-detach; nothing else to hide.
                 }
-                // Let the window compositor finish removing the overlay frame before the action.
+                // Wait for 2 Choreographer VSYNC commits plus a short compositor settle so
+                // SurfaceFlinger finishes removing the overlay before screenshot or click fires.
+                awaitChoreographerFrames(OVERLAY_HIDE_VSYNC_FRAMES)
                 delay(OVERLAY_HIDE_SETTLE_DELAY_MS)
                 true
             } else {
-                params.flags = params.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                val mode = _overlayMode.value
+                if (mode == OverlayMode.HIDDEN) return@withContext false
+                configureLayoutParamsForMode(params, mode)
+                view.alpha = 1f
                 view.visibility = View.VISIBLE
                 try {
                     wm.updateViewLayout(view, params)
@@ -769,6 +834,27 @@ class RuntimeOverlayManager(
                 true
             }
         }
+
+    private suspend fun awaitChoreographerFrames(frameCount: Int) {
+        repeat(frameCount.coerceAtLeast(0)) {
+            withTimeoutOrNull(OVERLAY_VSYNC_TIMEOUT_MS) {
+                suspendCancellableCoroutine<Unit> { continuation ->
+                    val choreographer = runCatching { Choreographer.getInstance() }.getOrNull()
+                    if (choreographer == null) {
+                        if (continuation.isActive) continuation.resume(Unit)
+                        return@suspendCancellableCoroutine
+                    }
+                    val callback = Choreographer.FrameCallback {
+                        if (continuation.isActive) continuation.resume(Unit)
+                    }
+                    continuation.invokeOnCancellation {
+                        runCatching { choreographer.removeFrameCallback(callback) }
+                    }
+                    choreographer.postFrameCallback(callback)
+                }
+            }
+        }
+    }
 
     private fun dpToPx(dp: Float): Int =
         (dp * appContext.resources.displayMetrics.density).roundToInt()
@@ -797,8 +883,11 @@ class RuntimeOverlayManager(
     }
 
     private companion object {
-        const val OVERLAY_HIDE_SETTLE_DELAY_MS = 80L
+        const val OVERLAY_HIDE_VSYNC_FRAMES = 2
+        const val OVERLAY_VSYNC_TIMEOUT_MS = 60L
+        const val OVERLAY_HIDE_SETTLE_DELAY_MS = 40L
         const val BALL_SIZE_DP = 56f
+        const val RUNNING_MIN_WIDTH_DP = 220f
         const val BALL_EDGE_MARGIN_DP = 4f
         const val BALL_TOP_MARGIN_DP = 36f
         const val BALL_BOTTOM_MARGIN_DP = 72f
@@ -813,6 +902,7 @@ internal class OverlayViewTreeOwner :
 
     private val lifecycleRegistry = LifecycleRegistry(this)
     private val savedStateRegistryController = SavedStateRegistryController.create(this)
+    private val destroyed = AtomicBoolean(false)
 
     override val lifecycle: Lifecycle
         get() = lifecycleRegistry
@@ -823,12 +913,41 @@ internal class OverlayViewTreeOwner :
         get() = savedStateRegistryController.savedStateRegistry
 
     init {
+        savedStateRegistryController.performAttach()
         savedStateRegistryController.performRestore(null)
-        lifecycleRegistry.currentState = Lifecycle.State.RESUMED
+        lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
+    }
+
+    fun markResumed() {
+        if (destroyed.get()) return
+        if (lifecycleRegistry.currentState == Lifecycle.State.CREATED) {
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_START)
+            lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+        }
     }
 
     fun destroy() {
-        lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
+        if (!destroyed.compareAndSet(false, true)) return
+        runCatching {
+            when (lifecycleRegistry.currentState) {
+                Lifecycle.State.RESUMED -> {
+                    lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
+                    lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+                    lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+                }
+
+                Lifecycle.State.STARTED -> {
+                    lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_STOP)
+                    lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+                }
+
+                Lifecycle.State.CREATED -> {
+                    lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
+                }
+
+                else -> Unit
+            }
+        }
         viewModelStore.clear()
     }
 }

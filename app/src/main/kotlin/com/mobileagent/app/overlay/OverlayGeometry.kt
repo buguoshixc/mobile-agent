@@ -1,5 +1,10 @@
 package com.mobileagent.app.overlay
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
 enum class OverlayMode {
     HIDDEN,
     FLOATING_BALL,
@@ -18,6 +23,77 @@ data class BallAnchor(
     val y: Int,
 )
 
+/**
+ * Pure-Kotlin policy governing WindowManager focusability and touchability flags for every
+ * overlay mode. Ensures FLOATING_BALL and RUNNING strictly keep FLAG_NOT_FOCUSABLE (never stealing
+ * focus or IME from the underlying app), and ONLY QUICK_INPUT becomes focusable while visible.
+ */
+object OverlayWindowFocusPolicy {
+    fun isFocusable(mode: OverlayMode, hidden: Boolean): Boolean =
+        !hidden && mode == OverlayMode.QUICK_INPUT
+
+    fun isTouchable(mode: OverlayMode, hidden: Boolean): Boolean =
+        !hidden && mode != OverlayMode.HIDDEN
+
+    fun watchesOutsideTouch(mode: OverlayMode, hidden: Boolean): Boolean =
+        !hidden && mode == OverlayMode.QUICK_INPUT
+
+    fun shouldDismissImeOnTransition(from: OverlayMode, to: OverlayMode): Boolean =
+        from == OverlayMode.QUICK_INPUT && to != OverlayMode.QUICK_INPUT
+}
+
+/**
+ * Reference-counted avoidance gate shared between screenshots and simulated gestures.
+ *
+ * Increments [hiddenDepth] BEFORE invoking [onHide] so concurrent mode updates on the main thread
+ * during the hide settle window cannot accidentally unhide the overlay. Both hide and restore
+ * transitions execute under [NonCancellable] so cancelled/throwing actions always restore the
+ * overlay cleanly.
+ */
+class OverlayAvoidanceGate(
+    private val onHide: suspend () -> Unit,
+    private val onRestore: suspend () -> Unit,
+) {
+    private val mutex = Mutex()
+
+    @Volatile
+    private var hiddenDepth = 0
+
+    val isHidden: Boolean
+        get() = hiddenDepth > 0
+
+    suspend fun <T> withHidden(block: suspend () -> T): T {
+        mutex.withLock {
+            val shouldHide = hiddenDepth == 0
+            hiddenDepth++
+            if (shouldHide) {
+                try {
+                    withContext(NonCancellable) {
+                        onHide()
+                    }
+                } catch (t: Throwable) {
+                    hiddenDepth--
+                    throw t
+                }
+            }
+        }
+        try {
+            return block()
+        } finally {
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    if (hiddenDepth > 0) {
+                        hiddenDepth--
+                        if (hiddenDepth == 0) {
+                            onRestore()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 object OverlayEdgeSnapper {
     fun clampPosition(
         x: Int,
@@ -32,6 +108,26 @@ object OverlayEdgeSnapper {
         val maxX = (screenWidth - viewWidth).coerceAtLeast(0)
         val maxY = (screenHeight - viewHeight - bottomMargin).coerceAtLeast(topMargin)
         return x.coerceIn(0, maxX) to y.coerceIn(topMargin, maxY)
+    }
+
+    /**
+     * Clamps the running status pill (which uses Gravity.TOP | Gravity.CENTER_HORIZONTAL where
+     * x = 0 is horizontally centered) so the user can never drag the emergency-stop button off
+     * screen.
+     */
+    fun clampRunningPosition(
+        x: Int,
+        y: Int,
+        screenWidth: Int,
+        screenHeight: Int,
+        viewWidth: Int,
+        viewHeight: Int,
+        topMargin: Int = 0,
+        bottomMargin: Int = 0,
+    ): Pair<Int, Int> {
+        val maxHalfOffsetX = ((screenWidth - viewWidth) / 2).coerceAtLeast(0)
+        val maxY = (screenHeight - viewHeight - bottomMargin).coerceAtLeast(topMargin)
+        return x.coerceIn(-maxHalfOffsetX, maxHalfOffsetX) to y.coerceIn(topMargin, maxY)
     }
 
     fun snapToNearestEdge(
