@@ -1,5 +1,6 @@
 package com.mobileagent.app.ui.mcp
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -20,16 +22,24 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -41,6 +51,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -53,12 +66,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mobileagent.app.ui.models.parseHeadersLines
@@ -67,10 +84,18 @@ import com.mobileagent.core.model.McpConnectionTestResult
 import com.mobileagent.core.model.McpServerConfig
 import com.mobileagent.core.model.McpToolConfig
 import com.mobileagent.core.model.McpTransportType
+import com.mobileagent.core.model.PhoneMcpServerConfig
+import com.mobileagent.core.model.PhoneMcpServerStatus
+import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolNamespace
 import com.mobileagent.core.model.ToolRiskHint
 import com.mobileagent.core.model.ToolRiskOverride
 import kotlinx.coroutines.launch
+
+private enum class McpTab(val label: String) {
+    REMOTE_CLIENT("远程 MCP 客户端"),
+    PHONE_SERVER("手机 MCP Server"),
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -80,14 +105,22 @@ fun McpScreen(
 ) {
     val servers by viewModel.servers.collectAsStateWithLifecycle()
     val toolsByServer by viewModel.toolsByServer.collectAsStateWithLifecycle()
+    val phoneConfig by viewModel.phoneServerConfig.collectAsStateWithLifecycle()
+    val phoneStatus by viewModel.phoneServerStatus.collectAsStateWithLifecycle()
+    val phoneToken by viewModel.phoneServerToken.collectAsStateWithLifecycle()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
     val snackbarHostState = remember { SnackbarHostState() }
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
+    var selectedTab by rememberSaveable { mutableStateOf(McpTab.REMOTE_CLIENT) }
     var editingServer by remember { mutableStateOf<McpServerConfig?>(null) }
     var editingBearer by remember { mutableStateOf("") }
     var editingHeaders by remember { mutableStateOf("") }
     var showEditor by remember { mutableStateOf(false) }
+
+    val exposedPhoneTools = remember { viewModel.listExposedPhoneTools() }
 
     LaunchedEffect(uiState.statusBanner) {
         uiState.statusBanner?.let { banner ->
@@ -99,18 +132,20 @@ fun McpScreen(
     Scaffold(
         modifier = modifier.fillMaxSize(),
         topBar = {
-            TopAppBar(title = { Text("远程 MCP 服务管理") })
+            TopAppBar(title = { Text("双向 MCP 管理") })
         },
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = {
-                    editingServer = null
-                    editingBearer = ""
-                    editingHeaders = ""
-                    showEditor = true
-                },
-            ) {
-                Icon(Icons.Default.Add, contentDescription = "添加 MCP Server")
+            if (selectedTab == McpTab.REMOTE_CLIENT) {
+                FloatingActionButton(
+                    onClick = {
+                        editingServer = null
+                        editingBearer = ""
+                        editingHeaders = ""
+                        showEditor = true
+                    },
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "添加远程 MCP Server")
+                }
             }
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -119,43 +154,98 @@ fun McpScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(16.dp),
+            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 88.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (servers.isEmpty()) {
-                item {
-                    Text(
-                        text = "尚未配置远程 MCP Server。点击右下角 + 添加支持 Streamable HTTP 或 Legacy HTTP+SSE 的远程工具服务。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+            item(key = "mcp-mode-switcher") {
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    McpTab.entries.forEachIndexed { index, tab ->
+                        SegmentedButton(
+                            selected = selectedTab == tab,
+                            onClick = { selectedTab = tab },
+                            shape = SegmentedButtonDefaults.itemShape(
+                                index = index,
+                                count = McpTab.entries.size,
+                            ),
+                            label = { Text(tab.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        )
+                    }
                 }
             }
 
-            items(servers, key = { it.id }) { server ->
-                McpServerCard(
-                    server = server,
-                    tools = toolsByServer[server.id].orEmpty(),
-                    isBusy = server.id in uiState.busyServerIds,
-                    testResult = uiState.testResults[server.id],
-                    onToggleEnabled = { viewModel.toggleServerEnabled(server.id, it) },
-                    onTest = { viewModel.testConnection(server) },
-                    onRefreshTools = { viewModel.refreshTools(server) },
-                    onEdit = {
-                        scope.launch {
-                            val (token, headers) = viewModel.loadServerSecrets(server.id)
-                            editingServer = server
-                            editingBearer = token
-                            editingHeaders = headers.entries.joinToString("\n") { "${it.key}: ${it.value}" }
-                            showEditor = true
-                        }
-                    },
-                    onDelete = { viewModel.deleteServer(server.id) },
-                    onToggleTool = { toolName, enabled -> viewModel.toggleToolEnabled(server.id, toolName, enabled) },
-                    onChangeToolRisk = { toolName, override ->
-                        viewModel.updateToolRiskOverride(server.id, toolName, override)
-                    },
-                )
+            if (selectedTab == McpTab.REMOTE_CLIENT) {
+                if (servers.isEmpty()) {
+                    item(key = "empty-remote") {
+                        Text(
+                            text = "尚未配置远程 MCP Server。点击右下角 + 添加支持 Streamable HTTP 或 Legacy HTTP+SSE 的远程工具服务。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                items(servers, key = { it.id }) { server ->
+                    McpServerCard(
+                        server = server,
+                        tools = toolsByServer[server.id].orEmpty(),
+                        isBusy = server.id in uiState.busyServerIds,
+                        testResult = uiState.testResults[server.id],
+                        onToggleEnabled = { viewModel.toggleServerEnabled(server.id, it) },
+                        onTest = { viewModel.testConnection(server) },
+                        onRefreshTools = { viewModel.refreshTools(server) },
+                        onEdit = {
+                            scope.launch {
+                                val (token, headers) = viewModel.loadServerSecrets(server.id)
+                                editingServer = server
+                                editingBearer = token
+                                editingHeaders = headers.entries.joinToString("\n") { "${it.key}: ${it.value}" }
+                                showEditor = true
+                            }
+                        },
+                        onDelete = { viewModel.deleteServer(server.id) },
+                        onToggleTool = { toolName, enabled -> viewModel.toggleToolEnabled(server.id, toolName, enabled) },
+                        onChangeToolRisk = { toolName, override ->
+                            viewModel.updateToolRiskOverride(server.id, toolName, override)
+                        },
+                    )
+                }
+            } else {
+                item(key = "phone-mcp-server") {
+                    PhoneMcpServerControlCard(
+                        config = phoneConfig,
+                        status = phoneStatus,
+                        busy = uiState.phoneServerBusy,
+                        onToggleServer = viewModel::togglePhoneMcpServer,
+                        onEmergencyDisconnect = viewModel::emergencyDisconnectPhoneServer,
+                        onUpdatePort = viewModel::updatePhoneServerPort,
+                        onToggleMdns = viewModel::togglePhoneServerMdns,
+                        onToggleVirtualDisplay = viewModel::togglePhoneServerVirtualDisplay,
+                    )
+                }
+                item(key = "phone-mcp-auth") {
+                    PhoneMcpAuthAndClientConfigCard(
+                        token = phoneToken,
+                        status = phoneStatus,
+                        config = phoneConfig,
+                        onRegenerateToken = viewModel::regeneratePhoneServerToken,
+                        onCopyToken = {
+                            if (phoneToken.isNotBlank()) {
+                                clipboard.setText(AnnotatedString(phoneToken))
+                                viewModel.notifyBanner("已复制 Bearer Token")
+                            }
+                        },
+                        onCopyClientConfig = {
+                            scope.launch {
+                                val json = viewModel.buildPhoneClientConfigJson()
+                                clipboard.setText(AnnotatedString(json))
+                                viewModel.notifyBanner("已复制标准 MCP 客户端配置 JSON（支持 Claude Code / Cursor / Antigravity）")
+                            }
+                        },
+                    )
+                }
+                item(key = "phone-mcp-tools") {
+                    ExposedPhoneToolsCard(tools = exposedPhoneTools)
+                }
             }
         }
     }
@@ -180,6 +270,358 @@ fun McpScreen(
                 showEditor = false
             },
         )
+    }
+}
+
+@Composable
+private fun PhoneMcpServerControlCard(
+    config: PhoneMcpServerConfig,
+    status: PhoneMcpServerStatus,
+    busy: Boolean,
+    onToggleServer: (Boolean) -> Unit,
+    onEmergencyDisconnect: () -> Unit,
+    onUpdatePort: (Int) -> Unit,
+    onToggleMdns: (Boolean) -> Unit,
+    onToggleVirtualDisplay: (Boolean) -> Unit,
+) {
+    var portInput by remember(config.port) { mutableStateOf(config.port.toString()) }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (status.isRunning) {
+                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+            } else {
+                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+            },
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.Lan,
+                    contentDescription = null,
+                    tint = if (status.isRunning) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "手机 MCP Server 模式（局域网）",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "默认关闭。开启后在局域网暴露标准 Streamable HTTP（/mcp），供桌面端 Agent（Claude Code / Cursor / Antigravity）直接操控真机。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (busy) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                } else {
+                    Switch(checked = status.isRunning, onCheckedChange = onToggleServer)
+                }
+            }
+
+            if (status.isRunning) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "Endpoint：${status.endpointUrl ?: "http://${status.lanIp}:${status.port}/mcp"}",
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = buildString {
+                                append("累计调用：${status.totalCalls} 次")
+                                if (status.mdnsRegistered) {
+                                    append(" · mDNS 已广播 (${status.mdnsServiceName ?: config.serviceName}._mcp._tcp)")
+                                }
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        status.activeToolCall?.let { active ->
+                            Text(
+                                text = "● 正在执行远程调用：$active",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        status.lastCallSummary?.takeIf { it.isNotBlank() }?.let { summary ->
+                            Text(
+                                text = summary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                Button(
+                    onClick = onEmergencyDisconnect,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("一键急停并断开 MCP Server")
+                }
+            }
+
+            status.lastError?.takeIf { it.isNotBlank() }?.let { err ->
+                Text(
+                    text = "最近错误：$err",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+
+            HorizontalDivider()
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = portInput,
+                    onValueChange = { portInput = it.filter(Char::isDigit).take(5) },
+                    label = { Text("监听端口") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedButton(
+                    onClick = {
+                        val parsed = portInput.toIntOrNull()
+                        if (parsed != null && parsed in PhoneMcpServerConfig.MIN_PORT..PhoneMcpServerConfig.MAX_PORT) {
+                            onUpdatePort(parsed)
+                        }
+                    },
+                    enabled = portInput.toIntOrNull() != config.port &&
+                        (portInput.toIntOrNull() ?: 0) in PhoneMcpServerConfig.MIN_PORT..PhoneMcpServerConfig.MAX_PORT,
+                ) {
+                    Text("应用端口")
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("mDNS / NSD 局域网自动发现", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = "可选注册 _mcp._tcp. 服务供同局域网客户端发现",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = config.mdnsEnabled, onCheckedChange = onToggleMdns)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("在 Shizuku 后台虚拟屏执行远程操屏", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        text = "Shizuku 就绪时隔离执行；不可用或受限时平滑回退主屏",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(checked = config.useVirtualDisplay, onCheckedChange = onToggleVirtualDisplay)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneMcpAuthAndClientConfigCard(
+    token: String,
+    status: PhoneMcpServerStatus,
+    config: PhoneMcpServerConfig,
+    onRegenerateToken: () -> Unit,
+    onCopyToken: () -> Unit,
+    onCopyClientConfig: () -> Unit,
+) {
+    var revealToken by remember { mutableStateOf(false) }
+    val maskedToken = remember(token, revealToken) {
+        when {
+            token.isBlank() -> "（生成中...）"
+            revealToken -> token
+            token.length <= 8 -> "••••••••"
+            else -> "${token.take(4)}••••••••••••${token.takeLast(4)}"
+        }
+    }
+    val displayIp = status.lanIp ?: "192.168.1.100"
+    val displayPort = if (status.isRunning) status.port else config.port
+
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Default.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Text(
+                    text = "强制 Bearer Token 鉴权与客户端配置",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+            Text(
+                text = "随机 Token 使用 Android Keystore 加密持久化，仅绑定局域网地址；所有远程触发的高危操作均强制走本机 SafetyGuard 弹窗审批。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = maskedToken,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    IconButton(onClick = { revealToken = !revealToken }, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = if (revealToken) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (revealToken) "隐藏 Token" else "显示 Token",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(onClick = onCopyToken, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = "复制 Token", modifier = Modifier.size(18.dp))
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onRegenerateToken,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("重置 Token")
+                }
+                Button(
+                    onClick = onCopyClientConfig,
+                    modifier = Modifier.weight(1.3f),
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("复制客户端配置 JSON")
+                }
+            }
+
+            Text(
+                text = "预览：http://$displayIp:$displayPort/mcp (Authorization: Bearer <token>)",
+                fontFamily = FontFamily.Monospace,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                        RoundedCornerShape(6.dp),
+                    )
+                    .padding(8.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExposedPhoneToolsCard(tools: List<ToolDefinition>) {
+    var expanded by remember { mutableStateOf(false) }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "本机暴露的标准 MCP 工具集（${tools.size} 个）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "封装 DeviceController 与 HybridScreenPerceptor（精简 UI 树 + SoM 截图）",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                )
+            }
+            if (expanded) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    tools.forEach { tool ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "${tool.name} [${tool.riskHint.name}]",
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = tool.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

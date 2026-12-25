@@ -4,6 +4,7 @@ import com.mobileagent.app.overlay.RuntimeOverlayManager
 import com.mobileagent.app.runtime.AgentExecutionCoordinator
 import com.mobileagent.app.runtime.AndroidDeviceAutomationGateway
 import com.mobileagent.app.runtime.McpRuntimeManager
+import com.mobileagent.app.runtime.PhoneMcpServerManager
 import com.mobileagent.app.ui.automation.AutomationViewModel
 import com.mobileagent.app.ui.chat.ChatViewModel
 import com.mobileagent.app.ui.mcp.McpViewModel
@@ -22,6 +23,7 @@ import com.mobileagent.automation.shizuku.ShizukuDeviceController
 import com.mobileagent.core.agent.AgentOrchestrator
 import com.mobileagent.core.agent.FlowApprovalHandler
 import com.mobileagent.core.agent.FlowHumanTakeoverHandler
+import com.mobileagent.core.agent.MacroReplayEngine
 import com.mobileagent.core.agent.RunPauseController
 import com.mobileagent.core.agent.ToolRegistry
 import com.mobileagent.core.agent.device.DeviceAutomationGateway
@@ -31,6 +33,8 @@ import com.mobileagent.core.data.repository.McpConfigRepository
 import com.mobileagent.core.data.repository.MemoryRepository
 import com.mobileagent.core.data.repository.ModelProfileRepository
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
+import com.mobileagent.core.data.repository.PhoneMcpServerRepository
+import com.mobileagent.core.data.repository.SkillRepository
 import com.mobileagent.core.data.repository.VoiceSettingsRepository
 import com.mobileagent.core.data.security.AndroidKeystoreSecretStore
 import com.mobileagent.core.llm.LlmGateway
@@ -72,6 +76,7 @@ val appModule = module {
     single { get<MobileAgentDatabase>().mcpToolDao() }
     single { get<MobileAgentDatabase>().modelProfileDao() }
     single { get<MobileAgentDatabase>().memoryEntryDao() }
+    single { get<MobileAgentDatabase>().skillDao() }
 
     single<SecretStore> { AndroidKeystoreSecretStore(androidContext()) }
 
@@ -79,8 +84,10 @@ val appModule = module {
     single { ModelProfileRepository(get(), get()) }
     single { McpConfigRepository(get(), get(), get()) }
     single { MemoryRepository(get()) }
+    single { SkillRepository(get()) }
     single { VoiceSettingsRepository(androidContext(), get()) }
     single { OverlayPreferencesRepository(androidContext()) }
+    single { PhoneMcpServerRepository(androidContext(), get()) }
 
     single<LlmGateway> { LlmRouter(get<HttpClient>()) }
     single { RemoteAsrClient(get<HttpClient>()) }
@@ -91,6 +98,7 @@ val appModule = module {
     single { FlowHumanTakeoverHandler() }
     single { RunPauseController() }
     single { AgentOrchestrator(get(), get(), get()) }
+    single { MacroReplayEngine(get(), get(), get()) }
     single { McpRuntimeManager(get(), get(), get(), get()) }
 
     single {
@@ -145,6 +153,17 @@ val appModule = module {
     single<DeviceAutomationGateway> { get<AndroidDeviceAutomationGateway>() }
 
     single {
+        PhoneMcpServerManager(
+            context = androidContext(),
+            repository = get<PhoneMcpServerRepository>(),
+            deviceGateway = get<DeviceAutomationGateway>(),
+            deviceRouter = get<DeviceControllerRouter>(),
+            safetyGuard = get<SafetyGuard>(),
+            approvalHandler = get<FlowApprovalHandler>(),
+        )
+    }
+
+    single {
         AndroidSpeechRecognizerEngine(androidContext()) {
             get<VoiceSettingsRepository>().getSettings()
         }
@@ -173,14 +192,18 @@ val appModule = module {
             chatRepository = get<ChatRepository>(),
             modelProfileRepository = get<ModelProfileRepository>(),
             memoryRepository = get<MemoryRepository>(),
+            skillRepository = get<SkillRepository>(),
             mcpRuntimeManager = get<McpRuntimeManager>(),
             orchestrator = get<AgentOrchestrator>(),
+            macroReplayEngine = get<MacroReplayEngine>(),
             approvalHandler = get<FlowApprovalHandler>(),
             takeoverHandler = get<FlowHumanTakeoverHandler>(),
             pauseController = get<RunPauseController>(),
             toolRegistry = get<ToolRegistry>(),
             deviceGateway = get<DeviceAutomationGateway>(),
+            deviceRouter = get<DeviceControllerRouter>(),
             overlayPreferencesRepository = get<OverlayPreferencesRepository>(),
+            phoneMcpServerManager = get<PhoneMcpServerManager>(),
         )
     }
 
@@ -201,17 +224,26 @@ val appModule = module {
             voiceSettingsRepository = get<VoiceSettingsRepository>(),
         )
     }
-    viewModel { McpViewModel(get(), get()) }
+    viewModel {
+        McpViewModel(
+            repository = get<McpConfigRepository>(),
+            runtimeManager = get<McpRuntimeManager>(),
+            phoneMcpServerManager = get<PhoneMcpServerManager>(),
+        )
+    }
     viewModel {
         MemoryViewModel(
             memoryRepository = get<MemoryRepository>(),
+            skillRepository = get<SkillRepository>(),
             deviceGateway = get<DeviceAutomationGateway>(),
+            coordinator = get<AgentExecutionCoordinator>(),
         )
     }
     viewModel { (runId: String) ->
         TraceInspectorViewModel(
             runId = runId,
             chatRepository = get<ChatRepository>(),
+            skillRepository = get<SkillRepository>(),
             cacheManager = get<TraceAttachmentCacheManager>(),
         )
     }

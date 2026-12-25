@@ -15,7 +15,9 @@ import com.mobileagent.core.model.ChatSession
 import com.mobileagent.core.model.ExecutionStep
 import com.mobileagent.core.model.McpServerConfig
 import com.mobileagent.core.model.ModelProfile
+import com.mobileagent.core.model.PhoneMcpServerStatus
 import com.mobileagent.core.model.TakeoverRequest
+import com.mobileagent.core.model.VirtualDisplaySessionState
 import com.mobileagent.core.model.VoiceState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -41,6 +43,9 @@ data class ChatRunUiState(
     val errorBanner: String? = null,
     val mcpWarnings: List<String> = emptyList(),
     val isPaused: Boolean = false,
+    val displaySession: VirtualDisplaySessionState = VirtualDisplaySessionState(),
+    val phoneMcpStatus: PhoneMcpServerStatus = PhoneMcpServerStatus(),
+    val activeMacroName: String? = null,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -105,6 +110,9 @@ class ChatViewModel(
                 errorBanner = runtime.errorBanner,
                 mcpWarnings = runtime.mcpWarnings,
                 isPaused = runtime.isPaused,
+                displaySession = runtime.displaySession,
+                phoneMcpStatus = runtime.phoneMcpStatus,
+                activeMacroName = runtime.activeMacroName,
             )
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ChatRunUiState())
@@ -253,6 +261,10 @@ class ChatViewModel(
 
     fun respondTakeover(resumed: Boolean, userNote: String? = null) {
         coordinator.respondTakeover(resumed = resumed, userNote = userNote)
+    }
+
+    fun bringTargetAppToMainScreen() {
+        coordinator.bringTargetAppToMainScreen()
     }
 }
 

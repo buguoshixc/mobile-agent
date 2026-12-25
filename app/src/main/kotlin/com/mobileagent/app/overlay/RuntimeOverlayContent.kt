@@ -1,10 +1,15 @@
 package com.mobileagent.app.overlay
 
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import com.mobileagent.app.voice.VoiceGesturePolicy
 import com.mobileagent.app.voice.VoiceReleaseOutcome
@@ -17,6 +22,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,12 +34,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Lan
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -51,6 +62,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,7 +86,10 @@ import com.mobileagent.app.ui.theme.MobileAgentTheme
 import com.mobileagent.core.model.AgentState
 import com.mobileagent.core.model.TakeoverTriggerType
 import com.mobileagent.core.model.VoiceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 
 private val Amber = Color(0xFFF59E0B)
@@ -109,6 +124,9 @@ fun RuntimeOverlayContent(
     onDeny: () -> Unit,
     onTakeoverResume: () -> Unit,
     onTakeoverCancel: () -> Unit,
+    onBringToMainScreen: () -> Unit = {},
+    onRefreshVirtualPreview: () -> Unit = {},
+    onDisconnectPhoneMcp: () -> Unit = {},
 ) {
     val snapshot by uiSnapshot.collectAsStateWithLifecycle()
     val state by stateFlow.collectAsStateWithLifecycle()
@@ -150,6 +168,9 @@ fun RuntimeOverlayContent(
                 onDeny = onDeny,
                 onTakeoverResume = onTakeoverResume,
                 onTakeoverCancel = onTakeoverCancel,
+                onBringToMainScreen = onBringToMainScreen,
+                onRefreshVirtualPreview = onRefreshVirtualPreview,
+                onDisconnectPhoneMcp = onDisconnectPhoneMcp,
                 onDrag = onBallDrag,
             )
         }
@@ -881,27 +902,53 @@ private fun RunningOverlay(
     onDeny: () -> Unit,
     onTakeoverResume: () -> Unit,
     onTakeoverCancel: () -> Unit,
+    onBringToMainScreen: () -> Unit,
+    onRefreshVirtualPreview: () -> Unit,
+    onDisconnectPhoneMcp: () -> Unit,
     onDrag: (Float, Float) -> Unit,
 ) {
     val currentOnDrag by rememberUpdatedState(onDrag)
+    val currentOnRefreshPreview by rememberUpdatedState(onRefreshVirtualPreview)
     val suppressDialogCards by InAppDialogHostTracker.chatDialogHostActive.collectAsStateWithLifecycle()
     val approval = state.pendingApproval
     val takeover = state.pendingTakeover
     val isPaused = state.isPaused
     val active = state.isRunning
+    val virtualDisplayActive = state.displaySession.isVirtualDisplayActive
+    val phoneMcpRunning = state.phoneMcpStatus.isRunning
+
+    var previewExpanded by remember { mutableStateOf(false) }
+
+    LaunchedEffect(previewExpanded, virtualDisplayActive) {
+        if (!virtualDisplayActive) {
+            previewExpanded = false
+            return@LaunchedEffect
+        }
+        while (previewExpanded && virtualDisplayActive) {
+            currentOnRefreshPreview()
+            delay(1800L)
+        }
+    }
+
     val indicatorColor = when {
         approval != null -> MaterialTheme.colorScheme.error
         takeover != null || isPaused -> Amber
         active -> MaterialTheme.colorScheme.primary
+        phoneMcpRunning -> MaterialTheme.colorScheme.tertiary
         else -> MaterialTheme.colorScheme.outline
     }
     val stepNumber = state.stepCount.coerceAtLeast(1)
     val statusLine = when {
-        approval != null -> "第 $stepNumber 步 · 等待审批：${approval.toolName}"
+        approval != null -> "等待审批：${approval.toolName}"
         takeover != null -> "第 $stepNumber 步 · 等待人工接管"
         isPaused -> "第 $stepNumber 步 · 任务已暂停"
-        state.statusMessage.isNotBlank() -> "第 $stepNumber 步 · ${state.statusMessage}"
-        else -> "第 $stepNumber 步 · ${state.agentState.name}"
+        active && virtualDisplayActive ->
+            "虚拟屏#${state.displaySession.displayId} · 第 $stepNumber 步 · ${state.statusMessage.ifBlank { state.agentState.name }}"
+        active && state.statusMessage.isNotBlank() -> "第 $stepNumber 步 · ${state.statusMessage}"
+        active -> "第 $stepNumber 步 · ${state.agentState.name}"
+        phoneMcpRunning -> state.phoneMcpStatus.activeToolCall?.let { "远程 MCP：$it" }
+            ?: "MCP Server :${state.phoneMcpStatus.port} 监听中"
+        else -> "Mobile Agent"
     }
 
     Column(
@@ -915,7 +962,7 @@ private fun RunningOverlay(
             tonalElevation = 4.dp,
             shadowElevation = 8.dp,
             modifier = Modifier
-                .widthIn(max = 360.dp)
+                .widthIn(max = 370.dp)
                 .pointerInput(Unit) {
                     detectDragGestures { change, dragAmount ->
                         change.consume()
@@ -926,9 +973,11 @@ private fun RunningOverlay(
             Row(
                 modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                if (active && approval == null && takeover == null && !isPaused) {
+                if ((active || state.phoneMcpStatus.activeToolCall != null) &&
+                    approval == null && takeover == null && !isPaused
+                ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
                         strokeWidth = 2.dp,
@@ -950,42 +999,134 @@ private fun RunningOverlay(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .weight(1f, fill = false)
-                        .widthIn(max = 210.dp),
+                        .widthIn(max = 195.dp),
                 )
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .clickable(
-                            enabled = active || isPaused || state.agentState == AgentState.PAUSED,
-                            onClick = onTogglePause,
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
-                        contentDescription = if (isPaused) "继续" else "暂停",
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                if (virtualDisplayActive) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (previewExpanded) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                            )
+                            .clickable { previewExpanded = !previewExpanded },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Visibility,
+                            contentDescription = if (previewExpanded) "收起虚拟屏预览" else "展开虚拟屏预览",
+                            modifier = Modifier.size(17.dp),
+                            tint = if (previewExpanded) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
+                if (active || isPaused || state.agentState == AgentState.PAUSED) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable(onClick = onTogglePause),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = if (isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                            contentDescription = if (isPaused) "继续" else "暂停",
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier
                         .size(30.dp)
                         .clip(CircleShape)
                         .background(MaterialTheme.colorScheme.error)
-                        .clickable(onClick = onEmergencyStop),
+                        .clickable {
+                            if (active || isPaused) {
+                                onEmergencyStop()
+                            } else if (phoneMcpRunning) {
+                                onDisconnectPhoneMcp()
+                            } else {
+                                onEmergencyStop()
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Default.Stop,
-                        contentDescription = "急停",
+                        contentDescription = if (!active && phoneMcpRunning) "断开 MCP Server" else "急停",
                         modifier = Modifier.size(18.dp),
                         tint = MaterialTheme.colorScheme.onError,
                     )
                 }
             }
+        }
+
+        if (phoneMcpRunning && active) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.94f),
+                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                shadowElevation = 4.dp,
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Icon(Icons.Default.Lan, contentDescription = null, modifier = Modifier.size(13.dp))
+                    Text(
+                        text = state.phoneMcpStatus.activeToolCall?.let { "远程 MCP 调用中: $it" }
+                            ?: "手机 MCP Server :${state.phoneMcpStatus.port}",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "断开",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.clickable(onClick = onDisconnectPhoneMcp),
+                    )
+                }
+            }
+        }
+
+        state.displaySession.fallbackReason?.takeIf { it.isNotBlank() && active }?.let { reason ->
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = AmberContainer.copy(alpha = 0.95f),
+                contentColor = AmberContent,
+                shadowElevation = 4.dp,
+                modifier = Modifier.widthIn(max = 340.dp),
+            ) {
+                Text(
+                    text = reason,
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                )
+            }
+        }
+
+        if (virtualDisplayActive && previewExpanded) {
+            VirtualDisplayMiniPreviewCard(
+                displayId = state.displaySession.displayId,
+                previewBytes = state.virtualDisplayPreviewBytes,
+                onRefresh = onRefreshVirtualPreview,
+                onClose = { previewExpanded = false },
+            )
         }
 
         if (approval != null && !suppressDialogCards) {
@@ -1105,6 +1246,25 @@ private fun RunningOverlay(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    if (virtualDisplayActive) {
+                        Button(
+                            onClick = onBringToMainScreen,
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PictureInPictureAlt,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("将目标 App 切回主屏人工接管")
+                        }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1153,4 +1313,83 @@ private fun takeoverTriggerLabel(type: TakeoverTriggerType): String = when (type
 private fun formatArgsPreview(arguments: JsonObject): String {
     val raw = arguments.toString()
     return if (raw.length > 180) raw.take(177) + "..." else raw
+}
+
+@Composable
+private fun VirtualDisplayMiniPreviewCard(
+    displayId: Int,
+    previewBytes: ByteArray?,
+    onRefresh: () -> Unit,
+    onClose: () -> Unit,
+) {
+    var bitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(previewBytes) {
+        if (previewBytes == null || previewBytes.isEmpty()) return@LaunchedEffect
+        bitmap = withContext(Dispatchers.Default) {
+            runCatching {
+                BitmapFactory.decodeByteArray(previewBytes, 0, previewBytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        tonalElevation = 6.dp,
+        shadowElevation = 10.dp,
+        modifier = Modifier.width(220.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "后台虚拟屏 #$displayId 预览",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                IconButton(onClick = onRefresh, modifier = Modifier.size(24.dp)) {
+                    Icon(Icons.Default.Refresh, contentDescription = "刷新预览", modifier = Modifier.size(15.dp))
+                }
+                IconButton(onClick = onClose, modifier = Modifier.size(24.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "收起预览", modifier = Modifier.size(15.dp))
+                }
+            }
+            val bmp = bitmap
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = "后台虚拟屏实时画面",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.85f)),
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(120.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "等待后台虚拟屏画面...",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
 }

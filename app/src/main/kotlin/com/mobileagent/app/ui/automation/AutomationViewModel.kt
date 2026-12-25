@@ -24,11 +24,13 @@ import com.mobileagent.core.agent.ToolRegistry
 import com.mobileagent.core.agent.device.DeviceAutomationGateway
 import com.mobileagent.core.agent.device.DeviceToolFactory
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
+import com.mobileagent.core.model.ExecutionDisplayMode
 import com.mobileagent.core.model.ScreenState
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolSource
 import com.mobileagent.core.model.TraceAttachmentCacheManager
 import com.mobileagent.core.model.TraceCacheStats
+import com.mobileagent.core.model.VirtualDisplaySessionState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +64,8 @@ data class AutomationUiState(
     val shizukuPermissionGranted: Boolean = false,
     val preferredBackend: ControllerBackend = ControllerBackend.ACCESSIBILITY,
     val activeBackend: ControllerBackend? = null,
+    val executionDisplayMode: ExecutionDisplayMode = ExecutionDisplayMode.MAIN_SCREEN,
+    val displaySession: VirtualDisplaySessionState = VirtualDisplaySessionState(),
     val deviceGatewayAvailable: Boolean = false,
     val deviceManufacturerModel: String = "",
     val detectedRomFamily: RomFamily = RomFamily.GENERIC_ANDROID,
@@ -115,12 +119,15 @@ class AutomationViewModel(
             detectedRomFamily = detectedFamily,
             selectedRomFamily = detectedFamily,
             floatingBallEnabled = overlayPreferencesRepository.floatingBallEnabled.value,
+            executionDisplayMode = overlayPreferencesRepository.executionDisplayMode.value,
+            displaySession = deviceRouter.displaySessionState.value,
         ),
     )
     val uiState: StateFlow<AutomationUiState> = _uiState.asStateFlow()
 
     init {
         toolRegistry.registerAll(DeviceToolFactory.createAll(deviceGateway))
+        deviceRouter.setExecutionDisplayMode(overlayPreferencesRepository.executionDisplayMode.value)
         viewModelScope.launch {
             AccessibilityServiceHolder.isConnected.collect { connected ->
                 _uiState.update { it.copy(accessibilityConnected = connected) }
@@ -129,6 +136,16 @@ class AutomationViewModel(
         viewModelScope.launch {
             overlayPreferencesRepository.floatingBallEnabled.collect { enabled ->
                 _uiState.update { it.copy(floatingBallEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            overlayPreferencesRepository.executionDisplayMode.collect { mode ->
+                _uiState.update { it.copy(executionDisplayMode = mode) }
+            }
+        }
+        viewModelScope.launch {
+            deviceRouter.displaySessionState.collect { session ->
+                _uiState.update { it.copy(displaySession = session) }
             }
         }
         refreshStatus()
@@ -233,6 +250,24 @@ class AutomationViewModel(
     fun setPreferredBackend(backend: ControllerBackend) {
         deviceRouter.setPreferredBackend(backend)
         _uiState.update { it.copy(preferredBackend = backend) }
+        refreshStatus()
+    }
+
+    fun setExecutionDisplayMode(mode: ExecutionDisplayMode) {
+        overlayPreferencesRepository.setExecutionDisplayMode(mode)
+        deviceRouter.setExecutionDisplayMode(mode)
+        _uiState.update {
+            it.copy(
+                executionDisplayMode = mode,
+                statusMessage = when (mode) {
+                    ExecutionDisplayMode.MAIN_SCREEN -> "已切换为主屏操屏模式"
+                    ExecutionDisplayMode.VIRTUAL_DISPLAY ->
+                        "已切换为后台虚拟屏模式（Shizuku 不可用或 ROM 限制时将平滑回退主屏）"
+                    ExecutionDisplayMode.AUTO ->
+                        "已切换为自动模式（Shizuku 就绪时优先后台虚拟屏，否则回退主屏）"
+                },
+            )
+        }
         refreshStatus()
     }
 

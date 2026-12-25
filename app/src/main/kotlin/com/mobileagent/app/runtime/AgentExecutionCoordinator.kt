@@ -2,12 +2,15 @@ package com.mobileagent.app.runtime
 
 import android.content.Context
 import com.mobileagent.app.service.AgentForegroundService
+import com.mobileagent.automation.DeviceControllerRouter
 import com.mobileagent.core.agent.AgentOrchestrator
 import com.mobileagent.core.agent.AgentRunConfig
 import com.mobileagent.core.agent.AgentRunEvent
 import com.mobileagent.core.agent.FlowApprovalHandler
 import com.mobileagent.core.agent.FlowHumanTakeoverHandler
+import com.mobileagent.core.agent.MacroReplayEngine
 import com.mobileagent.core.agent.RunPauseController
+import com.mobileagent.core.agent.SkillPromptInjector
 import com.mobileagent.core.agent.ToolRegistry
 import com.mobileagent.core.agent.device.DeviceAutomationGateway
 import com.mobileagent.core.agent.device.DeviceToolFactory
@@ -15,6 +18,7 @@ import com.mobileagent.core.data.repository.ChatRepository
 import com.mobileagent.core.data.repository.MemoryRepository
 import com.mobileagent.core.data.repository.ModelProfileRepository
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
+import com.mobileagent.core.data.repository.SkillRepository
 import com.mobileagent.core.model.AgentState
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ChatMessage
@@ -22,8 +26,11 @@ import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
 import com.mobileagent.core.model.LlmMessage
 import com.mobileagent.core.model.MessageRole
+import com.mobileagent.core.model.PhoneMcpServerStatus
+import com.mobileagent.core.model.SkillDefinition
 import com.mobileagent.core.model.TakeoverRequest
 import com.mobileagent.core.model.TraceSanitizer
+import com.mobileagent.core.model.VirtualDisplaySessionState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -53,26 +60,37 @@ data class AgentRuntimeState(
     val isPaused: Boolean = false,
     val pendingApproval: ApprovalRequest? = null,
     val pendingTakeover: TakeoverRequest? = null,
-)
+    val displaySession: VirtualDisplaySessionState = VirtualDisplaySessionState(),
+    val virtualDisplayPreviewBytes: ByteArray? = null,
+    val phoneMcpStatus: PhoneMcpServerStatus = PhoneMcpServerStatus(),
+    val activeMacroName: String? = null,
+) {
+    val hasActiveOverlayWork: Boolean
+        get() = isRunning || phoneMcpStatus.isRunning || pendingApproval != null || pendingTakeover != null
+}
 
 /**
- * Application-level singleton that owns active agent runs so execution keeps progressing after
- * [com.mobileagent.app.MainActivity] is backgrounded. Both the chat UI and the overlay observe
- * [runtimeState] as the single source of truth.
+ * Application-level singleton that owns active agent & macro runs, coordinates Shizuku virtual
+ * display lifecycle, mirrors remote Phone MCP Server state, and drives both the Chat UI and the
+ * system floating overlay from a single source of truth.
  */
 class AgentExecutionCoordinator(
     context: Context,
     private val chatRepository: ChatRepository,
     private val modelProfileRepository: ModelProfileRepository,
     private val memoryRepository: MemoryRepository,
+    private val skillRepository: SkillRepository,
     private val mcpRuntimeManager: McpRuntimeManager,
     private val orchestrator: AgentOrchestrator,
+    private val macroReplayEngine: MacroReplayEngine,
     private val approvalHandler: FlowApprovalHandler,
     private val takeoverHandler: FlowHumanTakeoverHandler,
     private val pauseController: RunPauseController,
     private val toolRegistry: ToolRegistry,
     private val deviceGateway: DeviceAutomationGateway,
+    private val deviceRouter: DeviceControllerRouter,
     private val overlayPreferencesRepository: OverlayPreferencesRepository,
+    private val phoneMcpServerManager: PhoneMcpServerManager,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -85,6 +103,7 @@ class AgentExecutionCoordinator(
 
     init {
         registerDeviceTools()
+        deviceRouter.setExecutionDisplayMode(overlayPreferencesRepository.executionDisplayMode.value)
         scope.launch {
             approvalHandler.pendingRequest.collect { request ->
                 _runtimeState.update { it.copy(pendingApproval = request) }
@@ -100,6 +119,39 @@ class AgentExecutionCoordinator(
                 _runtimeState.update { it.copy(isPaused = paused) }
             }
         }
+        scope.launch {
+            deviceRouter.displaySessionState.collect { displaySession ->
+                _runtimeState.update { it.copy(displaySession = displaySession) }
+            }
+        }
+        scope.launch {
+            deviceRouter.virtualDisplayPreviewFrame.collect { bytes ->
+                _runtimeState.update { it.copy(virtualDisplayPreviewBytes = bytes) }
+            }
+        }
+        scope.launch {
+            phoneMcpServerManager.status.collect { mcpStatus ->
+                _runtimeState.update { it.copy(phoneMcpStatus = mcpStatus) }
+            }
+        }
+    }
+
+    fun startSkillMacro(
+        skill: SkillDefinition,
+        sessionId: String? = null,
+        activeMcpServerIds: Set<String>? = null,
+        onSessionResolved: (String) -> Unit = {},
+    ) {
+        val prompt = skill.macroPlan?.originalGoal?.takeIf { it.isNotBlank() }
+            ?: skill.triggerKeywords.firstOrNull()?.takeIf { it.isNotBlank() }
+            ?: skill.name
+        startRunInternal(
+            sessionId = sessionId,
+            rawText = prompt,
+            activeMcpServerIds = activeMcpServerIds,
+            explicitMacroSkill = skill,
+            onSessionResolved = onSessionResolved,
+        )
     }
 
     fun startRun(
@@ -108,18 +160,37 @@ class AgentExecutionCoordinator(
         activeMcpServerIds: Set<String>? = null,
         onSessionResolved: (String) -> Unit = {},
     ) {
+        startRunInternal(
+            sessionId = sessionId,
+            rawText = rawText,
+            activeMcpServerIds = activeMcpServerIds,
+            explicitMacroSkill = null,
+            onSessionResolved = onSessionResolved,
+        )
+    }
+
+    private fun startRunInternal(
+        sessionId: String?,
+        rawText: String,
+        activeMcpServerIds: Set<String>?,
+        explicitMacroSkill: SkillDefinition?,
+        onSessionResolved: (String) -> Unit,
+    ) {
         val text = rawText.trim()
         if (text.isEmpty() || _runtimeState.value.isRunning) return
         overlayPreferencesRepository.recordRecentCommand(text)
 
-        // Reserve the running state synchronously so rapid taps cannot start duplicate runs while
-        // routing config / session resolution is still suspended.
+        val currentPhoneMcp = _runtimeState.value.phoneMcpStatus
+        val currentDisplay = _runtimeState.value.displaySession
         _runtimeState.value = AgentRuntimeState(
             isRunning = true,
             activeSessionId = sessionId,
             activeRunId = null,
             agentState = AgentState.PLANNING,
-            statusMessage = "正在校验模型路由配置...",
+            statusMessage = "正在准备执行环境与技能匹配...",
+            displaySession = currentDisplay,
+            phoneMcpStatus = currentPhoneMcp,
+            activeMacroName = explicitMacroSkill?.macroPlan?.name,
         )
 
         val previousJob = activeRunJob
@@ -132,10 +203,15 @@ class AgentExecutionCoordinator(
             var resolvedSessionId: String? = null
             var runFinished = false
             var cancelledRun: ExecutionRun? = null
+            var startedVirtualDisplayForRun = false
 
             try {
+                val enabledSkills = skillRepository.getEnabledSkills()
+                val matchedMacroSkill = explicitMacroSkill?.takeIf { it.hasMacro }
+                    ?: SkillPromptInjector.findMatchingMacroSkill(enabledSkills, text)
+
                 val routing = modelProfileRepository.resolveRoutingConfig()
-                if (routing == null) {
+                if (routing == null && matchedMacroSkill == null) {
                     _runtimeState.update {
                         it.copy(
                             isRunning = false,
@@ -152,7 +228,8 @@ class AgentExecutionCoordinator(
                 _runtimeState.update {
                     it.copy(
                         activeRunId = newRunId,
-                        statusMessage = "正在准备任务...",
+                        activeMacroName = matchedMacroSkill?.macroPlan?.name,
+                        statusMessage = "正在准备显示模式与任务...",
                     )
                 }
 
@@ -174,10 +251,20 @@ class AgentExecutionCoordinator(
                     ),
                 )
 
+                val desiredDisplayMode = overlayPreferencesRepository.executionDisplayMode.value
+                val displayState = deviceRouter.prepareDisplayForRun(desiredDisplayMode)
+                startedVirtualDisplayForRun = displayState.isVirtualDisplayActive
                 _runtimeState.update {
                     it.copy(
                         activeSessionId = sid,
-                        statusMessage = "正在启动操屏服务并同步远程 MCP 工具...",
+                        displaySession = displayState,
+                        statusMessage = if (displayState.isVirtualDisplayActive) {
+                            "后台虚拟屏 #${displayState.displayId} 已就绪，同步 MCP 工具..."
+                        } else if (!displayState.fallbackReason.isNullOrBlank()) {
+                            "${displayState.fallbackReason}，正在启动服务..."
+                        } else {
+                            "正在启动操屏服务并同步远程 MCP 工具..."
+                        },
                     )
                 }
                 AgentForegroundService.start(appContext)
@@ -189,7 +276,11 @@ class AgentExecutionCoordinator(
                 _runtimeState.update {
                     it.copy(
                         mcpWarnings = warnings,
-                        statusMessage = "已就绪（可用工具 $toolCount 个），开始规划...",
+                        statusMessage = if (matchedMacroSkill != null) {
+                            "命中快捷宏「${matchedMacroSkill.name}」，启动零 Token 快路径..."
+                        } else {
+                            "已就绪（可用工具 $toolCount 个），开始规划..."
+                        },
                     )
                 }
 
@@ -197,8 +288,9 @@ class AgentExecutionCoordinator(
                     id = newRunId,
                     sessionId = sid,
                     status = AgentState.PLANNING,
-                    plannerModel = routing.planner.profile.modelId,
-                    visionModel = routing.vision?.profile?.modelId,
+                    plannerModel = routing?.planner?.profile?.modelId
+                        ?: "macro:${matchedMacroSkill?.name ?: "fast"}",
+                    visionModel = routing?.vision?.profile?.modelId,
                     startedAt = System.currentTimeMillis(),
                 )
                 chatRepository.upsertRun(initialRun)
@@ -211,28 +303,52 @@ class AgentExecutionCoordinator(
                     }
                 }
                 val memories = memoryRepository.getEnabledMemories()
+                val runConfig = AgentRunConfig(
+                    maxSteps = 40,
+                    activeMcpServerIds = activeMcpServerIds,
+                    memories = memories,
+                    skills = enabledSkills,
+                    initialForegroundPackage = deviceGateway.getLatestScreenState()?.foregroundApp?.packageName,
+                )
 
-                orchestrator.run(
-                    runId = newRunId,
-                    sessionId = sid,
-                    history = historyLlm,
-                    userMessage = LlmMessage.user(text),
-                    routing = routing,
-                    approvalHandler = approvalHandler,
-                    config = AgentRunConfig(
-                        maxSteps = 40,
-                        activeMcpServerIds = activeMcpServerIds,
-                        memories = memories,
-                        initialForegroundPackage = deviceGateway.getLatestScreenState()?.foregroundApp?.packageName,
-                    ),
-                    onCancelled = { cancelled ->
-                        cancelledRun = cancelled
-                        chatRepository.upsertRun(cancelled)
-                    },
-                    takeoverHandler = takeoverHandler,
-                    pauseController = pauseController,
-                    deviceGateway = deviceGateway,
-                ).collect { event ->
+                val eventFlow = if (matchedMacroSkill?.macroPlan != null) {
+                    macroReplayEngine.replayWithAgentFallback(
+                        plan = matchedMacroSkill.macroPlan!!,
+                        runId = newRunId,
+                        sessionId = sid,
+                        history = historyLlm,
+                        userGoal = text,
+                        routing = routing,
+                        approvalHandler = approvalHandler,
+                        config = runConfig,
+                        onCancelled = { cancelled ->
+                            cancelledRun = cancelled
+                            chatRepository.upsertRun(cancelled)
+                        },
+                        takeoverHandler = takeoverHandler,
+                        pauseController = pauseController,
+                        deviceGateway = deviceGateway,
+                    )
+                } else {
+                    orchestrator.run(
+                        runId = newRunId,
+                        sessionId = sid,
+                        history = historyLlm,
+                        userMessage = LlmMessage.user(text),
+                        routing = routing!!,
+                        approvalHandler = approvalHandler,
+                        config = runConfig,
+                        onCancelled = { cancelled ->
+                            cancelledRun = cancelled
+                            chatRepository.upsertRun(cancelled)
+                        },
+                        takeoverHandler = takeoverHandler,
+                        pauseController = pauseController,
+                        deviceGateway = deviceGateway,
+                    )
+                }
+
+                eventFlow.collect { event ->
                     when (event) {
                         is AgentRunEvent.StateChanged -> {
                             _runtimeState.update {
@@ -300,6 +416,7 @@ class AgentExecutionCoordinator(
                                     isPaused = false,
                                     pendingApproval = null,
                                     pendingTakeover = null,
+                                    activeMacroName = null,
                                 )
                             }
                         }
@@ -337,6 +454,7 @@ class AgentExecutionCoordinator(
                                     isPaused = false,
                                     pendingApproval = null,
                                     pendingTakeover = null,
+                                    activeMacroName = null,
                                 )
                             } else {
                                 state
@@ -375,6 +493,7 @@ class AgentExecutionCoordinator(
                                 isPaused = false,
                                 pendingApproval = null,
                                 pendingTakeover = null,
+                                activeMacroName = null,
                             )
                         } else {
                             state
@@ -384,6 +503,9 @@ class AgentExecutionCoordinator(
             } finally {
                 val rid = runId
                 withContext(NonCancellable) {
+                    if (startedVirtualDisplayForRun && !phoneMcpServerManager.status.value.isRunning) {
+                        runCatching { deviceRouter.releaseVirtualDisplay() }
+                    }
                     if (generation == activeRunGeneration) {
                         activeRunJob = null
                         approvalHandler.cancelPending()
@@ -396,6 +518,7 @@ class AgentExecutionCoordinator(
                                     isPaused = false,
                                     pendingApproval = null,
                                     pendingTakeover = null,
+                                    activeMacroName = null,
                                 )
                             } else {
                                 state
@@ -408,6 +531,36 @@ class AgentExecutionCoordinator(
         }
         activeRunJob = job
         job.start()
+    }
+
+    fun bringTargetAppToMainScreen() {
+        val targetPackage = _runtimeState.value.pendingTakeover?.foregroundPackage
+            ?.takeIf { it.isNotBlank() }
+            ?: deviceGateway.getLatestScreenState()?.foregroundApp?.packageName
+                ?.takeIf { it.isNotBlank() }
+            ?: return
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                deviceRouter.bringAppToMainScreen(targetPackage)
+            }
+            if (result is com.mobileagent.automation.ActionResult.Success) {
+                _runtimeState.update {
+                    it.copy(statusMessage = "已将 $targetPackage 切回主屏，请完成后点击「我已完成，继续」")
+                }
+            } else if (result is com.mobileagent.automation.ActionResult.Failure) {
+                _runtimeState.update { it.copy(statusMessage = result.reason) }
+            }
+        }
+    }
+
+    fun refreshVirtualDisplayPreview() {
+        scope.launch(Dispatchers.IO) {
+            deviceRouter.refreshVirtualDisplayPreview()
+        }
+    }
+
+    fun disconnectPhoneMcpServer() {
+        phoneMcpServerManager.emergencyStopAndDisconnect()
     }
 
     fun togglePause() {
@@ -423,6 +576,9 @@ class AgentExecutionCoordinator(
         activeRunJob = null
         activeRunGeneration++
         job?.cancel()
+        if (phoneMcpServerManager.status.value.activeToolCall != null) {
+            phoneMcpServerManager.emergencyStopAndDisconnect()
+        }
         _runtimeState.update {
             it.copy(
                 isRunning = false,
@@ -432,6 +588,7 @@ class AgentExecutionCoordinator(
                 isPaused = false,
                 pendingApproval = null,
                 pendingTakeover = null,
+                activeMacroName = null,
             )
         }
         if (notifyService) {

@@ -1,0 +1,467 @@
+package com.mobileagent.app.runtime
+
+import android.content.Context
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
+import com.mobileagent.app.service.AgentForegroundService
+import com.mobileagent.automation.DeviceControllerRouter
+import com.mobileagent.core.agent.FlowApprovalHandler
+import com.mobileagent.core.agent.device.DeviceAutomationGateway
+import com.mobileagent.core.agent.device.DeviceToolFactory
+import com.mobileagent.core.agent.device.DeviceToolNames
+import com.mobileagent.core.data.repository.PhoneMcpServerRepository
+import com.mobileagent.core.mcp.server.KtorPhoneMcpServer
+import com.mobileagent.core.mcp.server.McpClientConfigGenerator
+import com.mobileagent.core.mcp.server.PhoneMcpBearerAuth
+import com.mobileagent.core.mcp.server.PhoneMcpImageContent
+import com.mobileagent.core.mcp.server.PhoneMcpJsonRpcHandler
+import com.mobileagent.core.mcp.server.PhoneMcpToolCallResult
+import com.mobileagent.core.mcp.server.PhoneMcpToolHandler
+import com.mobileagent.core.model.ApprovalRequest
+import com.mobileagent.core.model.ExecutionDisplayMode
+import com.mobileagent.core.model.PhoneMcpServerConfig
+import com.mobileagent.core.model.PhoneMcpServerStatus
+import com.mobileagent.core.model.SafetyDecision
+import com.mobileagent.core.model.ToolCallRequest
+import com.mobileagent.core.model.ToolDefinition
+import com.mobileagent.core.safety.GuiSafetyContext
+import com.mobileagent.core.safety.SafetyGuard
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Manages the optional on-device LAN Streamable HTTP MCP Server (default OFF):
+ * - Binds strictly to LAN IPv4 (or local interface) on a configurable port with mandatory random
+ *   Bearer Token authentication stored in Android Keystore.
+ * - Exposes [DeviceToolFactory] device & hybrid-perception tools (including SoM screenshots as
+ *   MCP image content blocks) and optionally routes execution to a Shizuku VirtualDisplay.
+ * - Enforces [SafetyGuard] + local [FlowApprovalHandler] approval popups on every remote high-risk
+ *   action, mirrors live call status to the floating overlay, and supports one-click emergency
+ *   disconnect.
+ */
+class PhoneMcpServerManager(
+    context: Context,
+    private val repository: PhoneMcpServerRepository,
+    private val deviceGateway: DeviceAutomationGateway,
+    private val deviceRouter: DeviceControllerRouter,
+    private val safetyGuard: SafetyGuard,
+    private val approvalHandler: FlowApprovalHandler,
+) {
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lifecycleMutex = Mutex()
+    private val callMutex = Mutex()
+    private val callCounter = AtomicInteger(0)
+
+    private val exposedToolsByName: Map<String, com.mobileagent.core.agent.AgentTool> by lazy {
+        DeviceToolFactory.createAll(deviceGateway)
+            .filterNot { it.definition.name == DeviceToolNames.REQUEST_HUMAN_TAKEOVER }
+            .associateBy { it.definition.name }
+    }
+
+    private var server: KtorPhoneMcpServer? = null
+    private var nsdManager: NsdManager? = null
+    private var nsdRegistrationListener: NsdManager.RegistrationListener? = null
+    private var ownsVirtualDisplay = false
+
+    @Volatile
+    private var cachedBearerToken: String = ""
+
+    @Volatile
+    private var inFlightCallJob: Job? = null
+
+    val config: StateFlow<PhoneMcpServerConfig> = repository.config
+
+    private val _status = MutableStateFlow(PhoneMcpServerStatus(port = repository.config.value.port))
+    val status: StateFlow<PhoneMcpServerStatus> = _status.asStateFlow()
+
+    private val _bearerToken = MutableStateFlow("")
+    val bearerToken: StateFlow<String> = _bearerToken.asStateFlow()
+
+    init {
+        scope.launch {
+            ensureTokenLoaded()
+            val lanIp = resolveLanIpv4Address()
+            _status.update { it.copy(lanIp = lanIp) }
+        }
+    }
+
+    suspend fun ensureTokenLoaded(): String {
+        val token = repository.getOrCreateBearerToken { PhoneMcpBearerAuth.generateSecureToken() }
+        cachedBearerToken = token
+        _bearerToken.value = token
+        return token
+    }
+
+    suspend fun regenerateToken(): String {
+        val fresh = repository.regenerateBearerToken { PhoneMcpBearerAuth.generateSecureToken() }
+        cachedBearerToken = fresh
+        _bearerToken.value = fresh
+        return fresh
+    }
+
+    fun listExposedToolDefinitions(): List<ToolDefinition> =
+        exposedToolsByName.values.map { it.definition }.sortedBy { it.name }
+
+    suspend fun buildClientConfigJson(): String {
+        val token = ensureTokenLoaded()
+        val current = _status.value
+        val ip = current.lanIp ?: resolveLanIpv4Address() ?: "192.168.1.100"
+        val port = if (current.isRunning) current.port else repository.config.value.port
+        return McpClientConfigGenerator.generateClientConfigJson(
+            lanIp = ip,
+            port = port,
+            bearerToken = token,
+        )
+    }
+
+    suspend fun updateConfig(
+        port: Int? = null,
+        mdnsEnabled: Boolean? = null,
+        useVirtualDisplay: Boolean? = null,
+        serviceName: String? = null,
+    ) {
+        val updated = repository.updateConfig { old ->
+            old.copy(
+                port = port ?: old.port,
+                mdnsEnabled = mdnsEnabled ?: old.mdnsEnabled,
+                useVirtualDisplay = useVirtualDisplay ?: old.useVirtualDisplay,
+                serviceName = serviceName ?: old.serviceName,
+            )
+        }
+        if (_status.value.isRunning) {
+            // Restart cleanly to apply port / mDNS / virtual display changes.
+            stopServer(updatePreference = false)
+            startServer(updated)
+        } else {
+            _status.update { it.copy(port = updated.port, lanIp = resolveLanIpv4Address()) }
+        }
+    }
+
+    suspend fun startServer(explicitConfig: PhoneMcpServerConfig? = null): Result<PhoneMcpServerStatus> =
+        lifecycleMutex.withLock {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    stopInternalLocked()
+                    val cfg = explicitConfig ?: repository.config.value
+                    ensureTokenLoaded()
+
+                    val lanIp = resolveLanIpv4Address()
+                        ?: error("未检测到局域网 Wi-Fi/以太网 IPv4 地址，请先连接局域网后再开启手机 MCP Server")
+
+                    if (cfg.useVirtualDisplay) {
+                        val vdState = deviceRouter.prepareDisplayForRun(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+                        ownsVirtualDisplay = vdState.isVirtualDisplayActive
+                    } else {
+                        ownsVirtualDisplay = false
+                    }
+
+                    val rpcHandler = PhoneMcpJsonRpcHandler(
+                        toolHandler = createToolHandler(),
+                    )
+                    val ktorServer = KtorPhoneMcpServer(
+                        rpcHandler = rpcHandler,
+                        tokenProvider = { cachedBearerToken },
+                        host = lanIp,
+                        port = cfg.port,
+                    )
+                    val boundPort = ktorServer.start()
+                    server = ktorServer
+
+                    repository.updateConfig { it.copy(enabled = true, port = boundPort) }
+                    val endpoint = "http://$lanIp:$boundPort${KtorPhoneMcpServer.MCP_PATH}"
+                    val runningStatus = PhoneMcpServerStatus(
+                        isRunning = true,
+                        bindHost = lanIp,
+                        lanIp = lanIp,
+                        port = boundPort,
+                        endpointUrl = endpoint,
+                        mdnsRegistered = false,
+                        mdnsServiceName = null,
+                        activeToolCall = null,
+                        lastCallSummary = "等待局域网 MCP 客户端连接...",
+                        totalCalls = callCounter.get(),
+                        lastError = null,
+                    )
+                    _status.value = runningStatus
+
+                    if (cfg.mdnsEnabled) {
+                        registerMdnsService(cfg.serviceName, boundPort)
+                    }
+                    AgentForegroundService.onPhoneMcpServerStarted(appContext)
+                    _status.value
+                }.onFailure { err ->
+                    stopInternalLocked()
+                    val msg = err.message ?: err.javaClass.simpleName
+                    _status.update {
+                        it.copy(
+                            isRunning = false,
+                            activeToolCall = null,
+                            lastError = msg,
+                        )
+                    }
+                }
+            }
+        }
+
+    suspend fun stopServer(updatePreference: Boolean = true) {
+        lifecycleMutex.withLock {
+            withContext(Dispatchers.IO) {
+                stopInternalLocked()
+                if (updatePreference) {
+                    repository.updateConfig { it.copy(enabled = false) }
+                }
+                _status.update {
+                    it.copy(
+                        isRunning = false,
+                        mdnsRegistered = false,
+                        mdnsServiceName = null,
+                        activeToolCall = null,
+                        lastCallSummary = "手机 MCP Server 已停止",
+                    )
+                }
+                AgentForegroundService.onPhoneMcpServerStopped(appContext)
+            }
+        }
+    }
+
+    /**
+     * Immediate emergency stop & disconnect invoked from the floating status bar or MCP page.
+     * Cancels any in-flight remote tool call, cancels pending approvals, shuts down Ktor and NSD.
+     */
+    fun emergencyStopAndDisconnect() {
+        approvalHandler.cancelPending()
+        inFlightCallJob?.cancel(CancellationException("用户在本机点击了 MCP Server 急停/断开"))
+        inFlightCallJob = null
+        scope.launch {
+            stopServer(updatePreference = true)
+        }
+    }
+
+    private suspend fun stopInternalLocked() {
+        unregisterMdnsService()
+        inFlightCallJob?.cancel(CancellationException("手机 MCP Server 已关闭"))
+        inFlightCallJob = null
+        server?.stop()
+        server = null
+        if (ownsVirtualDisplay) {
+            ownsVirtualDisplay = false
+            runCatching { deviceRouter.releaseVirtualDisplay() }
+        }
+    }
+
+    private fun createToolHandler(): PhoneMcpToolHandler = object : PhoneMcpToolHandler {
+        override fun listTools(): List<ToolDefinition> = listExposedToolDefinitions()
+
+        override suspend fun callTool(
+            name: String,
+            arguments: JsonObject,
+            sessionId: String?,
+        ): PhoneMcpToolCallResult = callMutex.withLock {
+            val tool = exposedToolsByName[name]
+                ?: return@withLock PhoneMcpToolCallResult("未找到工具: $name", isError = true)
+
+            val job = kotlinx.coroutines.currentCoroutineContext()[Job]
+            inFlightCallJob = job
+            val callIndex = callCounter.incrementAndGet()
+            _status.update {
+                it.copy(
+                    activeToolCall = name,
+                    totalCalls = callIndex,
+                    lastCallSummary = "远程调用 #$callIndex: $name",
+                )
+            }
+            try {
+                // Evaluate SafetyGuard on every remote MCP tool call.
+                val latestScreen = deviceGateway.getLatestScreenState()
+                val nodeId = arguments.intArgOrNull("node_id")
+                val px = arguments.intArgOrNull("x")
+                val py = arguments.intArgOrNull("y")
+                val targetNode = when {
+                    nodeId != null -> deviceGateway.resolveNodeById(nodeId)
+                    px != null && py != null -> deviceGateway.resolveNodeAtNormalizedPoint(px, py)
+                    else -> null
+                }
+                val guiCtx = GuiSafetyContext(
+                    screenState = latestScreen,
+                    targetNode = targetNode,
+                    inputText = arguments.stringArgOrNull("text"),
+                    isSecureScreen = latestScreen?.isSecureScreen ?: false,
+                )
+                val evaluation = safetyGuard.evaluate(
+                    tool = tool.definition,
+                    request = ToolCallRequest("remote_mcp_$callIndex", name, arguments),
+                    guiContext = guiCtx,
+                )
+
+                if (evaluation.decision == SafetyDecision.HUMAN_TAKEOVER) {
+                    val msg = "安全护栏已拦截远程调用（需要本机人工接管）：${evaluation.reason}"
+                    _status.update { it.copy(lastCallSummary = msg) }
+                    return@withLock PhoneMcpToolCallResult(msg, isError = true)
+                }
+
+                if (evaluation.decision == SafetyDecision.CONFIRM_REQUIRED) {
+                    val approvalReq = ApprovalRequest(
+                        id = UUID.randomUUID().toString(),
+                        runId = "phone_mcp_server",
+                        stepIndex = callIndex,
+                        toolName = "远程 MCP · $name",
+                        arguments = arguments,
+                        riskHint = evaluation.effectiveRisk,
+                        reason = "[局域网远程 MCP 调用] ${evaluation.reason}",
+                        serverId = "phone-mcp-server",
+                    )
+                    _status.update {
+                        it.copy(lastCallSummary = "等待本机审批远程高危操作：$name")
+                    }
+                    val resp = approvalHandler.requestApproval(approvalReq)
+                    if (!resp.approved) {
+                        val denyMsg = resp.reason?.takeIf { it.isNotBlank() }
+                            ?: "本机用户已拒绝远程 MCP 高危操作：$name"
+                        _status.update { it.copy(lastCallSummary = denyMsg) }
+                        return@withLock PhoneMcpToolCallResult(denyMsg, isError = true)
+                    }
+                }
+
+                val execResult = tool.execute("remote_mcp_$callIndex", arguments)
+                val images = if (name == DeviceToolNames.GET_SCREEN) {
+                    val screen = deviceGateway.getLatestScreenState()
+                    val b64 = screen?.somImageBase64?.takeIf { it.isNotBlank() }
+                    if (b64 != null) {
+                        listOf(
+                            PhoneMcpImageContent(
+                                base64Data = b64,
+                                mimeType = screen.somImageMimeType ?: "image/jpeg",
+                            ),
+                        )
+                    } else {
+                        emptyList()
+                    }
+                } else {
+                    emptyList()
+                }
+                _status.update {
+                    it.copy(
+                        lastCallSummary = if (execResult.isError) {
+                            "远程调用 #$callIndex ($name) 失败"
+                        } else {
+                            "远程调用 #$callIndex ($name) 已完成"
+                        },
+                    )
+                }
+                PhoneMcpToolCallResult(
+                    textContent = execResult.content,
+                    isError = execResult.isError,
+                    images = images,
+                )
+            } finally {
+                if (inFlightCallJob === job) {
+                    inFlightCallJob = null
+                }
+                _status.update { it.copy(activeToolCall = null) }
+            }
+        }
+    }
+
+    private fun registerMdnsService(serviceName: String, port: Int) {
+        runCatching {
+            val manager = appContext.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return
+            val info = NsdServiceInfo().apply {
+                this.serviceName = serviceName.ifBlank { PhoneMcpServerConfig.DEFAULT_SERVICE_NAME }
+                this.serviceType = MDNS_SERVICE_TYPE
+                this.port = port
+            }
+            val listener = object : NsdManager.RegistrationListener {
+                override fun onServiceRegistered(nsdServiceInfo: NsdServiceInfo) {
+                    _status.update {
+                        it.copy(
+                            mdnsRegistered = true,
+                            mdnsServiceName = nsdServiceInfo.serviceName,
+                        )
+                    }
+                }
+
+                override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                    _status.update {
+                        it.copy(
+                            mdnsRegistered = false,
+                            mdnsServiceName = null,
+                        )
+                    }
+                }
+
+                override fun onServiceUnregistered(arg0: NsdServiceInfo) {
+                    _status.update { it.copy(mdnsRegistered = false, mdnsServiceName = null) }
+                }
+
+                override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+            }
+            nsdManager = manager
+            nsdRegistrationListener = listener
+            manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+        }
+    }
+
+    private fun unregisterMdnsService() {
+        val manager = nsdManager
+        val listener = nsdRegistrationListener
+        nsdManager = null
+        nsdRegistrationListener = null
+        if (manager != null && listener != null) {
+            runCatching { manager.unregisterService(listener) }
+        }
+    }
+
+    private fun resolveLanIpv4Address(): String? {
+        return runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            val candidates = mutableListOf<Pair<Int, String>>()
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                val ifaceName = iface.name.orEmpty().lowercase()
+                val priority = when {
+                    ifaceName.startsWith("wlan") -> 1
+                    ifaceName.startsWith("eth") -> 2
+                    ifaceName.startsWith("ap") || ifaceName.startsWith("swlan") -> 3
+                    ifaceName.startsWith("rmnet") || ifaceName.startsWith("ccmni") -> continue // Never bind cellular WAN
+                    else -> 4
+                }
+                for (addr in iface.inetAddresses.toList()) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress && addr.isSiteLocalAddress) {
+                        val hostAddress = addr.hostAddress?.takeIf { it.isNotBlank() } ?: continue
+                        candidates.add(priority to hostAddress)
+                    }
+                }
+            }
+            candidates.minByOrNull { it.first }?.second
+        }.getOrNull()
+    }
+
+    private fun JsonObject.stringArgOrNull(name: String): String? =
+        (this[name] as? JsonPrimitive)?.contentOrNull
+
+    private fun JsonObject.intArgOrNull(name: String): Int? =
+        stringArgOrNull(name)?.trim()?.toIntOrNull()
+
+    companion object {
+        private const val MDNS_SERVICE_TYPE = "_mcp._tcp."
+    }
+}

@@ -55,6 +55,13 @@ class AgentForegroundService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_START -> handleStartAction()
+            ACTION_PHONE_MCP_STARTED -> handleStartAction()
+            ACTION_PHONE_MCP_STOPPED -> handleRunFinishedAction()
+            ACTION_DISCONNECT_PHONE_MCP -> {
+                ensureForegroundIfNeeded()
+                coordinator.disconnectPhoneMcpServer()
+                handleRunFinishedAction()
+            }
             ACTION_ENABLE_FLOATING_BALL -> handleEnableFloatingBallAction()
             ACTION_DISABLE_FLOATING_BALL -> handleDisableFloatingBallAction()
             ACTION_RUN_FINISHED -> handleRunFinishedAction()
@@ -70,7 +77,7 @@ class AgentForegroundService : LifecycleService() {
 
             ACTION_STOP -> stopCleanly()
             null -> {
-                if (!coordinator.runtimeState.value.isRunning &&
+                if (!coordinator.runtimeState.value.hasActiveOverlayWork &&
                     !overlayPreferencesRepository.floatingBallEnabled.value
                 ) {
                     stopCleanly()
@@ -135,7 +142,7 @@ class AgentForegroundService : LifecycleService() {
 
     private fun handleRunFinishedAction() {
         val state = coordinator.runtimeState.value
-        if (state.isRunning) {
+        if (state.hasActiveOverlayWork) {
             if (!foregroundStarted) {
                 startForegroundWithNotification(buildNotification(state))
             }
@@ -181,6 +188,9 @@ class AgentForegroundService : LifecycleService() {
             onDeny = { coordinator.respondApproval(approved = false) },
             onTakeoverResume = { coordinator.respondTakeover(resumed = true) },
             onTakeoverCancel = { coordinator.respondTakeover(resumed = false) },
+            onBringToMainScreen = { coordinator.bringTargetAppToMainScreen() },
+            onRefreshVirtualPreview = { coordinator.refreshVirtualDisplayPreview() },
+            onDisconnectPhoneMcp = { coordinator.disconnectPhoneMcpServer() },
             mode = mode,
         )
     }
@@ -219,13 +229,13 @@ class AgentForegroundService : LifecycleService() {
     private fun startObservingRuntimeState() {
         stateObserverJob?.cancel()
         stateObserverJob = lifecycleScope.launch {
-            var observedRunning = coordinator.runtimeState.value.isRunning
-            if (observedRunning) {
+            var observedActive = coordinator.runtimeState.value.hasActiveOverlayWork
+            if (observedActive) {
                 showOverlay(OverlayMode.RUNNING)
             }
             coordinator.runtimeState.collect { state ->
-                if (state.isRunning) {
-                    observedRunning = true
+                if (state.hasActiveOverlayWork) {
+                    observedActive = true
                     updateNotification(state)
                     val desired = OverlayModeReducer.resolveForRuntime(
                         current = overlayManager.overlayMode.value,
@@ -235,8 +245,8 @@ class AgentForegroundService : LifecycleService() {
                     if (overlayManager.overlayMode.value != desired) {
                         showOverlay(desired)
                     }
-                } else if (observedRunning) {
-                    observedRunning = false
+                } else if (observedActive) {
+                    observedActive = false
                     handleRunEnded()
                 }
             }
@@ -290,7 +300,10 @@ class AgentForegroundService : LifecycleService() {
             state.pendingApproval != null -> "Mobile Agent · 等待高危操作审批"
             state.pendingTakeover != null -> "Mobile Agent · 等待人工接管"
             state.isPaused -> "Mobile Agent · 任务已暂停"
+            state.isRunning && state.displaySession.isVirtualDisplayActive ->
+                "Mobile Agent · 后台虚拟屏 #${state.displaySession.displayId} 执行中"
             state.isRunning -> "Mobile Agent · 正在执行"
+            state.phoneMcpStatus.isRunning -> "Mobile Agent · 手机 MCP Server 运行中"
             else -> "Mobile Agent · 任务已结束"
         }
         val stepPrefix = if (state.stepCount > 0) "第 ${state.stepCount} 步 · " else ""
@@ -300,6 +313,10 @@ class AgentForegroundService : LifecycleService() {
 
             state.pendingTakeover != null ->
                 "${stepPrefix}${state.pendingTakeover.reason}"
+
+            state.phoneMcpStatus.isRunning && !state.isRunning ->
+                state.phoneMcpStatus.activeToolCall?.let { "远程 MCP 调用中：$it" }
+                    ?: (state.phoneMcpStatus.endpointUrl ?: "监听端口 :${state.phoneMcpStatus.port}")
 
             state.statusMessage.isNotBlank() -> "$stepPrefix${state.statusMessage}"
             else -> state.agentState.name
@@ -404,6 +421,9 @@ class AgentForegroundService : LifecycleService() {
         const val ACTION_ENABLE_FLOATING_BALL = "com.mobileagent.app.action.ENABLE_FLOATING_BALL"
         const val ACTION_DISABLE_FLOATING_BALL = "com.mobileagent.app.action.DISABLE_FLOATING_BALL"
         const val ACTION_RUN_FINISHED = "com.mobileagent.app.action.RUN_FINISHED"
+        const val ACTION_PHONE_MCP_STARTED = "com.mobileagent.app.action.PHONE_MCP_STARTED"
+        const val ACTION_PHONE_MCP_STOPPED = "com.mobileagent.app.action.PHONE_MCP_STOPPED"
+        const val ACTION_DISCONNECT_PHONE_MCP = "com.mobileagent.app.action.DISCONNECT_PHONE_MCP"
         const val CHANNEL_ID = "mobile_agent_execution"
         const val NOTIFICATION_ID = 2001
 
@@ -447,14 +467,30 @@ class AgentForegroundService : LifecycleService() {
             }
         }
 
+        fun onPhoneMcpServerStarted(context: Context) {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, AgentForegroundService::class.java)
+                .setAction(ACTION_PHONE_MCP_STARTED)
+            startForegroundServiceSafely(appContext, intent)
+        }
+
+        fun onPhoneMcpServerStopped(context: Context) {
+            onRunFinished(context)
+        }
+
         fun onRunFinished(context: Context) {
             val appContext = context.applicationContext
+            val keepForMcp = runCatching {
+                GlobalContext.get()
+                    .get<com.mobileagent.app.runtime.PhoneMcpServerManager>()
+                    .status.value.isRunning
+            }.getOrDefault(false)
             val floatingBallEnabled = runCatching {
                 GlobalContext.get()
                     .get<OverlayPreferencesRepository>()
                     .floatingBallEnabled.value
             }.getOrDefault(false)
-            if (!floatingBallEnabled) {
+            if (!floatingBallEnabled && !keepForMcp) {
                 stop(appContext)
                 return
             }

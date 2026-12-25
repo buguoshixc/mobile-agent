@@ -85,6 +85,7 @@ import com.mobileagent.app.rom.RomFamily
 import com.mobileagent.app.rom.RomIntentTarget
 import com.mobileagent.app.ui.trace.formatByteSize
 import com.mobileagent.automation.ControllerBackend
+import com.mobileagent.core.model.ExecutionDisplayMode
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolRiskHint
 import com.mobileagent.core.model.TraceCacheStats
@@ -254,6 +255,7 @@ fun AutomationScreen(
                     uiState = uiState,
                     onRequestPermission = viewModel::requestShizukuPermission,
                     onSelectBackend = viewModel::setPreferredBackend,
+                    onSelectDisplayMode = viewModel::setExecutionDisplayMode,
                 )
             }
             item(key = "diagnostic") {
@@ -659,6 +661,7 @@ private fun ShizukuBackendCard(
     uiState: AutomationUiState,
     onRequestPermission: () -> Unit,
     onSelectBackend: (ControllerBackend) -> Unit,
+    onSelectDisplayMode: (ExecutionDisplayMode) -> Unit,
 ) {
     val ready = uiState.shizukuBinderAlive && uiState.shizukuPermissionGranted
     Card(modifier = Modifier.fillMaxWidth()) {
@@ -735,6 +738,50 @@ private fun ShizukuBackendCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            HorizontalDivider()
+            Text(
+                text = "执行显示模式（Headless Virtual Display）",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            Text(
+                text = "启用后台虚拟屏后，Agent 可在隔离虚拟屏中运行任务，主屏继续正常使用；若 ROM 限制或 Shizuku 掉线将自动平滑回退主屏。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                ExecutionDisplayMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = uiState.executionDisplayMode == mode,
+                        onClick = { onSelectDisplayMode(mode) },
+                        label = { Text(mode.displayName()) },
+                    )
+                }
+            }
+            if (uiState.displaySession.isVirtualDisplayActive) {
+                Text(
+                    text = "当前活跃虚拟屏：Display #${uiState.displaySession.displayId} (${uiState.displaySession.width}x${uiState.displaySession.height})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+            uiState.displaySession.fallbackReason?.takeIf { it.isNotBlank() }?.let { reason ->
+                Surface(
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "降级提示：$reason",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.padding(8.dp),
+                    )
+                }
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,

@@ -3,12 +3,16 @@ package com.mobileagent.app.ui.mcp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mobileagent.app.runtime.McpRuntimeManager
+import com.mobileagent.app.runtime.PhoneMcpServerManager
 import com.mobileagent.core.data.repository.McpConfigRepository
 import com.mobileagent.core.model.McpAuthType
 import com.mobileagent.core.model.McpConnectionTestResult
 import com.mobileagent.core.model.McpServerConfig
 import com.mobileagent.core.model.McpToolConfig
 import com.mobileagent.core.model.McpTransportType
+import com.mobileagent.core.model.PhoneMcpServerConfig
+import com.mobileagent.core.model.PhoneMcpServerStatus
+import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolRiskOverride
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -23,12 +27,14 @@ import java.util.UUID
 data class McpUiState(
     val busyServerIds: Set<String> = emptySet(),
     val testResults: Map<String, McpConnectionTestResult> = emptyMap(),
+    val phoneServerBusy: Boolean = false,
     val statusBanner: String? = null,
 )
 
 class McpViewModel(
     private val repository: McpConfigRepository,
     private val runtimeManager: McpRuntimeManager,
+    private val phoneMcpServerManager: PhoneMcpServerManager,
 ) : ViewModel() {
 
     val servers: StateFlow<List<McpServerConfig>> = repository.observeServers()
@@ -38,8 +44,102 @@ class McpViewModel(
         .map { tools -> tools.groupBy { it.serverId } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
 
+    val phoneServerConfig: StateFlow<PhoneMcpServerConfig> = phoneMcpServerManager.config
+    val phoneServerStatus: StateFlow<PhoneMcpServerStatus> = phoneMcpServerManager.status
+    val phoneServerToken: StateFlow<String> = phoneMcpServerManager.bearerToken
+
     private val _uiState = MutableStateFlow(McpUiState())
     val uiState: StateFlow<McpUiState> = _uiState.asStateFlow()
+
+    fun listExposedPhoneTools(): List<ToolDefinition> =
+        phoneMcpServerManager.listExposedToolDefinitions()
+
+    // region Phone MCP Server Mode (Bidirectional MCP)
+
+    fun togglePhoneMcpServer(enable: Boolean) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(phoneServerBusy = true) }
+            if (enable) {
+                val result = phoneMcpServerManager.startServer()
+                _uiState.update { state ->
+                    state.copy(
+                        phoneServerBusy = false,
+                        statusBanner = result.fold(
+                            onSuccess = { st ->
+                                "手机 MCP Server 已启动：${st.endpointUrl}"
+                            },
+                            onFailure = { err ->
+                                "启动手机 MCP Server 失败：${err.message ?: "未知错误"}"
+                            },
+                        ),
+                    )
+                }
+            } else {
+                phoneMcpServerManager.stopServer(updatePreference = true)
+                _uiState.update {
+                    it.copy(
+                        phoneServerBusy = false,
+                        statusBanner = "已关闭手机 MCP Server",
+                    )
+                }
+            }
+        }
+    }
+
+    fun updatePhoneServerPort(port: Int) {
+        viewModelScope.launch {
+            phoneMcpServerManager.updateConfig(port = port)
+            _uiState.update { it.copy(statusBanner = "已更新监听端口为 $port") }
+        }
+    }
+
+    fun togglePhoneServerMdns(enabled: Boolean) {
+        viewModelScope.launch {
+            phoneMcpServerManager.updateConfig(mdnsEnabled = enabled)
+            _uiState.update {
+                it.copy(
+                    statusBanner = if (enabled) "已开启 mDNS/NSD 局域网服务发现" else "已关闭 mDNS/NSD 发现",
+                )
+            }
+        }
+    }
+
+    fun togglePhoneServerVirtualDisplay(enabled: Boolean) {
+        viewModelScope.launch {
+            phoneMcpServerManager.updateConfig(useVirtualDisplay = enabled)
+            _uiState.update {
+                it.copy(
+                    statusBanner = if (enabled) {
+                        "已开启远程 MCP 虚拟屏模式（Shizuku 不可用时自动回退主屏）"
+                    } else {
+                        "已切换为远程 MCP 主屏模式"
+                    },
+                )
+            }
+        }
+    }
+
+    fun regeneratePhoneServerToken() {
+        viewModelScope.launch {
+            phoneMcpServerManager.regenerateToken()
+            _uiState.update { it.copy(statusBanner = "已重新生成并加密保存 Bearer Token，请更新桌面端配置") }
+        }
+    }
+
+    suspend fun buildPhoneClientConfigJson(): String = phoneMcpServerManager.buildClientConfigJson()
+
+    fun emergencyDisconnectPhoneServer() {
+        phoneMcpServerManager.emergencyStopAndDisconnect()
+        _uiState.update { it.copy(statusBanner = "已急停并断开手机 MCP Server") }
+    }
+
+    fun notifyBanner(message: String) {
+        _uiState.update { it.copy(statusBanner = message) }
+    }
+
+    // endregion
+
+    // region Remote MCP Client Management
 
     fun saveServer(
         existingId: String?,
@@ -153,6 +253,8 @@ class McpViewModel(
     fun clearBanner() {
         _uiState.update { it.copy(statusBanner = null) }
     }
+
+    // endregion
 
     private fun generateReadableServerId(name: String): String {
         val slug = name.lowercase()

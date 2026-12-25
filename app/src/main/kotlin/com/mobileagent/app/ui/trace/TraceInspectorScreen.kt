@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -40,6 +41,8 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.UnfoldLess
 import androidx.compose.material.icons.filled.UnfoldMore
 import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -48,6 +51,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -85,9 +89,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobileagent.core.model.AgentState
 import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
 import com.mobileagent.core.model.ExecutionStepType
+import com.mobileagent.core.model.MacroPlan
 import com.mobileagent.core.model.SafetyDecision
 import com.mobileagent.core.model.ToolNamespace
 import com.mobileagent.core.model.TraceCacheStats
@@ -123,6 +129,8 @@ fun TraceInspectorScreen(
     val scope = rememberCoroutineScope()
 
     var fullscreenScreenshotPath by remember { mutableStateOf<String?>(null) }
+    var showSolidifyDialog by remember { mutableStateOf(false) }
+    var extractedMacroPreview by remember { mutableStateOf<MacroPlan?>(null) }
 
     val saveDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
@@ -242,6 +250,17 @@ fun TraceInspectorScreen(
                         run = r,
                         summary = summary,
                         cacheStats = cacheStats,
+                        onSolidifyMacro = {
+                            val plan = viewModel.previewExtractedMacro()
+                            if (plan == null) {
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("当前轨迹不含可复用的操屏或 MCP 工具步骤，无法固化")
+                                }
+                            } else {
+                                extractedMacroPreview = plan
+                                showSolidifyDialog = true
+                            }
+                        },
                         onCleanupCache = {
                             scope.launch {
                                 val report = viewModel.runCacheCleanup()
@@ -315,6 +334,124 @@ fun TraceInspectorScreen(
             onDismiss = { fullscreenScreenshotPath = null },
         )
     }
+
+    if (showSolidifyDialog) {
+        val preview = extractedMacroPreview
+        if (preview != null) {
+            SolidifyMacroDialog(
+                preview = preview,
+                onDismiss = { showSolidifyDialog = false },
+                onConfirm = { name, triggers, goal ->
+                    scope.launch {
+                        val result = viewModel.solidifyAsSkillMacro(name, triggers, goal)
+                        showSolidifyDialog = false
+                        result.onSuccess { skill ->
+                            snackbarHostState.showSnackbar(
+                                "已固化为技能「${skill.name}」（${skill.macroPlan?.steps?.size ?: 0} 步），可在「记忆」页查看或直接触发",
+                            )
+                        }.onFailure { err ->
+                            snackbarHostState.showSnackbar("固化失败：${err.message ?: "未知错误"}")
+                        }
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SolidifyMacroDialog(
+    preview: MacroPlan,
+    onDismiss: () -> Unit,
+    onConfirm: (name: String, triggersCsv: String, originalGoal: String) -> Unit,
+) {
+    var name by remember(preview.id) { mutableStateOf(preview.name) }
+    var triggers by remember(preview.id) { mutableStateOf(preview.name) }
+    var goal by remember(preview.id) { mutableStateOf(preview.originalGoal) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.Bolt, contentDescription = null) },
+        title = { Text("固化为快捷宏 / 技能") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "已从轨迹中提取 ${preview.steps.size} 步确定性操作。再次触发时将优先走零 Token 快路径重放，遇到弹窗或界面变动自动交回 LLM 接管纠偏。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("技能 / 快捷宏名称") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = triggers,
+                    onValueChange = { triggers = it },
+                    label = { Text("触发词（逗号分隔）") },
+                    placeholder = { Text("例如：点瑞幸, 每日签到") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = goal,
+                    onValueChange = { goal = it },
+                    label = { Text("任务目标说明（失败交回 LLM 时作为纠偏目标）") },
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = "提取步骤预览：",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        preview.steps.take(6).forEachIndexed { idx, step ->
+                            Text(
+                                text = "${idx + 1}. ${step.description.ifBlank { step.toolName }}",
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (preview.steps.size > 6) {
+                            Text(
+                                text = "… 共 ${preview.steps.size} 步",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onConfirm(name, triggers, goal) },
+                enabled = name.isNotBlank(),
+            ) {
+                Text("保存固化")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -323,6 +460,7 @@ private fun RunSummaryCard(
     run: ExecutionRun,
     summary: TraceExportSummary?,
     cacheStats: TraceCacheStats?,
+    onSolidifyMacro: () -> Unit,
     onCleanupCache: () -> Unit,
 ) {
     val totalMs = summary?.totalDurationMs
@@ -422,6 +560,20 @@ private fun RunSummaryCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
+            }
+            if (run.status == AgentState.COMPLETED) {
+                Button(
+                    onClick = onSolidifyMacro,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Bolt,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("固化为快捷宏 / 技能（零 Token 重放）")
+                }
             }
             Text(
                 text = "导出 JSON 自动对 API Key / Bearer / 密码 / 手机号 / 邮箱 / 绝对路径脱敏。",

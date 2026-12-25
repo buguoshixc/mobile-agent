@@ -3,11 +3,15 @@ package com.mobileagent.app.ui.trace
 import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.mobileagent.core.agent.MacroPlanExtractor
 import com.mobileagent.core.data.repository.ChatRepository
+import com.mobileagent.core.data.repository.SkillRepository
 import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
 import com.mobileagent.core.model.ExecutionStepType
+import com.mobileagent.core.model.MacroPlan
 import com.mobileagent.core.model.SafetyDecision
+import com.mobileagent.core.model.SkillDefinition
 import com.mobileagent.core.model.ToolNamespace
 import com.mobileagent.core.model.TraceAttachmentCacheManager
 import com.mobileagent.core.model.TraceCacheCleanupReport
@@ -64,6 +68,7 @@ object TraceStepClassifier {
 class TraceInspectorViewModel(
     val runId: String,
     chatRepository: ChatRepository,
+    private val skillRepository: SkillRepository? = null,
     private val cacheManager: TraceAttachmentCacheManager? = null,
 ) : ViewModel() {
 
@@ -141,6 +146,41 @@ class TraceInspectorViewModel(
     fun suggestedExportFileName(): String {
         val shortId = runId.replace(Regex("[^A-Za-z0-9_-]"), "").take(8).ifBlank { "trace" }
         return "mobile_agent_trace_${shortId}_sanitized.json"
+    }
+
+    fun previewExtractedMacro(defaultName: String = "快捷宏"): MacroPlan? {
+        val currentRun = run.value ?: return null
+        return MacroPlanExtractor.extractFromTrace(
+            run = currentRun,
+            steps = steps.value,
+            name = defaultName,
+        )
+    }
+
+    suspend fun solidifyAsSkillMacro(
+        name: String,
+        triggersCsv: String,
+        originalGoal: String,
+    ): Result<SkillDefinition> {
+        val repo = skillRepository
+            ?: return Result.failure(IllegalStateException("SkillRepository 未初始化"))
+        val currentRun = run.value
+            ?: return Result.failure(IllegalStateException("当前轨迹尚未加载完成"))
+        val triggers = triggersCsv.split(Regex("[,，、|]"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        val skill = MacroPlanExtractor.createSkillFromTrace(
+            run = currentRun,
+            steps = steps.value,
+            name = name,
+            triggerKeywords = triggers,
+            originalGoal = originalGoal,
+        ) ?: return Result.failure(IllegalStateException("当前轨迹中没有可复用的操屏或 MCP 工具步骤"))
+        return runCatching {
+            repo.upsert(skill)
+            skill
+        }
     }
 
     suspend fun writeSanitizedExportFile(context: Context): Result<File> = withContext(Dispatchers.IO) {

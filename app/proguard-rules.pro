@@ -52,11 +52,16 @@
 -dontwarn kotlinx.serialization.**
 
 # ------------------------------------------------------------------------------
-# Ktor Client, OkHttp, Okio & Coroutines
+# Ktor Client & Embedded Ktor Server (CIO), OkHttp, Okio & Coroutines
 # ------------------------------------------------------------------------------
 -keep class io.ktor.client.engine.okhttp.** { *; }
 -keep class * implements io.ktor.client.HttpClientEngineContainer { *; }
 -keep class * implements io.ktor.client.HttpClientEngineFactory { *; }
+-keep class io.ktor.server.cio.** { *; }
+-keep class io.ktor.server.engine.** { *; }
+-keep class io.ktor.server.application.** { *; }
+-keep class io.ktor.server.routing.** { *; }
+-keep class io.ktor.network.** { *; }
 -keep class * implements kotlinx.coroutines.CoroutineExceptionHandler { *; }
 -keep class * implements kotlinx.coroutines.internal.MainDispatcherFactory { *; }
 
@@ -69,6 +74,8 @@
 -dontwarn org.openjsse.**
 -dontwarn javax.annotation.**
 -dontwarn java.lang.invoke.**
+-dontwarn java.lang.management.**
+-dontwarn sun.misc.**
 
 # ------------------------------------------------------------------------------
 # Room Database & Entities / DAOs
@@ -90,7 +97,7 @@
 -dontwarn org.koin.**
 
 # ------------------------------------------------------------------------------
-# Shizuku AIDL & Remote Shell-UID UserService
+# Shizuku AIDL, Remote Shell-UID UserService & VirtualDisplay Reflection
 # ------------------------------------------------------------------------------
 # Shizuku instantiates ShizukuAutomationUserService by exact class name in a
 # separate shell-uid process using reflection on its constructors.
@@ -102,10 +109,14 @@
 -keep interface com.mobileagent.automation.shizuku.IShizukuAutomationService { *; }
 -keep class com.mobileagent.automation.shizuku.IShizukuAutomationService$** { *; }
 -keep class * extends com.mobileagent.automation.shizuku.IShizukuAutomationService$Stub { *; }
+-keep class com.mobileagent.automation.VirtualDisplayCapableController { *; }
+-keep class com.mobileagent.automation.VirtualDisplayAllocation { *; }
+-keep class com.mobileagent.automation.VirtualDisplayCreateResult** { *; }
 -keep class rikka.shizuku.** { *; }
 -keep class moe.shizuku.** { *; }
 -dontwarn rikka.shizuku.**
 -dontwarn moe.shizuku.**
+-dontwarn android.app.ActivityThread
 
 # ------------------------------------------------------------------------------
 # Jetpack Compose, Android Components & Reflective Types

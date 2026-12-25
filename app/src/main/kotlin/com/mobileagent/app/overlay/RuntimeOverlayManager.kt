@@ -78,6 +78,9 @@ private data class OverlayCallbacks(
     val onDeny: () -> Unit,
     val onTakeoverResume: () -> Unit,
     val onTakeoverCancel: () -> Unit,
+    val onBringToMainScreen: () -> Unit,
+    val onRefreshVirtualPreview: () -> Unit,
+    val onDisconnectPhoneMcp: () -> Unit,
 )
 
 /**
@@ -201,6 +204,9 @@ class RuntimeOverlayManager(
         onDeny: () -> Unit,
         onTakeoverResume: () -> Unit,
         onTakeoverCancel: () -> Unit,
+        onBringToMainScreen: () -> Unit = {},
+        onRefreshVirtualPreview: () -> Unit = {},
+        onDisconnectPhoneMcp: () -> Unit = {},
         mode: OverlayMode,
     ) {
         mainScope.launch {
@@ -212,6 +218,9 @@ class RuntimeOverlayManager(
                 onDeny = onDeny,
                 onTakeoverResume = onTakeoverResume,
                 onTakeoverCancel = onTakeoverCancel,
+                onBringToMainScreen = onBringToMainScreen,
+                onRefreshVirtualPreview = onRefreshVirtualPreview,
+                onDisconnectPhoneMcp = onDisconnectPhoneMcp,
             )
             if (!Settings.canDrawOverlays(appContext)) {
                 updateOverlayModeInternal(OverlayMode.HIDDEN)
@@ -284,6 +293,9 @@ class RuntimeOverlayManager(
                     onDeny = { callbacks?.onDeny?.invoke() },
                     onTakeoverResume = { callbacks?.onTakeoverResume?.invoke() },
                     onTakeoverCancel = { callbacks?.onTakeoverCancel?.invoke() },
+                    onBringToMainScreen = { callbacks?.onBringToMainScreen?.invoke() },
+                    onRefreshVirtualPreview = { callbacks?.onRefreshVirtualPreview?.invoke() },
+                    onDisconnectPhoneMcp = { callbacks?.onDisconnectPhoneMcp?.invoke() },
                 )
             }
         }

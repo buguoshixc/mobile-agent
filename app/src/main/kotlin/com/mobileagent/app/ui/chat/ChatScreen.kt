@@ -633,6 +633,8 @@ fun ChatScreen(
     pendingTakeover?.let { req ->
         HumanTakeoverDialog(
             request = req,
+            isVirtualDisplayActive = runState.displaySession.isVirtualDisplayActive,
+            onBringToMainScreen = { viewModel.bringTargetAppToMainScreen() },
             onResume = { note -> viewModel.respondTakeover(resumed = true, userNote = note) },
             onCancel = { viewModel.respondTakeover(resumed = false) },
         )
@@ -1048,6 +1050,8 @@ private fun VoiceState.isVoiceUiActive(): Boolean =
 @Composable
 private fun HumanTakeoverDialog(
     request: TakeoverRequest,
+    isVirtualDisplayActive: Boolean = false,
+    onBringToMainScreen: () -> Unit = {},
     onResume: (String?) -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -1102,6 +1106,20 @@ private fun HumanTakeoverDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+                if (isVirtualDisplayActive) {
+                    Button(
+                        onClick = onBringToMainScreen,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(
+                            Icons.Default.PictureInPictureAlt,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("将目标 App 切回主屏人工接管")
+                    }
                 }
                 Text(
                     text = "悬浮窗保持非阻断模式，请直接在当前页面完成登录、验证或安全操作，完成后点击下方按钮继续执行。",

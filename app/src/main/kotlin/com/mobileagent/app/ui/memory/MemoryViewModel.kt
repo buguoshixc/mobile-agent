@@ -2,11 +2,15 @@ package com.mobileagent.app.ui.memory
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.mobileagent.app.runtime.AgentExecutionCoordinator
+import com.mobileagent.core.agent.SkillCodec
 import com.mobileagent.core.agent.device.DeviceAutomationGateway
 import com.mobileagent.core.data.repository.MemoryRepository
+import com.mobileagent.core.data.repository.SkillRepository
 import com.mobileagent.core.model.InstalledAppInfo
 import com.mobileagent.core.model.MemoryEntry
 import com.mobileagent.core.model.MemoryScope
+import com.mobileagent.core.model.SkillDefinition
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,10 +25,15 @@ import java.util.UUID
 
 class MemoryViewModel(
     private val memoryRepository: MemoryRepository,
+    private val skillRepository: SkillRepository,
     private val deviceGateway: DeviceAutomationGateway,
+    private val coordinator: AgentExecutionCoordinator,
 ) : ViewModel() {
 
     private val memories: StateFlow<List<MemoryEntry>> = memoryRepository.observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val skills: StateFlow<List<SkillDefinition>> = skillRepository.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val globalPreferencesEntry: StateFlow<MemoryEntry?> = memories
@@ -57,6 +66,121 @@ class MemoryViewModel(
 
     private var loadAppsJob: Job? = null
     private var loadAppsRequestSeq = 0L
+
+    // region Skills & Macros
+
+    fun saveSkill(
+        existing: SkillDefinition?,
+        name: String,
+        description: String,
+        triggersRaw: String,
+        packagesRaw: String,
+        mcpToolsRaw: String,
+        instructionsMarkdown: String,
+        enabled: Boolean,
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            _statusMessage.value = "请填写技能名称"
+            return
+        }
+        val triggers = splitTagList(triggersRaw)
+        val packages = splitTagList(packagesRaw)
+        val mcpTools = splitTagList(mcpToolsRaw)
+        viewModelScope.launch {
+            try {
+                val now = System.currentTimeMillis()
+                val skill = SkillDefinition(
+                    id = existing?.id ?: "skill_${UUID.randomUUID()}",
+                    name = cleanName,
+                    description = description.trim(),
+                    triggerKeywords = triggers,
+                    packageNames = packages,
+                    instructionsMarkdown = instructionsMarkdown.trim(),
+                    mcpTools = mcpTools,
+                    macroPlan = existing?.macroPlan,
+                    enabled = enabled,
+                    createdAt = existing?.createdAt ?: now,
+                    updatedAt = now,
+                )
+                skillRepository.upsert(skill)
+                _statusMessage.value = if (existing == null) "已创建技能「$cleanName」" else "已更新技能「$cleanName」"
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _statusMessage.value = "保存技能失败：${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+    }
+
+    fun toggleSkillEnabled(skill: SkillDefinition, enabled: Boolean) {
+        if (skill.enabled == enabled) return
+        viewModelScope.launch {
+            runCatching { skillRepository.upsert(skill.copy(enabled = enabled)) }
+                .onFailure { _statusMessage.value = "切换技能状态失败：${it.message}" }
+        }
+    }
+
+    fun deleteSkill(skill: SkillDefinition) {
+        viewModelScope.launch {
+            runCatching { skillRepository.delete(skill.id) }
+                .onSuccess { _statusMessage.value = "已删除技能「${skill.name}」" }
+                .onFailure { _statusMessage.value = "删除技能失败：${it.message}" }
+        }
+    }
+
+    fun runSkillMacro(skill: SkillDefinition) {
+        if (coordinator.runtimeState.value.isRunning) {
+            _statusMessage.value = "当前已有任务正在执行，请等待完成或先急停"
+            return
+        }
+        if (skill.hasMacro) {
+            coordinator.startSkillMacro(skill)
+            _statusMessage.value = "已启动快捷宏「${skill.name}」（零 Token 快路径）"
+        } else {
+            val prompt = skill.triggerKeywords.firstOrNull()?.takeIf { it.isNotBlank() } ?: skill.name
+            coordinator.startRun(sessionId = null, rawText = prompt)
+            _statusMessage.value = "已按技能「${skill.name}」触发任务"
+        }
+    }
+
+    fun exportSkillJson(skill: SkillDefinition): String = SkillCodec.encodeSkillToJson(skill)
+
+    fun exportSkillMarkdown(skill: SkillDefinition): String = SkillCodec.encodeSkillToMarkdown(skill)
+
+    fun exportAllSkillsJson(): String? {
+        val current = skills.value
+        if (current.isEmpty()) {
+            _statusMessage.value = "当前暂无可导出的技能"
+            return null
+        }
+        return SkillCodec.encodeBundleToJson(current)
+    }
+
+    fun exportAllSkillsMarkdown(): String? {
+        val current = skills.value
+        if (current.isEmpty()) {
+            _statusMessage.value = "当前暂无可导出的技能"
+            return null
+        }
+        return SkillCodec.encodeSkillsToMarkdown(current)
+    }
+
+    fun importSkillsText(rawText: String) {
+        viewModelScope.launch {
+            val parsed = SkillCodec.importAuto(rawText)
+            parsed.onSuccess { imported ->
+                skillRepository.upsertAll(imported)
+                _statusMessage.value = "成功导入 ${imported.size} 个技能（支持 JSON / Markdown）"
+            }.onFailure { err ->
+                _statusMessage.value = "导入失败：${err.message ?: "格式无法识别"}"
+            }
+        }
+    }
+
+    // endregion
+
+    // region Global Preferences & App Hints
 
     fun saveGlobalPreferences(content: String, enabled: Boolean) {
         val trimmedContent = content.trim()
@@ -208,15 +332,27 @@ class MemoryViewModel(
         }
     }
 
+    fun notifyMessage(message: String) {
+        _statusMessage.value = message
+    }
+
     fun clearStatusMessage() {
         _statusMessage.value = null
     }
+
+    // endregion
 
     companion object {
         const val GLOBAL_PREFERENCE_ID = "global_markdown_preferences"
         private const val GLOBAL_PREFERENCE_TITLE = "全局个人偏好"
     }
 }
+
+private fun splitTagList(raw: String): List<String> =
+    raw.split(Regex("[,，、|\\n]"))
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
 
 private fun selectPrimaryGlobalEntry(entries: List<MemoryEntry>): MemoryEntry? {
     val globalEntries = entries.filter { it.scope == MemoryScope.GLOBAL }
