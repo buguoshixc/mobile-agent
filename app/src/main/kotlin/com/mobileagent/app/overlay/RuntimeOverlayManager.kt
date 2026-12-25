@@ -1,12 +1,15 @@
 package com.mobileagent.app.overlay
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.PixelFormat
 import android.provider.Settings
 import android.view.ContextThemeWrapper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -19,53 +22,180 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import com.mobileagent.app.MainActivity
 import com.mobileagent.app.R
 import com.mobileagent.app.runtime.AgentRuntimeState
+import com.mobileagent.app.voice.VoiceInputCoordinator
+import com.mobileagent.app.voice.VoicePermissionBridge
 import com.mobileagent.automation.OverlayAvoidanceController
+import com.mobileagent.core.data.repository.McpConfigRepository
+import com.mobileagent.core.data.repository.OverlayPreferencesRepository
+import com.mobileagent.core.model.McpServerConfig
+import com.mobileagent.core.model.VoiceState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
+
+data class OverlayUiSnapshot(
+    val overlayMode: OverlayMode = OverlayMode.HIDDEN,
+    val voiceState: VoiceState = VoiceState.Idle,
+    val quickInputText: String = "",
+    val enabledMcpServers: List<McpServerConfig> = emptyList(),
+    val selectedMcpServerIds: Set<String>? = null,
+    val recentCommands: List<String> = emptyList(),
+    val directVoiceActive: Boolean = false,
+    val permissionNotice: String? = null,
+    val ballEdge: SnapEdge = SnapEdge.RIGHT,
+)
+
+private data class OverlayCallbacks(
+    val onSubmitCommand: (String, Set<String>?) -> Unit,
+    val onTogglePause: () -> Unit,
+    val onEmergencyStop: () -> Unit,
+    val onApprove: () -> Unit,
+    val onDeny: () -> Unit,
+    val onTakeoverResume: () -> Unit,
+    val onTakeoverCancel: () -> Unit,
+)
 
 /**
- * Owns the application-overlay [ComposeView] shown while an agent run is in progress and also
- * implements [OverlayAvoidanceController] so screenshots and gestures never capture or hit the
- * overlay itself.
+ * Owns the single application-overlay [ComposeView] used for the persistent floating ball, the
+ * quick-input panel (text + hold-to-talk voice + MCP selection) and the running control pill.
+ * Also implements [OverlayAvoidanceController] so screenshots and gestures never capture or hit
+ * the overlay itself.
  */
-class RuntimeOverlayManager(context: Context) : OverlayAvoidanceController {
+class RuntimeOverlayManager(
+    context: Context,
+    private val mcpConfigRepository: McpConfigRepository,
+    private val overlayPreferencesRepository: OverlayPreferencesRepository,
+    private val voiceInputEngine: VoiceInputCoordinator,
+) : OverlayAvoidanceController {
 
     private val appContext = context.applicationContext
     private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val hiddenMutex = Mutex()
+    @Volatile
     private var hiddenDepth = 0
 
     // All view/WindowManager fields are only touched on the main thread.
     private var windowManager: WindowManager? = null
-    private var composeView: ComposeView? = null
+    private var overlayView: OverlayRootView? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var viewTreeOwner: OverlayViewTreeOwner? = null
+    private var callbacks: OverlayCallbacks? = null
+
+    private var ballAnchorInitialized = false
+    private val _ballAnchor = MutableStateFlow(BallAnchor(SnapEdge.RIGHT, 0, 0))
+
+    private var runningX = 0
+    private var runningY: Int? = null
+
+    private val _overlayMode = MutableStateFlow(OverlayMode.HIDDEN)
+    val overlayMode: StateFlow<OverlayMode> = _overlayMode.asStateFlow()
+
+    private val _voiceState = MutableStateFlow<VoiceState>(VoiceState.Idle)
+    val voiceState: StateFlow<VoiceState> = _voiceState.asStateFlow()
+
+    private val _quickInputText = MutableStateFlow("")
+    val quickInputText: StateFlow<String> = _quickInputText.asStateFlow()
+
+    private val _directVoiceActive = MutableStateFlow(false)
+    val directVoiceActive: StateFlow<Boolean> = _directVoiceActive.asStateFlow()
+
+    private val _permissionNotice = MutableStateFlow<String?>(null)
+    val permissionNotice: StateFlow<String?> = _permissionNotice.asStateFlow()
+
+    val enabledMcpServers: StateFlow<List<McpServerConfig>> = mcpConfigRepository.observeServers()
+        .map { servers -> servers.filter { it.enabled } }
+        .stateIn(mainScope, SharingStarted.Eagerly, emptyList())
+
+    val selectedMcpServerIds: StateFlow<Set<String>?> =
+        overlayPreferencesRepository.selectedMcpServerIds
+
+    val recentCommands: StateFlow<List<String>> = overlayPreferencesRepository.recentCommands
+
+    val uiSnapshot: StateFlow<OverlayUiSnapshot> = combine(
+        combine(
+            _overlayMode,
+            _voiceState,
+            _quickInputText,
+            enabledMcpServers,
+            selectedMcpServerIds,
+        ) { mode, voice, text, servers, selected ->
+            OverlayUiSnapshot(
+                overlayMode = mode,
+                voiceState = voice,
+                quickInputText = text,
+                enabledMcpServers = servers,
+                selectedMcpServerIds = selected,
+            )
+        },
+        recentCommands,
+        _directVoiceActive,
+        _permissionNotice,
+        _ballAnchor,
+    ) { snapshot, recent, direct, notice, anchor ->
+        snapshot.copy(
+            recentCommands = recent,
+            directVoiceActive = direct,
+            permissionNotice = notice,
+            ballEdge = anchor.edge,
+        )
+    }.stateIn(mainScope, SharingStarted.Eagerly, OverlayUiSnapshot(overlayMode = _overlayMode.value))
+
+    private enum class VoiceSource {
+        DIRECT_BALL,
+        QUICK_INPUT,
+    }
+
+    private var voiceJob: Job? = null
+    private var voiceGeneration = 0L
+    private var voiceListeningActive = false
+
+    init {
+        mainScope.launch {
+            VoicePermissionBridge.results.collect { granted ->
+                if (granted && _overlayMode.value == OverlayMode.QUICK_INPUT) {
+                    val current = _voiceState.value
+                    if (current is VoiceState.Error && current.requiresPermission) {
+                        _voiceState.value = VoiceState.Idle
+                    }
+                    _permissionNotice.value = "麦克风权限已授予，按住麦克风按钮即可开始语音输入"
+                }
+            }
+        }
+    }
 
     fun show(
         stateFlow: StateFlow<AgentRuntimeState>,
+        onSubmitCommand: (String, Set<String>?) -> Unit,
         onTogglePause: () -> Unit,
         onEmergencyStop: () -> Unit,
         onApprove: () -> Unit,
         onDeny: () -> Unit,
         onTakeoverResume: () -> Unit,
         onTakeoverCancel: () -> Unit,
+        mode: OverlayMode,
     ) {
         mainScope.launch {
-            if (!Settings.canDrawOverlays(appContext)) return@launch
-            detachOverlayInternal()
-            attachOverlayInternal(
-                stateFlow = stateFlow,
+            callbacks = OverlayCallbacks(
+                onSubmitCommand = onSubmitCommand,
                 onTogglePause = onTogglePause,
                 onEmergencyStop = onEmergencyStop,
                 onApprove = onApprove,
@@ -73,12 +203,31 @@ class RuntimeOverlayManager(context: Context) : OverlayAvoidanceController {
                 onTakeoverResume = onTakeoverResume,
                 onTakeoverCancel = onTakeoverCancel,
             )
+            if (!Settings.canDrawOverlays(appContext)) {
+                _overlayMode.value = mode
+                return@launch
+            }
+            if (mode == OverlayMode.HIDDEN) {
+                updateOverlayModeInternal(OverlayMode.HIDDEN)
+                return@launch
+            }
+            if (overlayView == null) {
+                attachOverlayInternal(stateFlow, mode)
+            } else {
+                updateOverlayModeInternal(mode)
+            }
+        }
+    }
+
+    fun setMode(mode: OverlayMode) {
+        mainScope.launch {
+            updateOverlayModeInternal(mode)
         }
     }
 
     fun hide() {
         mainScope.launch {
-            detachOverlayInternal()
+            updateOverlayModeInternal(OverlayMode.HIDDEN)
         }
     }
 
@@ -109,39 +258,59 @@ class RuntimeOverlayManager(context: Context) : OverlayAvoidanceController {
         }
     }
 
-    private fun attachOverlayInternal(
-        stateFlow: StateFlow<AgentRuntimeState>,
-        onTogglePause: () -> Unit,
-        onEmergencyStop: () -> Unit,
-        onApprove: () -> Unit,
-        onDeny: () -> Unit,
-        onTakeoverResume: () -> Unit,
-        onTakeoverCancel: () -> Unit,
-    ) {
+    private fun attachOverlayInternal(stateFlow: StateFlow<AgentRuntimeState>, mode: OverlayMode) {
         if (!Settings.canDrawOverlays(appContext)) return
         val wm = appContext.getSystemService(WindowManager::class.java) ?: return
 
         val owner = OverlayViewTreeOwner()
         val themedContext = ContextThemeWrapper(appContext, R.style.Theme_MobileAgent)
-        val view = ComposeView(themedContext).apply {
+        val content = ComposeView(themedContext).apply {
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
             setContent {
                 RuntimeOverlayContent(
+                    uiSnapshot = uiSnapshot,
                     stateFlow = stateFlow,
-                    onTogglePause = onTogglePause,
-                    onEmergencyStop = onEmergencyStop,
-                    onApprove = onApprove,
-                    onDeny = onDeny,
-                    onTakeoverResume = onTakeoverResume,
-                    onTakeoverCancel = onTakeoverCancel,
-                    onDrag = { dx, dy -> moveOverlayBy(dx, dy) },
+                    onBallTap = { handleBallTap() },
+                    onBallLongPressStart = { handleBallLongPressStart() },
+                    onBallLongPressEnd = { handleBallLongPressEnd() },
+                    onBallDrag = { dx, dy -> moveBallBy(dx, dy) },
+                    onBallDragEnd = { snapBallToEdge() },
+                    onQuickInputTextChange = { text -> _quickInputText.value = text },
+                    onCollapseQuickInput = { handleCollapseQuickInput() },
+                    onOpenApp = { openMainActivity() },
+                    onStartVoiceInput = { startVoiceInput(VoiceSource.QUICK_INPUT) },
+                    onStopVoiceInput = { stopVoiceInput() },
+                    onCancelVoiceInput = { cancelVoiceInput() },
+                    onRequestVoicePermission = { voiceInputEngine.requestPermission() },
+                    onDismissVoiceError = { dismissVoiceError() },
+                    onToggleMcpServer = { serverId -> toggleMcpServerSelection(serverId) },
+                    onSelectAllMcpServers = {
+                        overlayPreferencesRepository.setSelectedMcpServerIds(null)
+                    },
+                    onRecentCommandSelected = { command -> _quickInputText.value = command },
+                    onSubmitCommand = { text -> submitQuickInput(text) },
+                    onTogglePause = { callbacks?.onTogglePause?.invoke() },
+                    onEmergencyStop = { callbacks?.onEmergencyStop?.invoke() },
+                    onApprove = { callbacks?.onApprove?.invoke() },
+                    onDeny = { callbacks?.onDeny?.invoke() },
+                    onTakeoverResume = { callbacks?.onTakeoverResume?.invoke() },
+                    onTakeoverCancel = { callbacks?.onTakeoverCancel?.invoke() },
                 )
             }
         }
+        val view = OverlayRootView(themedContext).apply {
+            onOutsideTouch = { handleOutsideTouch() }
+            addView(
+                content,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
 
-        val density = appContext.resources.displayMetrics.density
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -149,28 +318,40 @@ class RuntimeOverlayManager(context: Context) : OverlayAvoidanceController {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            x = 0
-            y = (72 * density).toInt()
-        }
+        )
 
+        overlayView = view
+        windowManager = wm
+        layoutParams = params
+        viewTreeOwner = owner
+        _overlayMode.value = mode
+        configureLayoutParamsForMode(params, mode)
+        view.visibility = if (hiddenDepth > 0) View.GONE else View.VISIBLE
         try {
             wm.addView(view, params)
         } catch (_: Throwable) {
+            overlayView = null
+            windowManager = null
+            layoutParams = null
+            viewTreeOwner = null
             owner.destroy()
             return
         }
-        windowManager = wm
-        composeView = view
-        layoutParams = params
-        viewTreeOwner = owner
+        view.addOnLayoutChangeListener { v, l, t, r, b, ol, ot, or, ob ->
+            val oldWidth = or - ol
+            val oldHeight = ob - ot
+            val newWidth = r - l
+            val newHeight = b - t
+            if (newWidth != oldWidth || newHeight != oldHeight) {
+                onFloatingBallLayoutSizeChanged(newWidth, newHeight)
+            }
+        }
     }
 
     private fun detachOverlayInternal() {
-        val view = composeView
+        val view = overlayView
         val wm = windowManager
-        composeView = null
+        overlayView = null
         windowManager = null
         layoutParams = null
         if (view != null && wm != null) {
@@ -188,12 +369,20 @@ class RuntimeOverlayManager(context: Context) : OverlayAvoidanceController {
         viewTreeOwner = null
     }
 
-    private fun moveOverlayBy(dx: Float, dy: Float) {
-        val view = composeView ?: return
+    private fun updateOverlayModeInternal(mode: OverlayMode) {
+        _overlayMode.value = mode
+        if (mode == OverlayMode.HIDDEN) {
+            cancelVoiceInternal()
+            _quickInputText.value = ""
+            _permissionNotice.value = null
+            detachOverlayInternal()
+            return
+        }
+        val view = overlayView ?: return
         val params = layoutParams ?: return
         val wm = windowManager ?: return
-        params.x += dx.toInt()
-        params.y = (params.y + dy.toInt()).coerceAtLeast(0)
+        configureLayoutParamsForMode(params, mode)
+        view.visibility = if (hiddenDepth > 0) View.GONE else View.VISIBLE
         try {
             wm.updateViewLayout(view, params)
         } catch (_: Throwable) {
@@ -201,9 +390,361 @@ class RuntimeOverlayManager(context: Context) : OverlayAvoidanceController {
         }
     }
 
+    private fun configureLayoutParamsForMode(
+        params: WindowManager.LayoutParams,
+        mode: OverlayMode,
+    ) {
+        val hiddenFlag = if (hiddenDepth > 0) WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else 0
+        when (mode) {
+            OverlayMode.HIDDEN -> Unit
+
+            OverlayMode.FLOATING_BALL -> {
+                params.width = WindowManager.LayoutParams.WRAP_CONTENT
+                params.height = WindowManager.LayoutParams.WRAP_CONTENT
+                params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or hiddenFlag
+                params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED
+                params.gravity = Gravity.TOP or Gravity.START
+                val anchor = ensureBallAnchor()
+                params.x = anchor.x
+                params.y = anchor.y
+            }
+
+            OverlayMode.QUICK_INPUT -> {
+                params.width = WindowManager.LayoutParams.MATCH_PARENT
+                params.height = WindowManager.LayoutParams.WRAP_CONTENT
+                params.flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or hiddenFlag
+                params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                params.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                params.x = 0
+                params.y = 0
+            }
+
+            OverlayMode.RUNNING -> {
+                params.width = WindowManager.LayoutParams.WRAP_CONTENT
+                params.height = WindowManager.LayoutParams.WRAP_CONTENT
+                params.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or hiddenFlag
+                params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED
+                params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                if (runningY == null) {
+                    runningY = dpToPx(RUNNING_DEFAULT_TOP_DP)
+                }
+                params.x = runningX
+                params.y = runningY ?: 0
+            }
+        }
+    }
+
+    private fun ensureBallAnchor(): BallAnchor {
+        val metrics = appContext.resources.displayMetrics
+        val edgeMargin = dpToPx(BALL_EDGE_MARGIN_DP)
+        val topMargin = dpToPx(BALL_TOP_MARGIN_DP)
+        val bottomMargin = dpToPx(BALL_BOTTOM_MARGIN_DP)
+        val ballSize = dpToPx(BALL_SIZE_DP)
+        val maxY = (metrics.heightPixels - ballSize - bottomMargin).coerceAtLeast(topMargin)
+        val base = if (ballAnchorInitialized) {
+            _ballAnchor.value
+        } else {
+            ballAnchorInitialized = true
+            BallAnchor(
+                edge = SnapEdge.RIGHT,
+                x = (metrics.widthPixels - ballSize - edgeMargin).coerceAtLeast(0),
+                y = (metrics.heightPixels * 0.55f).roundToInt().coerceIn(topMargin, maxY),
+            )
+        }
+        val x = when (base.edge) {
+            SnapEdge.LEFT -> edgeMargin.coerceAtLeast(0)
+            SnapEdge.RIGHT -> (metrics.widthPixels - ballSize - edgeMargin).coerceAtLeast(0)
+        }
+        val anchor = BallAnchor(
+            edge = base.edge,
+            x = x,
+            y = base.y.coerceIn(topMargin, maxY),
+        )
+        _ballAnchor.value = anchor
+        return anchor
+    }
+
+    private fun onFloatingBallLayoutSizeChanged(width: Int, height: Int) {
+        if (_overlayMode.value != OverlayMode.FLOATING_BALL) return
+        if (width <= 0 || height <= 0) return
+        val view = overlayView ?: return
+        val params = layoutParams ?: return
+        val wm = windowManager ?: return
+        val metrics = appContext.resources.displayMetrics
+        val edgeMargin = dpToPx(BALL_EDGE_MARGIN_DP)
+        val topMargin = dpToPx(BALL_TOP_MARGIN_DP)
+        val bottomMargin = dpToPx(BALL_BOTTOM_MARGIN_DP)
+        val anchor = _ballAnchor.value
+        val x = when (anchor.edge) {
+            SnapEdge.LEFT -> edgeMargin.coerceAtLeast(0)
+            SnapEdge.RIGHT -> (metrics.widthPixels - width - edgeMargin).coerceAtLeast(0)
+        }
+        val maxY = (metrics.heightPixels - height - bottomMargin).coerceAtLeast(topMargin)
+        val y = anchor.y.coerceIn(topMargin, maxY)
+        if (params.x != x || params.y != y) {
+            params.x = x
+            params.y = y
+            try {
+                wm.updateViewLayout(view, params)
+            } catch (_: Throwable) {
+                // Ignore layout updates racing with window removal.
+            }
+        }
+        val updated = anchor.copy(x = x, y = y)
+        if (_ballAnchor.value != updated) {
+            _ballAnchor.value = updated
+        }
+    }
+
+    private fun moveBallBy(dx: Float, dy: Float) {
+        when (_overlayMode.value) {
+            OverlayMode.RUNNING -> moveRunningOverlayBy(dx, dy)
+            OverlayMode.FLOATING_BALL -> moveFloatingBallBy(dx, dy)
+            else -> Unit
+        }
+    }
+
+    private fun moveFloatingBallBy(dx: Float, dy: Float) {
+        val view = overlayView ?: return
+        val params = layoutParams ?: return
+        val wm = windowManager ?: return
+        val metrics = appContext.resources.displayMetrics
+        val viewWidth = view.width.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
+        val viewHeight = view.height.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
+        val (newX, newY) = OverlayEdgeSnapper.clampPosition(
+            x = params.x + dx.roundToInt(),
+            y = params.y + dy.roundToInt(),
+            screenWidth = metrics.widthPixels,
+            screenHeight = metrics.heightPixels,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            topMargin = dpToPx(BALL_TOP_MARGIN_DP),
+            bottomMargin = dpToPx(BALL_BOTTOM_MARGIN_DP),
+        )
+        params.x = newX
+        params.y = newY
+        try {
+            wm.updateViewLayout(view, params)
+        } catch (_: Throwable) {
+            // Ignore layout updates racing with window removal.
+        }
+    }
+
+    private fun snapBallToEdge() {
+        if (_overlayMode.value != OverlayMode.FLOATING_BALL) return
+        val view = overlayView ?: return
+        val params = layoutParams ?: return
+        val wm = windowManager ?: return
+        val metrics = appContext.resources.displayMetrics
+        val viewWidth = view.width.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
+        val viewHeight = view.height.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
+        val anchor = OverlayEdgeSnapper.snapToNearestEdge(
+            currentX = params.x,
+            currentY = params.y,
+            screenWidth = metrics.widthPixels,
+            screenHeight = metrics.heightPixels,
+            viewWidth = viewWidth,
+            viewHeight = viewHeight,
+            edgeMarginPx = dpToPx(BALL_EDGE_MARGIN_DP),
+            topMargin = dpToPx(BALL_TOP_MARGIN_DP),
+            bottomMargin = dpToPx(BALL_BOTTOM_MARGIN_DP),
+        )
+        _ballAnchor.value = anchor
+        params.x = anchor.x
+        params.y = anchor.y
+        try {
+            wm.updateViewLayout(view, params)
+        } catch (_: Throwable) {
+            // Ignore layout updates racing with window removal.
+        }
+    }
+
+    private fun moveRunningOverlayBy(dx: Float, dy: Float) {
+        if (_overlayMode.value != OverlayMode.RUNNING) return
+        val view = overlayView ?: return
+        val params = layoutParams ?: return
+        val wm = windowManager ?: return
+        runningX = params.x + dx.roundToInt()
+        val currentY = runningY ?: params.y
+        runningY = (currentY + dy.roundToInt()).coerceAtLeast(0)
+        params.x = runningX
+        params.y = runningY ?: 0
+        try {
+            wm.updateViewLayout(view, params)
+        } catch (_: Throwable) {
+            // Ignore layout updates racing with window removal.
+        }
+    }
+
+    private fun handleBallTap() {
+        if (_overlayMode.value != OverlayMode.FLOATING_BALL) return
+        _permissionNotice.value = null
+        updateOverlayModeInternal(OverlayModeReducer.onBallTap())
+    }
+
+    private fun handleBallLongPressStart() {
+        if (_overlayMode.value != OverlayMode.FLOATING_BALL) return
+        startVoiceInput(VoiceSource.DIRECT_BALL)
+    }
+
+    private fun handleBallLongPressEnd() {
+        _directVoiceActive.value = false
+        stopVoiceInput()
+    }
+
+    private fun handleCollapseQuickInput() {
+        if (_overlayMode.value != OverlayMode.QUICK_INPUT) return
+        cancelVoiceInternal()
+        _permissionNotice.value = null
+        val target = OverlayModeReducer.onCollapseQuickInput(
+            overlayPreferencesRepository.floatingBallEnabled.value,
+        )
+        updateOverlayModeInternal(target)
+    }
+
+    private fun handleOutsideTouch() {
+        if (_overlayMode.value == OverlayMode.QUICK_INPUT) {
+            handleCollapseQuickInput()
+        }
+    }
+
+    private fun openMainActivity() {
+        val intent = Intent(appContext, MainActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP,
+            )
+        }
+        runCatching { appContext.startActivity(intent) }
+    }
+
+    private fun toggleMcpServerSelection(serverId: String) {
+        val allIds = enabledMcpServers.value.map { it.id }.toSet()
+        val selected = overlayPreferencesRepository.selectedMcpServerIds.value
+        val current = if (selected == null) allIds else selected.intersect(allIds)
+        val updated = if (serverId in current) current - serverId else current + serverId
+        overlayPreferencesRepository.setSelectedMcpServerIds(if (updated == allIds) null else updated)
+    }
+
+    private fun effectiveSelectedMcpServerIds(): Set<String>? {
+        val allIds = enabledMcpServers.value.map { it.id }.toSet()
+        val selected = overlayPreferencesRepository.selectedMcpServerIds.value ?: return null
+        val normalized = selected.intersect(allIds)
+        return if (normalized == allIds) null else normalized
+    }
+
+    private fun submitQuickInput(rawText: String) {
+        if (_overlayMode.value != OverlayMode.QUICK_INPUT) return
+        val text = rawText.trim()
+        if (text.isEmpty()) return
+        val selected = effectiveSelectedMcpServerIds()
+        cancelVoiceInternal()
+        _permissionNotice.value = null
+        _quickInputText.value = ""
+        callbacks?.onSubmitCommand?.invoke(text, selected)
+        if (_overlayMode.value == OverlayMode.QUICK_INPUT) {
+            updateOverlayModeInternal(OverlayMode.RUNNING)
+        }
+    }
+
+    private fun startVoiceInput(source: VoiceSource) {
+        val generation = ++voiceGeneration
+        voiceJob?.cancel()
+        voiceJob = null
+        voiceInputEngine.cancel()
+        voiceListeningActive = true
+        _permissionNotice.value = null
+        _voiceState.value = VoiceState.Preparing
+        _directVoiceActive.value = source == VoiceSource.DIRECT_BALL
+        voiceJob = mainScope.launch {
+            var terminal = false
+            try {
+                voiceInputEngine.startListening().collect { state ->
+                    if (voiceGeneration != generation) return@collect
+                    _voiceState.value = state
+                    when (state) {
+                        is VoiceState.Final -> {
+                            terminal = true
+                            voiceListeningActive = false
+                            _directVoiceActive.value = false
+                            handleVoiceFinalText(state.text)
+                        }
+
+                        is VoiceState.Error -> {
+                            terminal = true
+                            voiceListeningActive = false
+                            _directVoiceActive.value = false
+                            if (_overlayMode.value == OverlayMode.FLOATING_BALL) {
+                                updateOverlayModeInternal(OverlayMode.QUICK_INPUT)
+                            }
+                        }
+
+                        else -> Unit
+                    }
+                }
+            } finally {
+                if (voiceGeneration == generation) {
+                    voiceListeningActive = false
+                    if (!terminal && _voiceState.value.isActiveCapture()) {
+                        _voiceState.value = VoiceState.Idle
+                    }
+                    voiceJob = null
+                }
+            }
+        }
+    }
+
+    private fun stopVoiceInput() {
+        if (!voiceListeningActive) return
+        mainScope.launch {
+            runCatching { voiceInputEngine.stopListening() }
+        }
+    }
+
+    private fun cancelVoiceInput() {
+        cancelVoiceInternal()
+    }
+
+    private fun cancelVoiceInternal() {
+        voiceGeneration++
+        voiceJob?.cancel()
+        voiceJob = null
+        voiceListeningActive = false
+        _directVoiceActive.value = false
+        voiceInputEngine.cancel()
+        if (_voiceState.value != VoiceState.Idle) {
+            _voiceState.value = VoiceState.Idle
+        }
+    }
+
+    private fun handleVoiceFinalText(rawText: String) {
+        val text = rawText.trim()
+        if (text.isNotEmpty()) {
+            val existing = _quickInputText.value
+            _quickInputText.value = if (existing.isBlank()) {
+                text
+            } else {
+                existing.trimEnd() + " " + text
+            }
+        }
+        if (_overlayMode.value == OverlayMode.FLOATING_BALL) {
+            updateOverlayModeInternal(OverlayMode.QUICK_INPUT)
+        }
+    }
+
+    private fun dismissVoiceError() {
+        if (_voiceState.value is VoiceState.Error) {
+            _voiceState.value = VoiceState.Idle
+        }
+    }
+
     private suspend fun setOverlayHidden(hidden: Boolean): Boolean =
         withContext(Dispatchers.Main.immediate) {
-            val view = composeView ?: return@withContext false
+            val view = overlayView ?: return@withContext false
             val params = layoutParams ?: return@withContext false
             val wm = windowManager ?: return@withContext false
             if (hidden) {
@@ -229,8 +770,39 @@ class RuntimeOverlayManager(context: Context) : OverlayAvoidanceController {
             }
         }
 
+    private fun dpToPx(dp: Float): Int =
+        (dp * appContext.resources.displayMetrics.density).roundToInt()
+
+    private fun VoiceState.isActiveCapture(): Boolean =
+        this is VoiceState.Preparing ||
+            this is VoiceState.Recording ||
+            this is VoiceState.Partial ||
+            this is VoiceState.Transcribing
+
+    private class OverlayRootView(context: Context) : FrameLayout(context) {
+        var onOutsideTouch: (() -> Unit)? = null
+
+        init {
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            if (ev.action == MotionEvent.ACTION_OUTSIDE) {
+                onOutsideTouch?.invoke()
+                return true
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+    }
+
     private companion object {
         const val OVERLAY_HIDE_SETTLE_DELAY_MS = 80L
+        const val BALL_SIZE_DP = 56f
+        const val BALL_EDGE_MARGIN_DP = 4f
+        const val BALL_TOP_MARGIN_DP = 36f
+        const val BALL_BOTTOM_MARGIN_DP = 72f
+        const val RUNNING_DEFAULT_TOP_DP = 72f
     }
 }
 

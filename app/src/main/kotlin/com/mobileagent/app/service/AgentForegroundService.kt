@@ -16,21 +16,28 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.mobileagent.app.MainActivity
 import com.mobileagent.app.R
+import com.mobileagent.app.overlay.OverlayMode
+import com.mobileagent.app.overlay.OverlayModeReducer
 import com.mobileagent.app.overlay.RuntimeOverlayManager
 import com.mobileagent.app.runtime.AgentExecutionCoordinator
 import com.mobileagent.app.runtime.AgentRuntimeState
+import com.mobileagent.core.data.repository.OverlayPreferencesRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
+import org.koin.core.context.GlobalContext
 
 /**
  * Keeps an agent run alive while the main Activity is backgrounded, mirrors live progress into an
  * ongoing notification with pause/emergency-stop actions, and owns the runtime overlay lifecycle.
+ * When the persistent floating ball is enabled the service also stays alive in standby mode after
+ * a run ends so the ball remains available.
  */
 class AgentForegroundService : LifecycleService() {
 
     private val coordinator: AgentExecutionCoordinator by inject()
     private val overlayManager: RuntimeOverlayManager by inject()
+    private val overlayPreferencesRepository: OverlayPreferencesRepository by inject()
 
     private var stateObserverJob: Job? = null
     private var foregroundStarted = false
@@ -44,6 +51,9 @@ class AgentForegroundService : LifecycleService() {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
             ACTION_START -> handleStartAction()
+            ACTION_ENABLE_FLOATING_BALL -> handleEnableFloatingBallAction()
+            ACTION_DISABLE_FLOATING_BALL -> handleDisableFloatingBallAction()
+            ACTION_RUN_FINISHED -> handleRunFinishedAction()
             ACTION_TOGGLE_PAUSE -> coordinator.togglePause()
             ACTION_EMERGENCY_STOP -> handleEmergencyStop()
             ACTION_STOP -> stopCleanly()
@@ -65,15 +75,91 @@ class AgentForegroundService : LifecycleService() {
 
     private fun handleStartAction() {
         startForegroundWithNotification(buildNotification(coordinator.runtimeState.value))
+        showOverlay(OverlayMode.RUNNING)
         startObservingRuntimeState()
+    }
+
+    private fun handleEnableFloatingBallAction() {
+        overlayPreferencesRepository.setFloatingBallEnabled(true)
+        val state = coordinator.runtimeState.value
+        if (state.isRunning) {
+            startForegroundWithNotification(buildNotification(state))
+            showOverlay(OverlayMode.RUNNING)
+        } else {
+            startForegroundWithNotification(buildStandbyNotification())
+            showOverlay(OverlayMode.FLOATING_BALL)
+        }
+        startObservingRuntimeState()
+    }
+
+    private fun handleDisableFloatingBallAction() {
+        overlayPreferencesRepository.setFloatingBallEnabled(false)
+        val state = coordinator.runtimeState.value
+        if (state.isRunning) {
+            if (!foregroundStarted) {
+                startForegroundWithNotification(buildNotification(state))
+            }
+            showOverlay(OverlayMode.RUNNING)
+            if (stateObserverJob == null) {
+                startObservingRuntimeState()
+            }
+        } else {
+            if (!foregroundStarted) {
+                startForegroundWithNotification(buildStandbyNotification())
+            }
+            stopCleanly()
+        }
+    }
+
+    private fun handleRunFinishedAction() {
+        val state = coordinator.runtimeState.value
+        if (state.isRunning) {
+            if (!foregroundStarted) {
+                startForegroundWithNotification(buildNotification(state))
+            }
+            return
+        }
+        handleRunEnded()
+    }
+
+    private fun handleRunEnded() {
+        if (overlayPreferencesRepository.floatingBallEnabled.value) {
+            enterFloatingBallStandby()
+        } else {
+            stopCleanly()
+        }
+    }
+
+    private fun enterFloatingBallStandby() {
+        val standbyNotification = buildStandbyNotification()
+        if (!foregroundStarted) {
+            startForegroundWithNotification(standbyNotification)
+        } else {
+            notifyNotification(standbyNotification)
+        }
+        showOverlay(OverlayMode.FLOATING_BALL)
+        if (stateObserverJob == null) {
+            startObservingRuntimeState()
+        }
+    }
+
+    private fun showOverlay(mode: OverlayMode) {
         overlayManager.show(
             stateFlow = coordinator.runtimeState,
+            onSubmitCommand = { text, selectedMcpIds ->
+                coordinator.startRun(
+                    sessionId = null,
+                    rawText = text,
+                    activeMcpServerIds = selectedMcpIds,
+                )
+            },
             onTogglePause = { coordinator.togglePause() },
             onEmergencyStop = { handleEmergencyStop() },
             onApprove = { coordinator.respondApproval(approved = true) },
             onDeny = { coordinator.respondApproval(approved = false) },
             onTakeoverResume = { coordinator.respondTakeover(resumed = true) },
             onTakeoverCancel = { coordinator.respondTakeover(resumed = false) },
+            mode = mode,
         )
     }
 
@@ -95,21 +181,35 @@ class AgentForegroundService : LifecycleService() {
     private fun startObservingRuntimeState() {
         stateObserverJob?.cancel()
         stateObserverJob = lifecycleScope.launch {
-            var observedRunning = false
+            var observedRunning = coordinator.runtimeState.value.isRunning
+            if (observedRunning) {
+                showOverlay(OverlayMode.RUNNING)
+            }
             coordinator.runtimeState.collect { state ->
                 if (state.isRunning) {
                     observedRunning = true
-                }
-                updateNotification(state)
-                if (!state.isRunning && observedRunning) {
-                    stopCleanly()
+                    updateNotification(state)
+                    val desired = OverlayModeReducer.resolveForRuntime(
+                        current = overlayManager.overlayMode.value,
+                        isRunning = true,
+                        floatingBallEnabled = overlayPreferencesRepository.floatingBallEnabled.value,
+                    )
+                    if (overlayManager.overlayMode.value != desired) {
+                        showOverlay(desired)
+                    }
+                } else if (observedRunning) {
+                    observedRunning = false
+                    handleRunEnded()
                 }
             }
         }
     }
 
     private fun updateNotification(state: AgentRuntimeState) {
-        val notification = buildNotification(state)
+        notifyNotification(buildNotification(state))
+    }
+
+    private fun notifyNotification(notification: Notification) {
         val manager = NotificationManagerCompat.from(this)
         if (!manager.areNotificationsEnabled()) return
         runCatching { manager.notify(NOTIFICATION_ID, notification) }
@@ -117,7 +217,11 @@ class AgentForegroundService : LifecycleService() {
 
     private fun handleEmergencyStop() {
         coordinator.emergencyStop()
-        stopCleanly()
+        if (overlayPreferencesRepository.floatingBallEnabled.value) {
+            enterFloatingBallStandby()
+        } else {
+            stopCleanly()
+        }
     }
 
     private fun stopCleanly() {
@@ -197,6 +301,39 @@ class AgentForegroundService : LifecycleService() {
             .build()
     }
 
+    private fun buildStandbyNotification(): Notification {
+        val contentIntent = PendingIntent.getActivity(
+            this,
+            REQUEST_CONTENT,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val disableIntent = PendingIntent.getService(
+            this,
+            REQUEST_DISABLE_BALL,
+            Intent(this, AgentForegroundService::class.java).setAction(ACTION_DISABLE_FLOATING_BALL),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val body = "点击悬浮球可快速输入文字或按住语音下达指令"
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification_agent)
+            .setContentTitle("Mobile Agent · 悬浮球已开启")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setAutoCancel(false)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setContentIntent(contentIntent)
+            .addAction(R.drawable.ic_notification_agent, "打开主界面", contentIntent)
+            .addAction(R.drawable.ic_notification_stop, "关闭悬浮球", disableIntent)
+            .build()
+    }
+
     private fun createNotificationChannel() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         if (manager.getNotificationChannel(CHANNEL_ID) != null) return
@@ -205,7 +342,7 @@ class AgentForegroundService : LifecycleService() {
             "操屏任务执行",
             NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "显示跨应用任务执行进度及暂停/急停控制"
+            description = "显示跨应用任务执行进度及暂停/急停控制，以及悬浮球待命状态"
             setShowBadge(false)
         }
         manager.createNotificationChannel(channel)
@@ -216,12 +353,16 @@ class AgentForegroundService : LifecycleService() {
         const val ACTION_STOP = "com.mobileagent.app.action.STOP_EXECUTION"
         const val ACTION_TOGGLE_PAUSE = "com.mobileagent.app.action.TOGGLE_PAUSE"
         const val ACTION_EMERGENCY_STOP = "com.mobileagent.app.action.EMERGENCY_STOP"
+        const val ACTION_ENABLE_FLOATING_BALL = "com.mobileagent.app.action.ENABLE_FLOATING_BALL"
+        const val ACTION_DISABLE_FLOATING_BALL = "com.mobileagent.app.action.DISABLE_FLOATING_BALL"
+        const val ACTION_RUN_FINISHED = "com.mobileagent.app.action.RUN_FINISHED"
         const val CHANNEL_ID = "mobile_agent_execution"
         const val NOTIFICATION_ID = 2001
 
         private const val REQUEST_CONTENT = 2001
         private const val REQUEST_TOGGLE_PAUSE = 2002
         private const val REQUEST_EMERGENCY_STOP = 2003
+        private const val REQUEST_DISABLE_BALL = 2004
 
         fun start(context: Context) {
             val appContext = context.applicationContext
@@ -235,6 +376,58 @@ class AgentForegroundService : LifecycleService() {
                 appContext.stopService(Intent(appContext, AgentForegroundService::class.java))
             } catch (_: Throwable) {
                 // Service was already stopped.
+            }
+        }
+
+        fun enableFloatingBall(context: Context) {
+            val appContext = context.applicationContext
+            updateFloatingBallPreference(appContext, true)
+            try {
+                val intent = Intent(appContext, AgentForegroundService::class.java)
+                    .setAction(ACTION_ENABLE_FLOATING_BALL)
+                ContextCompat.startForegroundService(appContext, intent)
+            } catch (_: Throwable) {
+                updateFloatingBallPreference(appContext, false)
+            }
+        }
+
+        fun disableFloatingBall(context: Context) {
+            val appContext = context.applicationContext
+            updateFloatingBallPreference(appContext, false)
+            try {
+                val intent = Intent(appContext, AgentForegroundService::class.java)
+                    .setAction(ACTION_DISABLE_FLOATING_BALL)
+                ContextCompat.startForegroundService(appContext, intent)
+            } catch (_: Throwable) {
+                stop(appContext)
+            }
+        }
+
+        fun onRunFinished(context: Context) {
+            val appContext = context.applicationContext
+            val floatingBallEnabled = runCatching {
+                GlobalContext.get()
+                    .get<OverlayPreferencesRepository>()
+                    .floatingBallEnabled.value
+            }.getOrDefault(false)
+            if (!floatingBallEnabled) {
+                stop(appContext)
+                return
+            }
+            try {
+                val intent = Intent(appContext, AgentForegroundService::class.java)
+                    .setAction(ACTION_RUN_FINISHED)
+                ContextCompat.startForegroundService(appContext, intent)
+            } catch (_: Throwable) {
+                // Best effort: the service is normally already running in standby.
+            }
+        }
+
+        private fun updateFloatingBallPreference(context: Context, enabled: Boolean) {
+            runCatching {
+                GlobalContext.get()
+                    .get<OverlayPreferencesRepository>()
+                    .setFloatingBallEnabled(enabled)
             }
         }
     }

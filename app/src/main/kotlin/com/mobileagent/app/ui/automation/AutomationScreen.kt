@@ -1,6 +1,8 @@
 package com.mobileagent.app.ui.automation
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -19,31 +21,44 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.HealthAndSafety
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
@@ -53,6 +68,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -63,9 +79,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobileagent.app.rom.KeepAliveChecklistStep
+import com.mobileagent.app.rom.RomFamily
+import com.mobileagent.app.rom.RomIntentTarget
+import com.mobileagent.app.ui.trace.formatByteSize
 import com.mobileagent.automation.ControllerBackend
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolRiskHint
+import com.mobileagent.core.model.TraceCacheStats
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -77,9 +98,19 @@ fun AutomationScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { viewModel.refreshStatus() }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        viewModel.notifyMessage(
+            if (granted) "已授予麦克风权限，可使用悬浮窗与对话语音输入" else "未授予麦克风权限，仍可正常使用纯文字输入",
+        )
+        viewModel.refreshStatus()
+    }
 
     LaunchedEffect(Unit) { viewModel.refreshStatus() }
     DisposableEffect(lifecycleOwner) {
@@ -102,10 +133,10 @@ fun AutomationScreen(
         modifier = modifier.fillMaxSize(),
         topBar = {
             TopAppBar(
-                title = { Text("操屏与权限体检") },
+                title = { Text("权限体检与保活引导") },
                 actions = {
                     IconButton(onClick = { viewModel.refreshStatus() }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "刷新状态")
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新体检状态")
                     }
                 },
             )
@@ -119,10 +150,13 @@ fun AutomationScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            item(key = "health-overview") {
+                HealthOverviewCard(uiState = uiState)
+            }
             item(key = "accessibility") {
                 PermissionStatusCard(
-                    title = "无障碍服务（默认操屏后端）",
-                    description = "读取 UI 树、执行模拟点击/滑动/输入，并支持 API 30+ 截屏与 SoM 选点。",
+                    title = "无障碍服务（必需 · 默认操屏后端）",
+                    description = "读取 UI 树、执行模拟点击/滑动/输入，并支持 API 30+ 截屏与 SoM 标注选点。",
                     granted = uiState.accessibilityConnected,
                     grantedText = "已连接",
                     notGrantedText = "未开启",
@@ -133,31 +167,17 @@ fun AutomationScreen(
                 )
             }
             item(key = "overlay") {
-                PermissionStatusCard(
-                    title = "悬浮窗权限",
-                    description = "显示运行态状态胶囊、高危操作确认卡片与人工接管横幅。",
-                    granted = uiState.overlayPermissionGranted,
-                    grantedText = "已授权",
-                    notGrantedText = "未授权",
-                    actionLabel = "打开悬浮窗权限设置",
-                    onAction = {
-                        val packageIntent = Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                            Uri.parse("package:${context.packageName}"),
-                        )
-                        if (!tryLaunchSettings(context, packageIntent)) {
-                            tryLaunchSettings(
-                                context,
-                                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
-                            )
-                        }
-                    },
+                OverlayAndFloatingBallCard(
+                    overlayGranted = uiState.overlayPermissionGranted,
+                    floatingBallEnabled = uiState.floatingBallEnabled,
+                    onOpenOverlaySettings = { openOverlayPermissionSettings(context) },
+                    onToggleFloatingBall = { viewModel.toggleFloatingBall(it) },
                 )
             }
             item(key = "notifications") {
                 PermissionStatusCard(
-                    title = "通知权限",
-                    description = "前台保活通知与通知栏「暂停 / 急停」兜底控制。",
+                    title = "通知权限（必需 · 前台保活与兜底急停）",
+                    description = "维持前台服务保活并在通知栏提供「暂停 / 急停」兜底控制入口。",
                     granted = uiState.notificationsEnabled,
                     grantedText = "已开启",
                     notGrantedText = "未开启",
@@ -182,18 +202,50 @@ fun AutomationScreen(
             }
             item(key = "battery") {
                 PermissionStatusCard(
-                    title = "电池优化白名单",
-                    description = "避免长任务执行期间被系统冻结或后台清理导致中断。",
+                    title = "电池优化白名单（必需 · 防止后台被杀）",
+                    description = "避免长任务跨 App 执行期间被系统冻结或后台回收导致中断。",
                     granted = uiState.batteryOptimizationIgnored,
                     grantedText = "已忽略优化",
                     notGrantedText = "未加入白名单",
-                    actionLabel = "打开电池优化设置",
+                    actionLabel = if (uiState.batteryOptimizationIgnored) "查看电池设置" else "申请忽略电池优化",
+                    onAction = { requestBatteryOptimizationExemption(context) },
+                )
+            }
+            item(key = "record-audio") {
+                PermissionStatusCard(
+                    title = "麦克风权限（可选 · 按住说话语音转写）",
+                    description = "用于悬浮球长按及快捷输入浮层的语音转写；未授予时仍可顺畅使用纯文字模式。",
+                    granted = uiState.recordAudioGranted,
+                    grantedText = "已授权",
+                    notGrantedText = "未授权（按需）",
+                    actionLabel = if (uiState.recordAudioGranted) "打开应用权限页" else "动态申请麦克风权限",
                     onAction = {
-                        launchSettings(
-                            context,
-                            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
-                        )
+                        if (uiState.recordAudioGranted) {
+                            openAppDetailsSettings(context)
+                        } else {
+                            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
                     },
+                )
+            }
+            item(key = "rom-keep-alive") {
+                RomKeepAliveGuideCard(
+                    uiState = uiState,
+                    onSelectRomFamily = viewModel::selectRomFamily,
+                    onLaunchStepTargets = { step ->
+                        val launched = launchRomIntentTargets(context, step.intentTargets)
+                        if (!launched) {
+                            openAppDetailsSettings(context)
+                            viewModel.notifyMessage("该 ROM 未暴露直达页面，已回退打开系统「应用详情」页")
+                        }
+                    },
+                )
+            }
+            item(key = "trace-cache") {
+                TraceCacheManagementCard(
+                    stats = uiState.traceCacheStats,
+                    onCleanup = viewModel::cleanupTraceCache,
+                    onClearAll = viewModel::clearAllTraceCache,
                 )
             }
             item(key = "shizuku") {
@@ -211,6 +263,325 @@ fun AutomationScreen(
             }
             item(key = "device-tools") {
                 DeviceToolsCard(tools = uiState.deviceTools)
+            }
+        }
+    }
+}
+
+@Composable
+private fun HealthOverviewCard(uiState: AutomationUiState) {
+    val allRequiredReady = uiState.requiredReadyCount == uiState.requiredTotalCount
+    val progress = uiState.requiredReadyCount.toFloat() / uiState.requiredTotalCount.toFloat()
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = if (allRequiredReady) {
+                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+            } else {
+                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+            },
+        ),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = if (allRequiredReady) Icons.Default.CheckCircle else Icons.Default.HealthAndSafety,
+                    contentDescription = null,
+                    tint = if (allRequiredReady) {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (allRequiredReady) "核心权限已就绪" else "建议完成核心权限体检",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "当前设备：${uiState.deviceManufacturerModel} · ${uiState.detectedRomFamily.displayName} (${uiState.detectedRomFamily.systemName})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+            )
+            Text(
+                text = "必需项 ${uiState.requiredReadyCount}/${uiState.requiredTotalCount} · 推荐/可选增强项 ${uiState.recommendedReadyCount}/${uiState.recommendedTotalCount}",
+                style = MaterialTheme.typography.labelMedium,
+            )
+        }
+    }
+}
+
+@Composable
+private fun OverlayAndFloatingBallCard(
+    overlayGranted: Boolean,
+    floatingBallEnabled: Boolean,
+    onOpenOverlaySettings: () -> Unit,
+    onToggleFloatingBall: (Boolean) -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "悬浮窗权限与贴边悬浮球（推荐）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "支持贴边吸附悬浮球（点击展开快捷输入浮层，长按直接语音输入）、运行态步骤条与审批/接管卡片。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                StatusBadge(
+                    granted = overlayGranted,
+                    text = if (overlayGranted) "已授权" else "未授权",
+                )
+            }
+            HorizontalDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "常驻贴边悬浮球",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        text = if (floatingBallEnabled) "已开启，可在任意 App 随时唤起指令" else "开启后无需切回主 App 即可发指令",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = floatingBallEnabled,
+                    onCheckedChange = onToggleFloatingBall,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                if (overlayGranted) {
+                    OutlinedButton(onClick = onOpenOverlaySettings) {
+                        Text("管理悬浮窗权限")
+                    }
+                } else {
+                    Button(onClick = onOpenOverlaySettings) {
+                        Text("开启悬浮窗权限")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RomKeepAliveGuideCard(
+    uiState: AutomationUiState,
+    onSelectRomFamily: (RomFamily) -> Unit,
+    onLaunchStepTargets: (KeepAliveChecklistStep) -> Unit,
+) {
+    val guide = uiState.selectedRomGuide
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PhoneAndroid,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "国产 ROM 后台保活体检引导",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "自动识别：${uiState.detectedRomFamily.displayName}（可手动切换查阅其他 ROM）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(RomFamily.entries) { family ->
+                    FilterChip(
+                        selected = uiState.selectedRomFamily == family,
+                        onClick = { onSelectRomFamily(family) },
+                        label = {
+                            Text(
+                                text = if (family == uiState.detectedRomFamily) {
+                                    "${family.displayName} (本机)"
+                                } else {
+                                    family.displayName
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        },
+                    )
+                }
+            }
+
+            Text(
+                text = guide.headline,
+                style = MaterialTheme.typography.bodySmall,
+                fontWeight = FontWeight.Medium,
+            )
+
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.tertiary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = guide.riskNote,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    )
+                }
+            }
+
+            guide.steps.forEachIndexed { index, step ->
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "${index + 1}. ${step.title}",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = step.detail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        step.actionLabel?.let { label ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                OutlinedButton(
+                                    onClick = { onLaunchStepTargets(step) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(label, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TraceCacheManagementCard(
+    stats: TraceCacheStats?,
+    onCleanup: () -> Unit,
+    onClearAll: () -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = "轨迹附件缓存管理（SoM 截图 LRU）",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = if (stats != null) {
+                    "当前占用：${formatByteSize(stats.totalBytes)} / ${formatByteSize(stats.maxBytes)} · 共 ${stats.fileCount} 张截图（自动按 ${stats.maxAgeDays} 天 TTL + LRU 淘汰）。"
+                } else {
+                    "默认上限 200MB / 14 天自动清理。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            ) {
+                OutlinedButton(onClick = onCleanup) {
+                    Icon(
+                        imageVector = Icons.Default.CleaningServices,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("立即 LRU 清理")
+                }
+                OutlinedButton(
+                    onClick = onClearAll,
+                    enabled = (stats?.fileCount ?: 0) > 0,
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteSweep,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("清空缓存")
+                }
             }
         }
     }
@@ -567,6 +938,62 @@ private fun backendLabel(backend: ControllerBackend?): String = when (backend) {
     ControllerBackend.ACCESSIBILITY -> "无障碍"
     ControllerBackend.SHIZUKU -> "Shizuku"
     null -> "无可用后端"
+}
+
+private fun openOverlayPermissionSettings(context: Context) {
+    val packageIntent = Intent(
+        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+        Uri.parse("package:${context.packageName}"),
+    )
+    if (!tryLaunchSettings(context, packageIntent)) {
+        tryLaunchSettings(context, Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+    }
+}
+
+@SuppressLint("BatteryLife")
+private fun requestBatteryOptimizationExemption(context: Context) {
+    val directIntent = Intent(
+        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+        Uri.parse("package:${context.packageName}"),
+    )
+    if (!tryLaunchSettings(context, directIntent)) {
+        tryLaunchSettings(context, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+    }
+}
+
+private fun openAppDetailsSettings(context: Context) {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.parse("package:${context.packageName}"),
+    )
+    tryLaunchSettings(context, intent)
+}
+
+private fun launchRomIntentTargets(context: Context, targets: List<RomIntentTarget>): Boolean {
+    for (target in targets) {
+        val intent = when {
+            !target.className.isNullOrBlank() -> Intent().apply {
+                component = ComponentName(target.packageName, target.className)
+            }
+
+            !target.action.isNullOrBlank() -> Intent(target.action).apply {
+                if (target.action == Settings.ACTION_MANAGE_OVERLAY_PERMISSION ||
+                    target.action == Settings.ACTION_APPLICATION_DETAILS_SETTINGS ||
+                    target.action == Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS
+                ) {
+                    data = Uri.parse("package:${context.packageName}")
+                } else if (target.packageName.isNotBlank() && target.packageName != "com.android.settings") {
+                    setPackage(target.packageName)
+                }
+            }
+
+            else -> continue
+        }
+        if (tryLaunchSettings(context, intent)) {
+            return true
+        }
+    }
+    return false
 }
 
 private fun launchSettings(context: Context, intent: Intent) {

@@ -15,7 +15,6 @@ import com.mobileagent.core.model.LlmRequest
 import com.mobileagent.core.model.LlmResponse
 import com.mobileagent.core.model.LlmStreamEvent
 import com.mobileagent.core.model.MemoryEntry
-import com.mobileagent.core.model.MemoryScope
 import com.mobileagent.core.model.MessageRole
 import com.mobileagent.core.model.ModelRoutingConfig
 import com.mobileagent.core.model.SafetyDecision
@@ -50,6 +49,7 @@ data class AgentRunConfig(
     val memories: List<MemoryEntry> = emptyList(),
     val maxRetainedImageSteps: Int = 2,
     val stuckThreshold: Int = 3,
+    val initialForegroundPackage: String? = null,
 )
 
 sealed interface AgentRunEvent {
@@ -132,7 +132,26 @@ class AgentOrchestrator(
                 finishedAt = finishedAt,
             )
 
-        val systemPrompt = buildSystemPrompt(config)
+        val initialForegroundPackage = config.initialForegroundPackage
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: deviceGateway?.getLatestScreenState()?.foregroundApp?.packageName
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        val conversationTexts = (history + userMessage).map { it.textContent }
+        val injectedAppHintIds = mutableSetOf<String>()
+        val initialAppHints = MemoryPromptInjector.matchRelevantAppHints(
+            memories = config.memories,
+            foregroundPackage = initialForegroundPackage,
+            conversationTexts = conversationTexts,
+            alreadyInjectedIds = injectedAppHintIds,
+        )
+        injectedAppHintIds.addAll(initialAppHints.map { it.id })
+        val systemPrompt = buildSystemPrompt(
+            config = config,
+            initialAppHints = initialAppHints,
+            initialForegroundPackage = initialForegroundPackage,
+        )
         val workingMessages = mutableListOf<LlmMessage>().apply {
             add(LlmMessage.system(systemPrompt))
             addAll(history)
@@ -165,6 +184,46 @@ class AgentOrchestrator(
                     ),
                 ),
             )
+        }
+
+        fun injectMatchedAppHints(
+            toolCall: ToolCall,
+            postScreen: ScreenState?,
+        ) {
+            val candidatePackages = buildList {
+                postScreen?.foregroundApp?.packageName
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let(::add)
+                if (toolCall.name == DeviceToolNames.OPEN_APP) {
+                    toolCall.arguments.stringArgOrNull("package_name")
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let(::add)
+                }
+            }.distinct()
+            if (candidatePackages.isEmpty()) return
+
+            val newHints = mutableListOf<MemoryEntry>()
+            var matchedPackage: String? = null
+            for (pkg in candidatePackages) {
+                val matched = MemoryPromptInjector.matchRelevantAppHints(
+                    memories = config.memories,
+                    foregroundPackage = pkg,
+                    conversationTexts = conversationTexts,
+                    alreadyInjectedIds = injectedAppHintIds + newHints.map { it.id }.toSet(),
+                )
+                newHints.addAll(matched)
+                if (matched.isNotEmpty()) {
+                    matchedPackage = pkg
+                }
+            }
+            if (newHints.isEmpty()) return
+
+            injectedAppHintIds.addAll(newHints.map { it.id })
+            val blockPackage = matchedPackage ?: candidatePackages.first()
+            val block = MemoryPromptInjector.renderAppHintsBlock(newHints, blockPackage) ?: return
+            workingMessages.add(LlmMessage.user(block))
         }
 
         suspend fun awaitPauseIfNeeded() {
@@ -615,6 +674,7 @@ class AgentOrchestrator(
                         }
 
                         workingMessages.add(LlmMessage.toolResult(toolCall.id, toolCall.name, result.content))
+                        injectMatchedAppHints(toolCall, postScreen)
 
                         if (postScreen?.hasSomImage == true) {
                             appendSomObservation(
@@ -719,9 +779,25 @@ class AgentOrchestrator(
         }
     }
 
-    private fun buildSystemPrompt(config: AgentRunConfig): String {
+    private fun buildSystemPrompt(
+        config: AgentRunConfig,
+        initialAppHints: List<MemoryEntry> = emptyList(),
+        initialForegroundPackage: String? = null,
+    ): String {
+        val globalPreferencesBlock = MemoryPromptInjector.renderGlobalPreferences(config.memories)
+        val appHintsBlock = MemoryPromptInjector.renderAppHintsBlock(
+            hints = initialAppHints,
+            foregroundPackage = initialForegroundPackage,
+        )
         if (!config.systemPromptOverride.isNullOrBlank()) {
-            return config.systemPromptOverride
+            val memoryBlocks = listOfNotNull(globalPreferencesBlock, appHintsBlock)
+            if (memoryBlocks.isEmpty()) return config.systemPromptOverride
+            return buildString {
+                append(config.systemPromptOverride.trimEnd())
+                appendLine()
+                appendLine()
+                append(memoryBlocks.joinToString("\n\n"))
+            }.trim()
         }
         val sb = StringBuilder()
         sb.appendLine(
@@ -736,27 +812,14 @@ class AgentOrchestrator(
             6. 卡死恢复与高效收敛：若系统提示屏幕连续多次未变化，应尝试使用 device.navigate(action="back") 返回、device.swipe 滚动、切换操作路径或调用 device.request_human_takeover，不要重复相同的无效动作；收集到足够信息后，直接给出清晰、简洁、准确的最终回答。
             """.trimIndent(),
         )
-
-        val globalMemories = config.memories.filter { it.enabled && it.scope == MemoryScope.GLOBAL }
-        if (globalMemories.isNotEmpty()) {
+        if (globalPreferencesBlock != null) {
             sb.appendLine()
-            sb.appendLine("<user_preferences>")
-            globalMemories.forEach { entry ->
-                sb.appendLine("- ${entry.title}: ${entry.content}")
-            }
-            sb.appendLine("</user_preferences>")
+            sb.appendLine(globalPreferencesBlock)
         }
-
-        val appHints = config.memories.filter { it.enabled && it.scope == MemoryScope.APP_HINT }
-        if (appHints.isNotEmpty()) {
+        if (appHintsBlock != null) {
             sb.appendLine()
-            sb.appendLine("<app_hints>")
-            appHints.forEach { entry ->
-                sb.appendLine("- [${entry.packageName ?: "app"}] ${entry.title}: ${entry.content}")
-            }
-            sb.appendLine("</app_hints>")
+            sb.appendLine(appHintsBlock)
         }
-
         return sb.toString().trim()
     }
 }

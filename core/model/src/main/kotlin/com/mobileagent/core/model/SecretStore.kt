@@ -17,6 +17,7 @@ object SecretKeys {
     fun modelHeaders(profileId: String): String = "model_headers:$profileId"
     fun mcpBearerToken(serverId: String): String = "mcp_bearer:$serverId"
     fun mcpHeaders(serverId: String): String = "mcp_headers:$serverId"
+    fun voiceAsrApiKey(): String = "voice_asr_api_key"
 }
 
 class InMemorySecretStore : SecretStore {

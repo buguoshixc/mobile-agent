@@ -7,8 +7,12 @@ import com.mobileagent.app.runtime.McpRuntimeManager
 import com.mobileagent.app.ui.automation.AutomationViewModel
 import com.mobileagent.app.ui.chat.ChatViewModel
 import com.mobileagent.app.ui.mcp.McpViewModel
+import com.mobileagent.app.ui.memory.MemoryViewModel
 import com.mobileagent.app.ui.models.ModelsViewModel
 import com.mobileagent.app.ui.trace.TraceInspectorViewModel
+import com.mobileagent.app.voice.AndroidSpeechRecognizerEngine
+import com.mobileagent.app.voice.RemoteAsrEngine
+import com.mobileagent.app.voice.VoiceInputCoordinator
 import com.mobileagent.automation.DeviceController
 import com.mobileagent.automation.DeviceControllerRouter
 import com.mobileagent.automation.OverlayAvoidanceController
@@ -26,12 +30,17 @@ import com.mobileagent.core.data.repository.ChatRepository
 import com.mobileagent.core.data.repository.McpConfigRepository
 import com.mobileagent.core.data.repository.MemoryRepository
 import com.mobileagent.core.data.repository.ModelProfileRepository
+import com.mobileagent.core.data.repository.OverlayPreferencesRepository
+import com.mobileagent.core.data.repository.VoiceSettingsRepository
 import com.mobileagent.core.data.security.AndroidKeystoreSecretStore
 import com.mobileagent.core.llm.LlmGateway
 import com.mobileagent.core.llm.LlmRouter
+import com.mobileagent.core.llm.RemoteAsrClient
 import com.mobileagent.core.mcp.McpClient
 import com.mobileagent.core.mcp.RemoteMcpClient
 import com.mobileagent.core.model.SecretStore
+import com.mobileagent.core.model.TraceAttachmentCacheManager
+import com.mobileagent.core.model.VoiceInputEngine
 import com.mobileagent.core.safety.SafetyGuard
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -70,8 +79,11 @@ val appModule = module {
     single { ModelProfileRepository(get(), get()) }
     single { McpConfigRepository(get(), get(), get()) }
     single { MemoryRepository(get()) }
+    single { VoiceSettingsRepository(androidContext(), get()) }
+    single { OverlayPreferencesRepository(androidContext()) }
 
     single<LlmGateway> { LlmRouter(get<HttpClient>()) }
+    single { RemoteAsrClient(get<HttpClient>()) }
     single<McpClient> { RemoteMcpClient(get<HttpClient>()) }
     single { SafetyGuard() }
     single { ToolRegistry() }
@@ -81,7 +93,14 @@ val appModule = module {
     single { AgentOrchestrator(get(), get(), get()) }
     single { McpRuntimeManager(get(), get(), get(), get()) }
 
-    single { RuntimeOverlayManager(androidContext()) }
+    single {
+        RuntimeOverlayManager(
+            context = androidContext(),
+            mcpConfigRepository = get<McpConfigRepository>(),
+            overlayPreferencesRepository = get<OverlayPreferencesRepository>(),
+            voiceInputEngine = get<VoiceInputCoordinator>(),
+        )
+    }
     single<OverlayAvoidanceController> { get<RuntimeOverlayManager>() }
 
     single {
@@ -106,10 +125,15 @@ val appModule = module {
     single<DeviceController> { get<DeviceControllerRouter>() }
 
     single {
+        TraceAttachmentCacheManager(
+            cacheDir = File(androidContext().filesDir, "traces"),
+        )
+    }
+    single {
         HybridScreenPerceptor(
             deviceController = get<DeviceController>(),
             ownPackageName = androidContext().packageName,
-            traceCacheDir = File(androidContext().filesDir, "traces"),
+            traceCacheDir = get<TraceAttachmentCacheManager>().cacheDir,
         )
     }
     single {
@@ -119,6 +143,29 @@ val appModule = module {
         )
     }
     single<DeviceAutomationGateway> { get<AndroidDeviceAutomationGateway>() }
+
+    single {
+        AndroidSpeechRecognizerEngine(androidContext()) {
+            get<VoiceSettingsRepository>().getSettings()
+        }
+    }
+    single {
+        RemoteAsrEngine(
+            context = androidContext(),
+            remoteAsrClient = get<RemoteAsrClient>(),
+            voiceSettingsRepository = get<VoiceSettingsRepository>(),
+            modelProfileRepository = get<ModelProfileRepository>(),
+        )
+    }
+    single {
+        VoiceInputCoordinator(
+            context = androidContext(),
+            voiceSettingsRepository = get<VoiceSettingsRepository>(),
+            systemEngine = get<AndroidSpeechRecognizerEngine>(),
+            remoteEngine = get<RemoteAsrEngine>(),
+        )
+    }
+    single<VoiceInputEngine> { get<VoiceInputCoordinator>() }
 
     single {
         AgentExecutionCoordinator(
@@ -133,6 +180,7 @@ val appModule = module {
             pauseController = get<RunPauseController>(),
             toolRegistry = get<ToolRegistry>(),
             deviceGateway = get<DeviceAutomationGateway>(),
+            overlayPreferencesRepository = get<OverlayPreferencesRepository>(),
         )
     }
 
@@ -141,11 +189,32 @@ val appModule = module {
             chatRepository = get<ChatRepository>(),
             modelProfileRepository = get<ModelProfileRepository>(),
             coordinator = get<AgentExecutionCoordinator>(),
+            mcpConfigRepository = get<McpConfigRepository>(),
+            overlayPreferencesRepository = get<OverlayPreferencesRepository>(),
+            voiceInputEngine = get<VoiceInputCoordinator>(),
         )
     }
-    viewModel { ModelsViewModel(get(), get()) }
+    viewModel {
+        ModelsViewModel(
+            repository = get<ModelProfileRepository>(),
+            llmGateway = get<LlmGateway>(),
+            voiceSettingsRepository = get<VoiceSettingsRepository>(),
+        )
+    }
     viewModel { McpViewModel(get(), get()) }
-    viewModel { (runId: String) -> TraceInspectorViewModel(runId, get()) }
+    viewModel {
+        MemoryViewModel(
+            memoryRepository = get<MemoryRepository>(),
+            deviceGateway = get<DeviceAutomationGateway>(),
+        )
+    }
+    viewModel { (runId: String) ->
+        TraceInspectorViewModel(
+            runId = runId,
+            chatRepository = get<ChatRepository>(),
+            cacheManager = get<TraceAttachmentCacheManager>(),
+        )
+    }
     viewModel {
         AutomationViewModel(
             context = androidContext(),
@@ -153,6 +222,8 @@ val appModule = module {
             deviceRouter = get<DeviceControllerRouter>(),
             shizukuController = get<ShizukuDeviceController>(),
             toolRegistry = get<ToolRegistry>(),
+            overlayPreferencesRepository = get<OverlayPreferencesRepository>(),
+            traceAttachmentCacheManager = get<TraceAttachmentCacheManager>(),
         )
     }
 }

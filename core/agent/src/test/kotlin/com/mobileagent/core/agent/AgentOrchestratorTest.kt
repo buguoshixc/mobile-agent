@@ -1,20 +1,31 @@
 package com.mobileagent.core.agent
 
+import com.mobileagent.core.agent.device.DeviceActionOutcome
+import com.mobileagent.core.agent.device.DeviceAutomationGateway
+import com.mobileagent.core.agent.device.DeviceToolFactory
+import com.mobileagent.core.agent.device.DeviceToolNames
 import com.mobileagent.core.llm.LlmGateway
 import com.mobileagent.core.model.AgentState
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ApprovalResponse
+import com.mobileagent.core.model.CompactUiNode
 import com.mobileagent.core.model.ConnectionTestResult
 import com.mobileagent.core.model.ExecutionRun
+import com.mobileagent.core.model.ForegroundAppInfo
+import com.mobileagent.core.model.InstalledAppInfo
 import com.mobileagent.core.model.LlmMessage
 import com.mobileagent.core.model.LlmRequest
 import com.mobileagent.core.model.LlmResponse
 import com.mobileagent.core.model.LlmStreamEvent
+import com.mobileagent.core.model.MemoryEntry
+import com.mobileagent.core.model.MemoryScope
+import com.mobileagent.core.model.MessageRole
 import com.mobileagent.core.model.ModelProfile
 import com.mobileagent.core.model.ModelRoutingConfig
 import com.mobileagent.core.model.ProviderType
 import com.mobileagent.core.model.ResolvedModelConfig
 import com.mobileagent.core.model.SafetyDecision
+import com.mobileagent.core.model.ScreenState
 import com.mobileagent.core.model.TokenUsage
 import com.mobileagent.core.model.ToolCall
 import com.mobileagent.core.model.ToolDefinition
@@ -362,4 +373,320 @@ class AgentOrchestratorTest {
         assertNotNull(cancelledRun)
         assertEquals(AgentState.CANCELLED, cancelledRun?.status)
     }
+
+    @Test
+    fun appHintsInjectedForInitialForegroundAndOnDemandWhenAppSwitches() = runTest {
+        val gateway = SwitchableDeviceGateway(initialPackage = "com.demo.a")
+        val registry = ToolRegistry()
+        registry.registerAll(DeviceToolFactory.createAll(gateway))
+        val llm = ScriptedLlmGateway(
+            ArrayDeque(
+                listOf(
+                    LlmResponse(
+                        text = "打开 B 应用",
+                        toolCalls = listOf(
+                            ToolCall(
+                                "c-open",
+                                DeviceToolNames.OPEN_APP,
+                                buildJsonObject { put("package_name", "com.demo.b") },
+                            ),
+                        ),
+                        usage = TokenUsage(90, 15),
+                    ),
+                    LlmResponse(
+                        text = "已切换并完成",
+                        toolCalls = emptyList(),
+                        usage = TokenUsage(60, 10),
+                    ),
+                ),
+            ),
+        )
+        val memories = listOf(
+            MemoryEntry(
+                id = "g1",
+                scope = MemoryScope.GLOBAL,
+                title = "全局偏好",
+                content = "- 回答简洁\n- 优先中文",
+            ),
+            MemoryEntry(
+                id = "a1",
+                scope = MemoryScope.APP_HINT,
+                packageName = "com.demo.a",
+                title = "A 应用提示",
+                content = "A 应用专属提示",
+            ),
+            MemoryEntry(
+                id = "b1",
+                scope = MemoryScope.APP_HINT,
+                packageName = "com.demo.b",
+                title = "B 应用提示",
+                content = "B 应用专属提示",
+            ),
+            MemoryEntry(
+                id = "c1",
+                scope = MemoryScope.APP_HINT,
+                packageName = "com.demo.c",
+                title = "C 应用提示",
+                content = "C 应用专属提示",
+            ),
+            MemoryEntry(
+                id = "b2",
+                scope = MemoryScope.APP_HINT,
+                packageName = "com.demo.b",
+                title = "B 应用禁用提示",
+                content = "不应出现的禁用提示",
+                enabled = false,
+            ),
+        )
+
+        val orchestrator = AgentOrchestrator(llm, registry)
+        val events = orchestrator.run(
+            runId = "run-app-hints",
+            sessionId = "sess-1",
+            history = emptyList(),
+            userMessage = LlmMessage.user("帮我切换应用"),
+            routing = routing,
+            approvalHandler = FlowApprovalHandler(),
+            deviceGateway = gateway,
+            config = AgentRunConfig(memories = memories),
+        ).toList()
+
+        val finished = events.filterIsInstance<AgentRunEvent.RunFinished>().single()
+        assertEquals(AgentState.COMPLETED, finished.run.status)
+        assertEquals(2, llm.capturedRequests.size)
+
+        val systemPrompt = llm.capturedRequests[0].messages.first().textContent
+        assertTrue(systemPrompt.contains("<user_preferences>"))
+        assertTrue(systemPrompt.contains("全局偏好"))
+        assertTrue(systemPrompt.contains("- 回答简洁"))
+        assertTrue(systemPrompt.contains("<app_hints>"))
+        assertTrue(systemPrompt.contains("A 应用专属提示"))
+        assertFalse(systemPrompt.contains("B 应用专属提示"))
+        assertFalse(systemPrompt.contains("C 应用专属提示"))
+        assertFalse(systemPrompt.contains("不应出现的禁用提示"))
+
+        val secondRequest = llm.capturedRequests[1]
+        val injectedMessages = secondRequest.messages.filter {
+            it.textContent.contains("B 应用专属提示")
+        }
+        assertEquals(1, injectedMessages.size)
+        val injected = injectedMessages.single()
+        assertEquals(MessageRole.USER, injected.role)
+        assertTrue(injected.textContent.contains("<app_hints>"))
+        assertTrue(injected.textContent.contains("B 应用提示"))
+        assertTrue(injected.textContent.contains("com.demo.b"))
+        assertEquals(
+            1,
+            secondRequest.messages.count { it.textContent.contains("A 应用专属提示") },
+        )
+        assertTrue(secondRequest.messages.none { it.textContent.contains("C 应用专属提示") })
+        assertTrue(secondRequest.messages.none { it.textContent.contains("不应出现的禁用提示") })
+    }
+
+    @Test
+    fun appHintInjectedFromOpenAppArgumentWhenLatestScreenStillShowsPreviousApp() = runTest {
+        val gateway = SwitchableDeviceGateway(
+            initialPackage = "com.demo.a",
+            updateScreenOnOpenApp = false,
+        )
+        val registry = ToolRegistry()
+        registry.registerAll(DeviceToolFactory.createAll(gateway))
+        val llm = ScriptedLlmGateway(
+            ArrayDeque(
+                listOf(
+                    LlmResponse(
+                        text = "打开 C 应用",
+                        toolCalls = listOf(
+                            ToolCall(
+                                "c-open",
+                                DeviceToolNames.OPEN_APP,
+                                buildJsonObject { put("package_name", "com.demo.c") },
+                            ),
+                        ),
+                    ),
+                    LlmResponse(text = "完成", toolCalls = emptyList()),
+                ),
+            ),
+        )
+        val memories = listOf(
+            MemoryEntry(
+                id = "a1",
+                scope = MemoryScope.APP_HINT,
+                packageName = "com.demo.a",
+                title = "A 提示",
+                content = "A 内容",
+            ),
+            MemoryEntry(
+                id = "c1",
+                scope = MemoryScope.APP_HINT,
+                packageName = "com.demo.c",
+                title = "C 提示",
+                content = "C 应用专属提示",
+            ),
+        )
+        val orchestrator = AgentOrchestrator(llm, registry)
+        orchestrator.run(
+            runId = "run-open-app-arg",
+            sessionId = "sess-1",
+            history = emptyList(),
+            userMessage = LlmMessage.user("帮我切换应用"),
+            routing = routing,
+            approvalHandler = FlowApprovalHandler(),
+            deviceGateway = gateway,
+            config = AgentRunConfig(
+                memories = memories,
+                initialForegroundPackage = "com.demo.a",
+            ),
+        ).toList()
+
+        val secondRequest = llm.capturedRequests[1]
+        val injected = secondRequest.messages.filter { it.textContent.contains("C 应用专属提示") }
+        assertEquals(1, injected.size)
+        assertEquals(MessageRole.USER, injected.single().role)
+        assertTrue(injected.single().textContent.contains("<app_hints>"))
+        assertTrue(injected.single().textContent.contains("com.demo.c"))
+    }
+
+    @Test
+    fun activeMcpServerIdsFiltersOnlyInactiveMcpToolsFromLlmRequest() = runTest {
+        val registry = ToolRegistry()
+        registry.register(
+            fakeTool("notes", "search", ToolRiskHint.READ_ONLY) { """{"notes":[]}""" },
+        )
+        registry.register(
+            fakeTool("github", "list_issues", ToolRiskHint.READ_ONLY) { """{"issues":[]}""" },
+        )
+        registry.register(
+            object : AgentTool {
+                override val definition = ToolDefinition(
+                    name = DeviceToolNames.GET_SCREEN,
+                    description = "Fake device screen",
+                    inputSchema = buildJsonObject { put("type", "object") },
+                    riskHint = ToolRiskHint.READ_ONLY,
+                    source = ToolSource.DEVICE,
+                )
+
+                override suspend fun execute(
+                    callId: String,
+                    arguments: JsonObject,
+                ): ToolExecutionResult = ToolExecutionResult(
+                    callId = callId,
+                    toolName = definition.name,
+                    content = """{"success":true}""",
+                )
+            },
+        )
+        val llm = ScriptedLlmGateway(
+            ArrayDeque(listOf(LlmResponse(text = "完成", toolCalls = emptyList()))),
+        )
+        val orchestrator = AgentOrchestrator(llm, registry)
+
+        orchestrator.run(
+            runId = "run-active-mcp",
+            sessionId = "sess-1",
+            history = emptyList(),
+            userMessage = LlmMessage.user("查询笔记"),
+            routing = routing,
+            approvalHandler = FlowApprovalHandler(),
+            config = AgentRunConfig(activeMcpServerIds = setOf("notes")),
+        ).toList()
+
+        val toolNames = llm.capturedRequests.single().tools.map { it.name }
+        assertTrue(toolNames.contains("mcp.notes.search"))
+        assertFalse(toolNames.contains("mcp.github.list_issues"))
+        assertTrue(toolNames.contains(DeviceToolNames.GET_SCREEN))
+
+        val emptyFilterLlm = ScriptedLlmGateway(
+            ArrayDeque(listOf(LlmResponse(text = "完成", toolCalls = emptyList()))),
+        )
+        AgentOrchestrator(emptyFilterLlm, registry).run(
+            runId = "run-empty-mcp",
+            sessionId = "sess-1",
+            history = emptyList(),
+            userMessage = LlmMessage.user("查询笔记"),
+            routing = routing,
+            approvalHandler = FlowApprovalHandler(),
+            config = AgentRunConfig(activeMcpServerIds = emptySet()),
+        ).toList()
+
+        val emptyFilterNames = emptyFilterLlm.capturedRequests.single().tools.map { it.name }
+        assertFalse(emptyFilterNames.any { it.startsWith("mcp.") })
+        assertTrue(emptyFilterNames.contains(DeviceToolNames.GET_SCREEN))
+    }
+}
+
+private class SwitchableDeviceGateway(
+    initialPackage: String,
+    private val updateScreenOnOpenApp: Boolean = true,
+) : DeviceAutomationGateway {
+    var currentScreen: ScreenState = ScreenState(
+        foregroundApp = ForegroundAppInfo(packageName = initialPackage, appName = initialPackage),
+        width = 1080,
+        height = 2400,
+        compactTreeText = "[1] text \"$initialPackage\"",
+        screenSignature = "sig-$initialPackage",
+    )
+
+    override suspend fun isAvailable(): Boolean = true
+
+    override suspend fun captureScreen(
+        includeVisual: Boolean,
+        forceVisual: Boolean,
+        runId: String?,
+        stepIndex: Int?,
+    ): ScreenState = currentScreen
+
+    override suspend fun listApps(query: String?): List<InstalledAppInfo> = emptyList()
+
+    override suspend fun openApp(packageName: String): DeviceActionOutcome {
+        if (updateScreenOnOpenApp) {
+            currentScreen = currentScreen.copy(
+                foregroundApp = ForegroundAppInfo(packageName = packageName, appName = packageName),
+                screenSignature = "sig-$packageName",
+                compactTreeText = "[1] text \"$packageName\"",
+            )
+        }
+        return DeviceActionOutcome(true, "opened $packageName", currentScreen)
+    }
+
+    override suspend fun clickNode(nodeId: Int): DeviceActionOutcome =
+        DeviceActionOutcome(true, "clicked node $nodeId", currentScreen)
+
+    override suspend fun clickPoint(normX: Int, normY: Int): DeviceActionOutcome =
+        DeviceActionOutcome(true, "clicked point ($normX,$normY)", currentScreen)
+
+    override suspend fun longPress(
+        nodeId: Int?,
+        normX: Int?,
+        normY: Int?,
+        durationMs: Long,
+    ): DeviceActionOutcome = DeviceActionOutcome(true, "long pressed", currentScreen)
+
+    override suspend fun inputText(
+        text: String,
+        nodeId: Int?,
+        submit: Boolean,
+    ): DeviceActionOutcome = DeviceActionOutcome(true, "input text", currentScreen)
+
+    override suspend fun swipe(
+        direction: String?,
+        startX: Int?,
+        startY: Int?,
+        endX: Int?,
+        endY: Int?,
+        durationMs: Long,
+    ): DeviceActionOutcome = DeviceActionOutcome(true, "swiped", currentScreen)
+
+    override suspend fun navigate(action: String): DeviceActionOutcome =
+        DeviceActionOutcome(true, "navigated $action", currentScreen)
+
+    override suspend fun waitSeconds(seconds: Double): DeviceActionOutcome =
+        DeviceActionOutcome(true, "waited $seconds", currentScreen)
+
+    override fun getLatestScreenState(): ScreenState? = currentScreen
+
+    override fun resolveNodeById(nodeId: Int): CompactUiNode? = currentScreen.findNodeById(nodeId)
+
+    override fun resolveNodeAtNormalizedPoint(normX: Int, normY: Int): CompactUiNode? =
+        currentScreen.findSmallestNodeAtNormalizedPoint(normX, normY)
 }

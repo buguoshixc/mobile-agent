@@ -84,66 +84,75 @@ class McpRuntimeManager(
     }
 
     /**
-     * 在执行 Agent 任务前，确保所有已启用的 MCP Server 已连接并将其已启用的工具注册到 ToolRegistry。
+     * 在执行 Agent 任务前，确保目标 MCP Server（默认全部已启用，传入 [activeServerIds] 时仅同步选中的
+     * 已启用 Server）已连接并将其已启用的工具注册到 ToolRegistry。
      * 返回单个 Server 连接失败的告警列表（不阻塞其他可用 Server）。
      */
-    suspend fun syncAllEnabledServers(): List<String> = syncMutex.withLock {
-        val warnings = mutableListOf<String>()
-        val servers = mcpConfigRepository.getAllServers()
-        val enabledIds = servers.filter { it.enabled }.map { it.id }.toSet()
-
-        // 清理已禁用或删除的 Server
-        for (serverId in activeSessions.keys.toList()) {
-            if (serverId !in enabledIds) {
-                toolRegistry.unregisterServer(serverId)
-                activeSessions.remove(serverId)?.let { session ->
-                    runCatching { mcpClient.disconnect(session) }
-                }
-                cachedDiscovered.remove(serverId)
+    suspend fun syncAllEnabledServers(activeServerIds: Set<String>? = null): List<String> =
+        syncMutex.withLock {
+            val warnings = mutableListOf<String>()
+            val servers = mcpConfigRepository.getAllServers()
+            val enabledIds = servers.filter { it.enabled }.map { it.id }.toSet()
+            val targetServers = servers.filter {
+                it.enabled && (activeServerIds == null || it.id in activeServerIds)
             }
-        }
-        servers.filter { !it.enabled }.forEach { toolRegistry.unregisterServer(it.id) }
 
-        for (server in servers.filter { it.enabled }) {
-            try {
-                val headers = McpAuthHeaderBuilder.buildHeaders(server, secretStore)
-                val existingSession = activeSessions[server.id]
-                val session = if (existingSession != null && existingSession.serverConfig.url == server.url &&
-                    existingSession.serverConfig.transportType == server.transportType
-                ) {
-                    existingSession
-                } else {
-                    existingSession?.let { runCatching { mcpClient.disconnect(it, headers) } }
-                    mcpClient.connect(server, headers).also { activeSessions[server.id] = it }
-                }
-
-                val discovered = cachedDiscovered[server.id] ?: mcpClient.listTools(session, headers).also { fresh ->
-                    cachedDiscovered[server.id] = fresh
-                    val freshConfigs = fresh.map { tool ->
-                        McpToolConfig(
-                            serverId = server.id,
-                            toolName = tool.name,
-                            description = tool.description,
-                            inputSchemaJson = json.encodeToString(JsonObject.serializer(), tool.inputSchema),
-                            annotations = tool.annotations,
-                            derivedRiskHint = tool.derivedRiskHint,
-                        )
+            // 清理已禁用或删除的 Server
+            for (serverId in activeSessions.keys.toList()) {
+                if (serverId !in enabledIds) {
+                    toolRegistry.unregisterServer(serverId)
+                    activeSessions.remove(serverId)?.let { session ->
+                        runCatching { mcpClient.disconnect(session) }
                     }
-                    mcpConfigRepository.replaceServerToolsPreservingOverrides(server.id, freshConfigs)
+                    cachedDiscovered.remove(serverId)
                 }
-
-                val persisted = mcpConfigRepository.getToolsByServer(server.id)
-                registerToolsForServer(server, session, discovered, persisted, headers)
-                mcpConfigRepository.updateServerStatus(server.id, session.latencyMs, null)
-            } catch (e: Exception) {
-                val msg = e.message ?: "连接失败"
-                mcpConfigRepository.updateServerStatus(server.id, null, msg)
-                toolRegistry.unregisterServer(server.id)
-                warnings.add("${server.name}: $msg")
             }
+            servers.filter { !it.enabled }.forEach { toolRegistry.unregisterServer(it.id) }
+
+            for (server in targetServers) {
+                try {
+                    val headers = McpAuthHeaderBuilder.buildHeaders(server, secretStore)
+                    val existingSession = activeSessions[server.id]
+                    val session = if (existingSession != null && existingSession.serverConfig.url == server.url &&
+                        existingSession.serverConfig.transportType == server.transportType
+                    ) {
+                        existingSession
+                    } else {
+                        existingSession?.let { runCatching { mcpClient.disconnect(it, headers) } }
+                        mcpClient.connect(server, headers).also { activeSessions[server.id] = it }
+                    }
+
+                    val discovered = cachedDiscovered[server.id]
+                        ?: mcpClient.listTools(session, headers).also { fresh ->
+                            cachedDiscovered[server.id] = fresh
+                            val freshConfigs = fresh.map { tool ->
+                                McpToolConfig(
+                                    serverId = server.id,
+                                    toolName = tool.name,
+                                    description = tool.description,
+                                    inputSchemaJson = json.encodeToString(
+                                        JsonObject.serializer(),
+                                        tool.inputSchema,
+                                    ),
+                                    annotations = tool.annotations,
+                                    derivedRiskHint = tool.derivedRiskHint,
+                                )
+                            }
+                            mcpConfigRepository.replaceServerToolsPreservingOverrides(server.id, freshConfigs)
+                        }
+
+                    val persisted = mcpConfigRepository.getToolsByServer(server.id)
+                    registerToolsForServer(server, session, discovered, persisted, headers)
+                    mcpConfigRepository.updateServerStatus(server.id, session.latencyMs, null)
+                } catch (e: Exception) {
+                    val msg = e.message ?: "连接失败"
+                    mcpConfigRepository.updateServerStatus(server.id, null, msg)
+                    toolRegistry.unregisterServer(server.id)
+                    warnings.add("${server.name}: $msg")
+                }
+            }
+            warnings
         }
-        warnings
-    }
 
     suspend fun reapplyToolOverrides(serverId: String) = syncMutex.withLock {
         val server = mcpConfigRepository.getAllServers().firstOrNull { it.id == serverId } ?: return

@@ -10,6 +10,11 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.mobileagent.app.rom.RomFamily
+import com.mobileagent.app.rom.RomGuideProfile
+import com.mobileagent.app.rom.RomKeepAliveGuide
+import com.mobileagent.app.service.AgentForegroundService
+import com.mobileagent.app.ui.trace.formatByteSize
 import com.mobileagent.automation.ControllerBackend
 import com.mobileagent.automation.DeviceControllerRouter
 import com.mobileagent.automation.accessibility.AccessibilityServiceHolder
@@ -17,15 +22,20 @@ import com.mobileagent.automation.shizuku.ShizukuDeviceController
 import com.mobileagent.core.agent.ToolRegistry
 import com.mobileagent.core.agent.device.DeviceAutomationGateway
 import com.mobileagent.core.agent.device.DeviceToolFactory
+import com.mobileagent.core.data.repository.OverlayPreferencesRepository
 import com.mobileagent.core.model.ScreenState
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolSource
+import com.mobileagent.core.model.TraceAttachmentCacheManager
+import com.mobileagent.core.model.TraceCacheStats
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ScreenDiagnostic(
     val foregroundAppLabel: String,
@@ -42,19 +52,38 @@ data class ScreenDiagnostic(
 data class AutomationUiState(
     val accessibilityConnected: Boolean = false,
     val overlayPermissionGranted: Boolean = false,
+    val floatingBallEnabled: Boolean = false,
     val notificationsEnabled: Boolean = false,
     val batteryOptimizationIgnored: Boolean = false,
+    val recordAudioGranted: Boolean = false,
     val shizukuBinderAlive: Boolean = false,
     val shizukuPermissionGranted: Boolean = false,
     val preferredBackend: ControllerBackend = ControllerBackend.ACCESSIBILITY,
     val activeBackend: ControllerBackend? = null,
     val deviceGatewayAvailable: Boolean = false,
+    val deviceManufacturerModel: String = "",
+    val detectedRomFamily: RomFamily = RomFamily.GENERIC_ANDROID,
+    val selectedRomFamily: RomFamily = RomFamily.GENERIC_ANDROID,
+    val traceCacheStats: TraceCacheStats? = null,
     val isCapturingScreen: Boolean = false,
     val diagnostic: ScreenDiagnostic? = null,
     val diagnosticError: String? = null,
     val deviceTools: List<ToolDefinition> = emptyList(),
     val statusMessage: String? = null,
-)
+) {
+    val requiredReadyCount: Int
+        get() = listOf(accessibilityConnected, notificationsEnabled, batteryOptimizationIgnored).count { it }
+
+    val requiredTotalCount: Int get() = 3
+
+    val recommendedReadyCount: Int
+        get() = listOf(overlayPermissionGranted, recordAudioGranted, shizukuBinderAlive && shizukuPermissionGranted).count { it }
+
+    val recommendedTotalCount: Int get() = 3
+
+    val selectedRomGuide: RomGuideProfile
+        get() = RomKeepAliveGuide.getGuide(selectedRomFamily)
+}
 
 class AutomationViewModel(
     context: Context,
@@ -62,19 +91,42 @@ class AutomationViewModel(
     private val deviceRouter: DeviceControllerRouter,
     private val shizukuController: ShizukuDeviceController,
     private val toolRegistry: ToolRegistry,
+    private val overlayPreferencesRepository: OverlayPreferencesRepository,
+    private val traceAttachmentCacheManager: TraceAttachmentCacheManager,
 ) : ViewModel() {
 
     private val appContext = context.applicationContext
-    private val _uiState = MutableStateFlow(AutomationUiState())
+    private val detectedFamily: RomFamily = RomKeepAliveGuide.detectRom(
+        manufacturer = Build.MANUFACTURER,
+        brand = Build.BRAND,
+        display = Build.DISPLAY,
+    )
+    private val deviceLabel: String = listOf(Build.MANUFACTURER, Build.MODEL)
+        .filter { !it.isNullOrBlank() }
+        .distinct()
+        .joinToString(" ")
+        .ifBlank { "Android 设备" }
+
+    private val _uiState = MutableStateFlow(
+        AutomationUiState(
+            deviceManufacturerModel = deviceLabel,
+            detectedRomFamily = detectedFamily,
+            selectedRomFamily = detectedFamily,
+            floatingBallEnabled = overlayPreferencesRepository.floatingBallEnabled.value,
+        ),
+    )
     val uiState: StateFlow<AutomationUiState> = _uiState.asStateFlow()
 
     init {
-        // Idempotent: guarantees the diagnostics list is populated even if this ViewModel is the
-        // first component to touch the shared ToolRegistry.
         toolRegistry.registerAll(DeviceToolFactory.createAll(deviceGateway))
         viewModelScope.launch {
             AccessibilityServiceHolder.isConnected.collect { connected ->
                 _uiState.update { it.copy(accessibilityConnected = connected) }
+            }
+        }
+        viewModelScope.launch {
+            overlayPreferencesRepository.floatingBallEnabled.collect { enabled ->
+                _uiState.update { it.copy(floatingBallEnabled = enabled) }
             }
         }
         refreshStatus()
@@ -85,24 +137,92 @@ class AutomationViewModel(
             val overlayGranted = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
             val notificationsEnabled = areNotificationsEnabled()
             val ignoringBattery = isIgnoringBatteryOptimizations()
+            val recordAudioGranted = ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.RECORD_AUDIO,
+            ) == PackageManager.PERMISSION_GRANTED
             val binderAlive = runCatching { shizukuController.isShizukuBinderAlive() }.getOrDefault(false)
             val shizukuPermission = runCatching { shizukuController.hasShizukuPermission() }.getOrDefault(false)
             val preferred = deviceRouter.preferredBackend.value
             val active = runCatching { deviceRouter.activeBackend() }.getOrNull()
             val available = runCatching { deviceGateway.isAvailable() }.getOrDefault(false)
             val tools = collectDeviceTools()
+            val cacheStats = withContext(Dispatchers.IO) {
+                runCatching { traceAttachmentCacheManager.getStats() }.getOrNull()
+            }
             _uiState.update { state ->
                 state.copy(
                     accessibilityConnected = AccessibilityServiceHolder.isConnected.value,
                     overlayPermissionGranted = overlayGranted,
+                    floatingBallEnabled = overlayPreferencesRepository.floatingBallEnabled.value,
                     notificationsEnabled = notificationsEnabled,
                     batteryOptimizationIgnored = ignoringBattery,
+                    recordAudioGranted = recordAudioGranted,
                     shizukuBinderAlive = binderAlive,
                     shizukuPermissionGranted = shizukuPermission,
                     preferredBackend = preferred,
                     activeBackend = active,
                     deviceGatewayAvailable = available,
+                    traceCacheStats = cacheStats,
                     deviceTools = tools,
+                )
+            }
+        }
+    }
+
+    fun toggleFloatingBall(enable: Boolean) {
+        if (enable && !Settings.canDrawOverlays(appContext)) {
+            _uiState.update { it.copy(statusMessage = "请先授予「悬浮窗权限」，再开启贴边悬浮球") }
+            return
+        }
+        if (enable) {
+            AgentForegroundService.enableFloatingBall(appContext)
+            _uiState.update { it.copy(statusMessage = "已开启贴边悬浮球（点击展开快捷输入，长按直接语音）") }
+        } else {
+            AgentForegroundService.disableFloatingBall(appContext)
+            _uiState.update { it.copy(statusMessage = "已关闭贴边悬浮球") }
+        }
+        refreshStatus()
+    }
+
+    fun selectRomFamily(family: RomFamily) {
+        _uiState.update { it.copy(selectedRomFamily = family) }
+    }
+
+    fun cleanupTraceCache() {
+        viewModelScope.launch {
+            val report = withContext(Dispatchers.IO) {
+                traceAttachmentCacheManager.cleanup()
+            }
+            val stats = withContext(Dispatchers.IO) {
+                traceAttachmentCacheManager.getStats()
+            }
+            val deleted = report.deletedExpiredCount + report.deletedLruCount
+            _uiState.update {
+                it.copy(
+                    traceCacheStats = stats,
+                    statusMessage = if (deleted > 0) {
+                        "已按 LRU/14天 策略清理 $deleted 张旧截图，释放 ${formatByteSize(report.freedBytes)}"
+                    } else {
+                        "缓存处于健康范围（${stats.fileCount} 张，${formatByteSize(stats.totalBytes)}）"
+                    },
+                )
+            }
+        }
+    }
+
+    fun clearAllTraceCache() {
+        viewModelScope.launch {
+            val report = withContext(Dispatchers.IO) {
+                traceAttachmentCacheManager.clearAll()
+            }
+            val stats = withContext(Dispatchers.IO) {
+                traceAttachmentCacheManager.getStats()
+            }
+            _uiState.update {
+                it.copy(
+                    traceCacheStats = stats,
+                    statusMessage = "已清空本地 SoM 截图缓存，释放 ${formatByteSize(report.freedBytes)}",
                 )
             }
         }
@@ -151,6 +271,10 @@ class AutomationViewModel(
                 }
             }
         }
+    }
+
+    fun notifyMessage(message: String) {
+        _uiState.update { it.copy(statusMessage = message) }
     }
 
     fun clearStatusMessage() {

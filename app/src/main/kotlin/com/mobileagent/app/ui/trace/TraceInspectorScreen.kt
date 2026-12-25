@@ -1,11 +1,18 @@
 package com.mobileagent.app.ui.trace
 
+import android.content.Intent
 import android.graphics.BitmapFactory
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,47 +22,85 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.ImageNotSupported
+import androidx.compose.material.icons.filled.SaveAlt
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.UnfoldLess
+import androidx.compose.material.icons.filled.UnfoldMore
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
+import com.mobileagent.core.model.ExecutionStepType
 import com.mobileagent.core.model.SafetyDecision
+import com.mobileagent.core.model.ToolNamespace
+import com.mobileagent.core.model.TraceCacheStats
+import com.mobileagent.core.model.TraceExportSummary
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import java.io.File
+import java.util.Locale
+
+private val PrettyFormatterJson = Json { prettyPrint = true }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -64,33 +109,114 @@ fun TraceInspectorScreen(
     onBack: () -> Unit,
 ) {
     val run by viewModel.run.collectAsStateWithLifecycle()
-    val steps by viewModel.steps.collectAsStateWithLifecycle()
+    val allSteps by viewModel.steps.collectAsStateWithLifecycle()
+    val filteredSteps by viewModel.filteredSteps.collectAsStateWithLifecycle()
+    val selectedFilter by viewModel.selectedFilter.collectAsStateWithLifecycle()
+    val summary by viewModel.summary.collectAsStateWithLifecycle()
+    val cacheStats by viewModel.cacheStats.collectAsStateWithLifecycle()
+    val defaultExpanded by viewModel.defaultExpanded.collectAsStateWithLifecycle()
+    val expandGeneration by viewModel.expandGeneration.collectAsStateWithLifecycle()
+
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
+    var fullscreenScreenshotPath by remember { mutableStateOf<String?>(null) }
+
+    val saveDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val exported = viewModel.buildExportJson()
+            if (exported == null) {
+                snackbarHostState.showSnackbar("当前轨迹尚未就绪")
+                return@launch
+            }
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(exported.toByteArray(Charsets.UTF_8))
+                    } ?: error("无法打开目标文件输出流")
+                }
+            }
+            if (result.isSuccess) {
+                snackbarHostState.showSnackbar("已导出脱敏 JSON 排错日志")
+            } else {
+                snackbarHostState.showSnackbar("导出失败：${result.exceptionOrNull()?.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    val maxStepDurationMs = remember(allSteps) {
+        allSteps.maxOfOrNull { it.durationMs }?.coerceAtLeast(1L) ?: 1L
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("执行轨迹回放 (Trace Inspector)") },
+                title = { Text("轨迹回放 (Trace Inspector)") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
                 actions = {
+                    IconButton(onClick = { viewModel.toggleAllExpanded() }) {
+                        Icon(
+                            imageVector = if (defaultExpanded) Icons.Default.UnfoldLess else Icons.Default.UnfoldMore,
+                            contentDescription = if (defaultExpanded) "全部收起" else "全部展开",
+                        )
+                    }
                     IconButton(
                         onClick = {
                             val exported = viewModel.buildExportJson()
                             if (exported != null) {
                                 clipboard.setText(AnnotatedString(exported))
                                 scope.launch {
-                                    snackbarHostState.showSnackbar("已复制 JSON 执行轨迹到剪贴板")
+                                    snackbarHostState.showSnackbar("已复制脱敏 JSON 排错日志到剪贴板")
                                 }
                             }
                         },
                     ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "复制 JSON")
+                        Icon(Icons.Default.ContentCopy, contentDescription = "复制脱敏 JSON")
+                    }
+                    IconButton(
+                        onClick = {
+                            saveDocumentLauncher.launch(viewModel.suggestedExportFileName())
+                        },
+                    ) {
+                        Icon(Icons.Default.SaveAlt, contentDescription = "保存脱敏 JSON 文件")
+                    }
+                    IconButton(
+                        onClick = {
+                            scope.launch {
+                                val fileResult = viewModel.writeSanitizedExportFile(context)
+                                fileResult.onSuccess { file ->
+                                    runCatching {
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            "${context.packageName}.fileprovider",
+                                            file,
+                                        )
+                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "application/json"
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            putExtra(Intent.EXTRA_SUBJECT, "Mobile Agent 脱敏排错日志")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(shareIntent, "分享脱敏 JSON 日志"))
+                                    }.onFailure { err ->
+                                        snackbarHostState.showSnackbar("分享失败：${err.message ?: "无法启动分享"}")
+                                    }
+                                }.onFailure { err ->
+                                    snackbarHostState.showSnackbar("导出失败：${err.message ?: "未知错误"}")
+                                }
+                            }
+                        },
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = "分享脱敏 JSON")
                     }
                 },
             )
@@ -106,40 +232,105 @@ fun TraceInspectorScreen(
         ) {
             run?.let { r ->
                 item(key = "run-summary") {
-                    RunSummaryCard(run = r, stepCount = steps.size)
+                    RunSummaryCard(
+                        run = r,
+                        summary = summary,
+                        cacheStats = cacheStats,
+                        onCleanupCache = {
+                            scope.launch {
+                                val report = viewModel.runCacheCleanup()
+                                if (report != null) {
+                                    val deleted = report.deletedExpiredCount + report.deletedLruCount
+                                    val msg = if (deleted > 0) {
+                                        "已清理 $deleted 个过期/旧截图，释放 ${formatByteSize(report.freedBytes)}"
+                                    } else {
+                                        "本地缓存状态健康（${report.remainingFiles} 个文件，${formatByteSize(report.remainingBytes)}）"
+                                    }
+                                    snackbarHostState.showSnackbar(msg)
+                                }
+                            }
+                        },
+                    )
                 }
             }
 
-            if (steps.isEmpty()) {
-                item {
+            if (allSteps.isNotEmpty()) {
+                item(key = "step-filters") {
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(TraceStepFilter.entries) { filter ->
+                            val count = remember(allSteps, filter) {
+                                allSteps.count { TraceStepClassifier.matches(it, filter) }
+                            }
+                            FilterChip(
+                                selected = selectedFilter == filter,
+                                onClick = { viewModel.setFilter(filter) },
+                                label = { Text("${filter.label} ($count)") },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (filteredSteps.isEmpty()) {
+                item(key = "empty-steps") {
                     Text(
-                        text = "暂无执行步骤记录",
+                        text = if (allSteps.isEmpty()) "暂无执行步骤记录" else "当前筛选条件下无匹配步骤",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
 
-            items(steps, key = { it.id }) { step ->
-                StepTraceCard(step = step)
+            items(filteredSteps, key = { it.id }) { step ->
+                StepTraceCard(
+                    step = step,
+                    maxStepDurationMs = maxStepDurationMs,
+                    defaultExpanded = defaultExpanded,
+                    expandGeneration = expandGeneration,
+                    onCopyText = { label, text ->
+                        clipboard.setText(AnnotatedString(text))
+                        scope.launch { snackbarHostState.showSnackbar("已复制 $label") }
+                    },
+                    onOpenScreenshot = { path ->
+                        viewModel.touchAttachment(path)
+                        fullscreenScreenshotPath = path
+                    },
+                    onTouchAttachment = { path -> viewModel.touchAttachment(path) },
+                )
             }
         }
     }
+
+    fullscreenScreenshotPath?.let { path ->
+        FullscreenSomImageDialog(
+            screenshotPath = path,
+            onDismiss = { fullscreenScreenshotPath = null },
+        )
+    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RunSummaryCard(
     run: ExecutionRun,
-    stepCount: Int,
+    summary: TraceExportSummary?,
+    cacheStats: TraceCacheStats?,
+    onCleanupCache: () -> Unit,
 ) {
-    val totalMs = ((run.finishedAt ?: System.currentTimeMillis()) - run.startedAt).coerceAtLeast(0)
+    val totalMs = summary?.totalDurationMs
+        ?: ((run.finishedAt ?: System.currentTimeMillis()) - run.startedAt).coerceAtLeast(0L)
+    val totalTokens = run.totalInputTokens + run.totalOutputTokens
+    val inputRatio = if (totalTokens > 0) run.totalInputTokens.toFloat() / totalTokens.toFloat() else 0f
+
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -152,18 +343,73 @@ private fun RunSummaryCard(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "$stepCount 步 · ${totalMs}ms",
+                    text = "${summary?.stepCount ?: 0} 步 · ${formatDuration(totalMs)}",
                     style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
             Text(
                 text = "规划模型：${run.plannerModel}" + (run.visionModel?.let { " | 视觉模型：$it" } ?: ""),
                 style = MaterialTheme.typography.bodySmall,
             )
-            Text(
-                text = "Token 消耗：输入 ${run.totalInputTokens} / 输出 ${run.totalOutputTokens}（总计 ${run.totalInputTokens + run.totalOutputTokens}）",
-                style = MaterialTheme.typography.bodySmall,
-            )
+
+            summary?.let { s ->
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    StatBadge("MCP 调用 ${s.mcpCallCount}")
+                    StatBadge("GUI 操屏 ${s.guiActionCount}")
+                    StatBadge("平均耗时 ${formatDuration(s.averageStepDurationMs)}")
+                    if (s.approvalCount > 0) StatBadge("审批 ${s.approvalCount}")
+                    if (s.takeoverCount > 0) StatBadge("人工接管 ${s.takeoverCount}")
+                    if (s.errorCount > 0) StatBadge("错误 ${s.errorCount}", isError = true)
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "Token 统计：输入 ${run.totalInputTokens} / 输出 ${run.totalOutputTokens}（总计 $totalTokens）",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (totalTokens > 0) {
+                    LinearProgressIndicator(
+                        progress = { inputRatio },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp)),
+                    )
+                }
+            }
+
+            cacheStats?.let { stats ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "SoM 附件缓存：${stats.fileCount} 张 · ${formatByteSize(stats.totalBytes)} / ${formatByteSize(stats.maxBytes)}（${stats.maxAgeDays}天 LRU）",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = onCleanupCache,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CleaningServices,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("清理", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+
             if (!run.errorMessage.isNullOrBlank()) {
                 Text(
                     text = "错误信息：${run.errorMessage}",
@@ -171,13 +417,74 @@ private fun RunSummaryCard(
                     color = MaterialTheme.colorScheme.error,
                 )
             }
+            Text(
+                text = "导出 JSON 自动对 API Key / Bearer / 密码 / 手机号 / 邮箱 / 绝对路径脱敏。",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
 
 @Composable
-private fun StepTraceCard(step: ExecutionStep) {
-    var expanded by remember(step.id) { mutableStateOf(true) }
+private fun StatBadge(
+    text: String,
+    isError: Boolean = false,
+) {
+    Surface(
+        color = if (isError) {
+            MaterialTheme.colorScheme.errorContainer
+        } else {
+            MaterialTheme.colorScheme.surface.copy(alpha = 0.78f)
+        },
+        contentColor = if (isError) {
+            MaterialTheme.colorScheme.onErrorContainer
+        } else {
+            MaterialTheme.colorScheme.onSurface
+        },
+        shape = RoundedCornerShape(999.dp),
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        )
+    }
+}
+
+@Composable
+private fun StepTraceCard(
+    step: ExecutionStep,
+    maxStepDurationMs: Long,
+    defaultExpanded: Boolean,
+    expandGeneration: Int,
+    onCopyText: (label: String, text: String) -> Unit,
+    onOpenScreenshot: (String) -> Unit,
+    onTouchAttachment: (String) -> Unit,
+) {
+    var expanded by remember(step.id, expandGeneration) {
+        mutableStateOf(
+            if (expandGeneration == 0) {
+                step.stepType == ExecutionStepType.FINAL_ANSWER ||
+                    step.stepType == ExecutionStepType.ERROR ||
+                    !step.screenshotPath.isNullOrBlank()
+            } else {
+                defaultExpanded
+            },
+        )
+    }
+    val isMcp = remember(step.toolName) { TraceStepClassifier.isMcpStep(step) }
+    val isGui = remember(step.toolName) { TraceStepClassifier.isGuiStep(step) }
+    val categoryBadge = when {
+        isMcp -> "MCP"
+        isGui -> "GUI"
+        step.stepType == ExecutionStepType.APPROVAL -> "审批"
+        step.stepType == ExecutionStepType.HUMAN_TAKEOVER -> "接管"
+        step.stepType == ExecutionStepType.ERROR -> "错误"
+        step.stepType == ExecutionStepType.FINAL_ANSWER -> "最终回复"
+        else -> "LLM"
+    }
+    val durationFraction = (step.durationMs.toFloat() / maxStepDurationMs.toFloat()).coerceIn(0f, 1f)
 
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(14.dp)) {
@@ -188,23 +495,59 @@ private fun StepTraceCard(step: ExecutionStep) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "#${step.stepIndex + 1} · ${step.stepType.name}" +
-                            (step.toolName?.let { " · $it" } ?: ""),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Surface(
+                            color = when {
+                                isMcp -> MaterialTheme.colorScheme.primaryContainer
+                                isGui -> MaterialTheme.colorScheme.tertiaryContainer
+                                step.stepType == ExecutionStepType.ERROR -> MaterialTheme.colorScheme.errorContainer
+                                else -> MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            shape = RoundedCornerShape(6.dp),
+                        ) {
+                            Text(
+                                text = categoryBadge,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
+                        Text(
+                            text = "#${step.stepIndex + 1} · ${step.toolName ?: step.stepType.name}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
                     Text(
                         text = buildString {
-                            append("耗时 ${step.durationMs}ms")
+                            append("耗时 ${formatDuration(step.durationMs)}")
                             if (step.inputTokens > 0 || step.outputTokens > 0) {
-                                append(" | Tokens: ${step.inputTokens} in / ${step.outputTokens} out")
+                                append(" · Tokens ${step.inputTokens} in / ${step.outputTokens} out")
+                            }
+                            if (!step.screenshotPath.isNullOrBlank()) {
+                                append(" · 含 SoM 截图")
                             }
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    if (step.durationMs > 0) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            progress = { durationFraction },
+                            modifier = Modifier
+                                .fillMaxWidth(0.75f)
+                                .height(3.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                        )
+                    }
                 }
 
                 step.safetyDecision?.let { decision ->
@@ -228,12 +571,28 @@ private fun StepTraceCard(step: ExecutionStep) {
 
                 Icon(
                     imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = null,
+                    contentDescription = if (expanded) "收起步骤" else "展开步骤",
                 )
             }
 
             if (expanded) {
                 Spacer(modifier = Modifier.height(10.dp))
+
+                if (isMcp) {
+                    val parsed = remember(step.toolName) {
+                        step.toolName?.let { ToolNamespace.parseMcpToolName(it) }
+                    }
+                    parsed?.let { (serverId, rawToolName) ->
+                        Text(
+                            text = "MCP Server：$serverId · 原始工具：$rawToolName",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
+
                 step.foregroundPackage?.takeIf { it.isNotBlank() }?.let { pkg ->
                     Text(
                         text = "前台应用：$pkg",
@@ -242,23 +601,50 @@ private fun StepTraceCard(step: ExecutionStep) {
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                 }
+
                 step.thoughtText?.takeIf { it.isNotBlank() }?.let { thought ->
-                    TraceBlock(label = "思考 / 说明", content = thought)
+                    TraceBlock(
+                        label = "思考 / 说明",
+                        content = thought,
+                        onCopy = { onCopyText("思考说明", thought) },
+                    )
                 }
+
                 step.toolArgsJson?.takeIf { it.isNotBlank() }?.let { args ->
+                    val formatted = remember(args) { formatJsonIfPossible(args) }
+                    val label = if (isMcp) "MCP 请求报文 (JSON)" else "工具入参 (JSON)"
                     Spacer(modifier = Modifier.height(6.dp))
-                    TraceBlock(label = "工具入参 (JSON)", content = args, monospace = true)
+                    TraceBlock(
+                        label = label,
+                        content = formatted,
+                        monospace = true,
+                        onCopy = { onCopyText(label, formatted) },
+                    )
                 }
+
                 step.toolResultJson?.takeIf { it.isNotBlank() }?.let { result ->
+                    val formatted = remember(result) { formatJsonIfPossible(result) }
+                    val label = if (isMcp) "MCP 响应报文" else "工具出参 / 结果"
                     Spacer(modifier = Modifier.height(6.dp))
-                    TraceBlock(label = "工具出参 / 结果", content = result, monospace = true)
+                    TraceBlock(
+                        label = label,
+                        content = formatted,
+                        monospace = true,
+                        onCopy = { onCopyText(label, formatted) },
+                    )
                 }
-                SomScreenshotPreview(screenshotPath = step.screenshotPath)
+
+                SomScreenshotPreview(
+                    screenshotPath = step.screenshotPath,
+                    onOpenFullscreen = onOpenScreenshot,
+                    onTouchAttachment = onTouchAttachment,
+                )
+
                 step.uiTreeSnapshot?.takeIf { it.isNotBlank() }?.let { tree ->
                     Spacer(modifier = Modifier.height(6.dp))
-                    CollapsibleTraceBlock(
-                        label = "UI 树快照（${tree.length} 字符）",
+                    UiTreeTraceBlock(
                         content = tree,
+                        onCopy = { onCopyText("UI 树快照", tree) },
                     )
                 }
             }
@@ -267,49 +653,230 @@ private fun StepTraceCard(step: ExecutionStep) {
 }
 
 @Composable
-private fun SomScreenshotPreview(screenshotPath: String?) {
-    val bitmap = remember(screenshotPath) {
-        screenshotPath?.takeIf { it.isNotBlank() }?.let { path ->
-            val file = File(path)
-            if (file.exists()) {
-                runCatching { BitmapFactory.decodeFile(path)?.asImageBitmap() }.getOrNull()
+private fun SomScreenshotPreview(
+    screenshotPath: String?,
+    onOpenFullscreen: (String) -> Unit,
+    onTouchAttachment: (String) -> Unit,
+) {
+    val cleanPath = screenshotPath?.takeIf { it.isNotBlank() } ?: return
+    val imageState by produceState<SomBitmapLoadState>(initialValue = SomBitmapLoadState.Loading, key1 = cleanPath) {
+        value = withContext(Dispatchers.IO) {
+            val file = File(cleanPath)
+            if (!file.exists()) {
+                SomBitmapLoadState.Missing
             } else {
-                null
+                val bmp = runCatching { BitmapFactory.decodeFile(cleanPath)?.asImageBitmap() }.getOrNull()
+                if (bmp != null) {
+                    onTouchAttachment(cleanPath)
+                    SomBitmapLoadState.Loaded(bmp)
+                } else {
+                    SomBitmapLoadState.Missing
+                }
             }
         }
     }
-    if (bitmap != null) {
-        Spacer(modifier = Modifier.height(6.dp))
-        Column(modifier = Modifier.fillMaxWidth()) {
+
+    Spacer(modifier = Modifier.height(8.dp))
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
             Text(
-                text = "SoM 标注截图",
+                text = "SoM 标注截图预览",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Medium,
             )
-            Spacer(modifier = Modifier.height(4.dp))
-            Image(
-                bitmap = bitmap,
-                contentDescription = "SoM 标注截图预览",
-                contentScale = ContentScale.Fit,
+            if (imageState is SomBitmapLoadState.Loaded) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.clickable { onOpenFullscreen(cleanPath) },
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ZoomIn,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(3.dp))
+                    Text(
+                        text = "点击全屏缩放",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(4.dp))
+        when (val state = imageState) {
+            SomBitmapLoadState.Loading -> {
+                Text(
+                    text = "正在加载 SoM 截图...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            SomBitmapLoadState.Missing -> {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ImageNotSupported,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "本地 SoM 截图附件已由 LRU 策略自动清理或不存在（${File(cleanPath).name}）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            is SomBitmapLoadState.Loaded -> {
+                Image(
+                    bitmap = state.bitmap,
+                    contentDescription = "SoM 标注截图预览",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
+                        .clickable { onOpenFullscreen(cleanPath) },
+                )
+            }
+        }
+    }
+}
+
+private sealed interface SomBitmapLoadState {
+    data object Loading : SomBitmapLoadState
+    data object Missing : SomBitmapLoadState
+    data class Loaded(val bitmap: ImageBitmap) : SomBitmapLoadState
+}
+
+@Composable
+private fun FullscreenSomImageDialog(
+    screenshotPath: String,
+    onDismiss: () -> Unit,
+) {
+    val bitmap by produceState<ImageBitmap?>(initialValue = null, key1 = screenshotPath) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeFile(screenshotPath)?.asImageBitmap() }.getOrNull()
+        }
+    }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.94f)),
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap!!,
+                    contentDescription = "SoM 全屏截图",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val newScale = (scale * zoom).coerceIn(1f, 4f)
+                                scale = newScale
+                                offset = if (newScale > 1f) {
+                                    offset + pan
+                                } else {
+                                    Offset.Zero
+                                }
+                            }
+                        }
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = offset.x,
+                            translationY = offset.y,
+                        ),
+                )
+            } else {
+                Text(
+                    text = "截图无法加载",
+                    color = Color.White,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            }
+
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 420.dp)
-                    .background(
-                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                        RoundedCornerShape(8.dp),
-                    ),
-            )
+                    .align(Alignment.TopCenter)
+                    .background(Color.Black.copy(alpha = 0.55f))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "双指缩放查看标注编号（${String.format(Locale.US, "%.1fx", scale)}）",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Row {
+                    if (scale > 1.05f) {
+                        TextButton(
+                            onClick = {
+                                scale = 1f
+                                offset = Offset.Zero
+                            },
+                        ) {
+                            Text("重置", color = Color.White)
+                        }
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = Color.White)
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun CollapsibleTraceBlock(
-    label: String,
+private fun UiTreeTraceBlock(
     content: String,
+    onCopy: () -> Unit,
 ) {
-    var expanded by remember(label, content) { mutableStateOf(false) }
+    var expanded by remember(content) { mutableStateOf(false) }
+    var keyword by remember(content) { mutableStateOf("") }
+    val totalLines = remember(content) { content.lineSequence().count() }
+    val displayedText = remember(content, keyword) {
+        val q = keyword.trim()
+        if (q.isEmpty()) {
+            content
+        } else {
+            content.lineSequence()
+                .filter { it.contains(q, ignoreCase = true) }
+                .joinToString("\n")
+                .ifBlank { "（无包含 \"$q\" 的节点行）" }
+        }
+    }
+
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
@@ -319,12 +886,19 @@ private fun CollapsibleTraceBlock(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                text = label,
+                text = "UI 树快照（$totalLines 行 · ${content.length} 字符）",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier.weight(1f),
             )
+            IconButton(onClick = onCopy, modifier = Modifier.size(26.dp)) {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = "复制 UI 树",
+                    modifier = Modifier.size(15.dp),
+                )
+            }
             Icon(
                 imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                 contentDescription = if (expanded) "收起 UI 树快照" else "展开 UI 树快照",
@@ -333,8 +907,17 @@ private fun CollapsibleTraceBlock(
         }
         if (expanded) {
             Spacer(modifier = Modifier.height(4.dp))
+            OutlinedTextField(
+                value = keyword,
+                onValueChange = { keyword = it },
+                placeholder = { Text("按节点编号/文本过滤 UI 树...", style = MaterialTheme.typography.labelSmall) },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = content,
+                text = displayedText,
                 fontFamily = FontFamily.Monospace,
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier
@@ -354,15 +937,29 @@ private fun TraceBlock(
     label: String,
     content: String,
     monospace: Boolean = false,
+    onCopy: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
-            fontWeight = FontWeight.Medium,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(onClick = onCopy, modifier = Modifier.size(26.dp)) {
+                Icon(
+                    imageVector = Icons.Default.ContentCopy,
+                    contentDescription = "复制 $label",
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(2.dp))
         Text(
             text = content,
             fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
@@ -376,4 +973,29 @@ private fun TraceBlock(
                 .padding(8.dp),
         )
     }
+}
+
+private fun formatJsonIfPossible(raw: String): String {
+    val trimmed = raw.trim()
+    if (!(trimmed.startsWith("{") || trimmed.startsWith("["))) return raw
+    return runCatching {
+        val element = PrettyFormatterJson.parseToJsonElement(trimmed)
+        PrettyFormatterJson.encodeToString(JsonElement.serializer(), element)
+    }.getOrDefault(raw)
+}
+
+private fun formatDuration(ms: Long): String = when {
+    ms < 1000L -> "${ms}ms"
+    ms < 60_000L -> String.format(Locale.US, "%.2fs", ms / 1000.0)
+    else -> {
+        val minutes = ms / 60_000L
+        val seconds = (ms % 60_000L) / 1000L
+        "${minutes}m${seconds}s"
+    }
+}
+
+internal fun formatByteSize(bytes: Long): String = when {
+    bytes < 1024L -> "${bytes}B"
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.1fKB", bytes / 1024.0)
+    else -> String.format(Locale.US, "%.1fMB", bytes / (1024.0 * 1024.0))
 }

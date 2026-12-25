@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.TouchApp
@@ -31,6 +32,8 @@ import com.mobileagent.app.ui.chat.ChatScreen
 import com.mobileagent.app.ui.chat.ChatViewModel
 import com.mobileagent.app.ui.mcp.McpScreen
 import com.mobileagent.app.ui.mcp.McpViewModel
+import com.mobileagent.app.ui.memory.MemoryScreen
+import com.mobileagent.app.ui.memory.MemoryViewModel
 import com.mobileagent.app.ui.models.ModelsScreen
 import com.mobileagent.app.ui.models.ModelsViewModel
 import com.mobileagent.app.ui.theme.MobileAgentTheme
@@ -58,6 +61,7 @@ private enum class TopDestination(
 ) {
     CHAT("chat", "对话", Icons.Default.ChatBubble),
     MCP("mcp", "MCP", Icons.Default.Extension),
+    MEMORY("memory", "记忆", Icons.Default.Bookmarks),
     MODELS("models", "模型", Icons.Default.Tune),
     AUTOMATION("automation", "操屏", Icons.Default.TouchApp),
 }
@@ -72,6 +76,7 @@ private fun MobileAgentAppRoot() {
     val chatViewModel: ChatViewModel = koinViewModel()
     val modelsViewModel: ModelsViewModel = koinViewModel()
     val mcpViewModel: McpViewModel = koinViewModel()
+    val memoryViewModel: MemoryViewModel = koinViewModel()
     val automationViewModel: AutomationViewModel = koinViewModel()
 
     Scaffold(
@@ -118,6 +123,9 @@ private fun MobileAgentAppRoot() {
             }
             composable(TopDestination.MCP.route) {
                 McpScreen(viewModel = mcpViewModel)
+            }
+            composable(TopDestination.MEMORY.route) {
+                MemoryScreen(viewModel = memoryViewModel)
             }
             composable(TopDestination.MODELS.route) {
                 ModelsScreen(viewModel = modelsViewModel)

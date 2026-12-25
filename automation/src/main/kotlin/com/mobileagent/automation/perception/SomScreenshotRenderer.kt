@@ -10,6 +10,7 @@ import android.graphics.Typeface
 import android.util.Base64
 import com.mobileagent.core.model.CompactUiNode
 import com.mobileagent.core.model.SomCoordinateMapper
+import com.mobileagent.core.model.TraceAttachmentCacheManager
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -33,6 +34,7 @@ class SomScreenshotRenderer(
     private val maxLongEdgePx: Int = DEFAULT_MAX_LONG_EDGE_PX,
     private val jpegQuality: Int = DEFAULT_JPEG_QUALITY,
     private val maxCacheBytes: Long = MAX_TRACE_CACHE_BYTES,
+    private val maxCacheAgeMs: Long = TraceAttachmentCacheManager.DEFAULT_MAX_AGE_MS,
 ) {
     fun render(
         screenshot: Bitmap,
@@ -193,7 +195,13 @@ class SomScreenshotRenderer(
             val step = stepIndex?.coerceAtLeast(0) ?: 0
             val file = File(traceCacheDir, "som_${safeRunId}_${step}_${timestampMs}.jpg")
             FileOutputStream(file).use { out -> out.write(bytes) }
-            evictOldestFiles(traceCacheDir, keepFile = file)
+            val cacheManager = TraceAttachmentCacheManager(
+                cacheDir = traceCacheDir,
+                maxBytes = maxCacheBytes,
+                maxAgeMs = maxCacheAgeMs,
+            )
+            cacheManager.touch(file)
+            cacheManager.cleanup(keepFile = file)
             file.absolutePath
         } catch (t: Throwable) {
             null
@@ -204,24 +212,6 @@ class SomScreenshotRenderer(
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
         return trimmed.replace(UNSAFE_FILE_CHARS, "_").take(MAX_RUN_ID_LENGTH).takeIf { it.isNotEmpty() }
-    }
-
-    /**
-     * Simple LRU-style eviction: deletes the least recently modified files in the trace cache
-     * directory until its total size is at most [maxCacheBytes]. The just-written file is kept.
-     */
-    private fun evictOldestFiles(dir: File, keepFile: File) {
-        val files = dir.listFiles { file -> file.isFile }
-            ?.sortedWith(compareBy<File> { it.lastModified() }.thenBy { it.name })
-            ?: return
-        var totalBytes = files.sumOf { it.length() }
-        if (totalBytes <= maxCacheBytes) return
-        for (file in files) {
-            if (totalBytes <= maxCacheBytes) break
-            if (file == keepFile) continue
-            val length = file.length()
-            if (file.delete()) totalBytes -= length
-        }
     }
 
     companion object {

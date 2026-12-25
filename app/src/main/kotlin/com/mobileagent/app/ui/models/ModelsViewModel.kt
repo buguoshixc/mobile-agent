@@ -3,10 +3,12 @@ package com.mobileagent.app.ui.models
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mobileagent.core.data.repository.ModelProfileRepository
+import com.mobileagent.core.data.repository.VoiceSettingsRepository
 import com.mobileagent.core.llm.LlmGateway
 import com.mobileagent.core.model.ConnectionTestResult
 import com.mobileagent.core.model.ModelProfile
 import com.mobileagent.core.model.ProviderType
+import com.mobileagent.core.model.VoiceSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -25,10 +27,13 @@ data class ModelsUiState(
 class ModelsViewModel(
     private val repository: ModelProfileRepository,
     private val llmGateway: LlmGateway,
+    private val voiceSettingsRepository: VoiceSettingsRepository,
 ) : ViewModel() {
 
     val profiles: StateFlow<List<ModelProfile>> = repository.observeProfiles()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val voiceSettings: StateFlow<VoiceSettings> = voiceSettingsRepository.settings
 
     private val _uiState = MutableStateFlow(ModelsUiState())
     val uiState: StateFlow<ModelsUiState> = _uiState.asStateFlow()
@@ -72,6 +77,17 @@ class ModelsViewModel(
         val key = repository.getApiKey(profileId)
         val headers = repository.getCustomHeaders(profileId)
         return key to headers
+    }
+
+    suspend fun loadVoiceApiKey(): String = voiceSettingsRepository.getApiKey()
+
+    fun saveVoiceSettings(settings: VoiceSettings, apiKey: String?) {
+        viewModelScope.launch {
+            voiceSettingsRepository.saveSettings(settings, apiKey = apiKey)
+            _uiState.update {
+                it.copy(message = "已保存语音识别设置：${settings.engineType.displayName()}")
+            }
+        }
     }
 
     fun setDefaultPlanner(profileId: String) {

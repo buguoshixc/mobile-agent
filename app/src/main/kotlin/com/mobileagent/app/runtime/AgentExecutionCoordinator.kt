@@ -14,6 +14,7 @@ import com.mobileagent.core.agent.device.DeviceToolFactory
 import com.mobileagent.core.data.repository.ChatRepository
 import com.mobileagent.core.data.repository.MemoryRepository
 import com.mobileagent.core.data.repository.ModelProfileRepository
+import com.mobileagent.core.data.repository.OverlayPreferencesRepository
 import com.mobileagent.core.model.AgentState
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ChatMessage
@@ -70,6 +71,7 @@ class AgentExecutionCoordinator(
     private val pauseController: RunPauseController,
     private val toolRegistry: ToolRegistry,
     private val deviceGateway: DeviceAutomationGateway,
+    private val overlayPreferencesRepository: OverlayPreferencesRepository,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -102,10 +104,12 @@ class AgentExecutionCoordinator(
     fun startRun(
         sessionId: String?,
         rawText: String,
+        activeMcpServerIds: Set<String>? = null,
         onSessionResolved: (String) -> Unit = {},
     ) {
         val text = rawText.trim()
         if (text.isEmpty() || _runtimeState.value.isRunning) return
+        overlayPreferencesRepository.recordRecentCommand(text)
 
         // Reserve the running state synchronously so rapid taps cannot start duplicate runs while
         // routing config / session resolution is still suspended.
@@ -179,8 +183,8 @@ class AgentExecutionCoordinator(
 
                 pauseController.reset()
                 registerDeviceTools()
-                val warnings = mcpRuntimeManager.syncAllEnabledServers()
-                val toolCount = toolRegistry.size()
+                val warnings = mcpRuntimeManager.syncAllEnabledServers(activeMcpServerIds)
+                val toolCount = toolRegistry.listDefinitions(activeMcpServerIds).size
                 _runtimeState.update {
                     it.copy(
                         mcpWarnings = warnings,
@@ -214,7 +218,12 @@ class AgentExecutionCoordinator(
                     userMessage = LlmMessage.user(text),
                     routing = routing,
                     approvalHandler = approvalHandler,
-                    config = AgentRunConfig(maxSteps = 25, memories = memories),
+                    config = AgentRunConfig(
+                        maxSteps = 25,
+                        activeMcpServerIds = activeMcpServerIds,
+                        memories = memories,
+                        initialForegroundPackage = deviceGateway.getLatestScreenState()?.foregroundApp?.packageName,
+                    ),
                     onCancelled = { cancelled ->
                         cancelledRun = cancelled
                         chatRepository.upsertRun(cancelled)
@@ -391,7 +400,7 @@ class AgentExecutionCoordinator(
                                 state
                             }
                         }
-                        AgentForegroundService.stop(appContext)
+                        AgentForegroundService.onRunFinished(appContext)
                     }
                 }
             }
@@ -424,7 +433,7 @@ class AgentExecutionCoordinator(
                 pendingTakeover = null,
             )
         }
-        AgentForegroundService.stop(appContext)
+        AgentForegroundService.onRunFinished(appContext)
     }
 
     fun respondApproval(approved: Boolean, reason: String? = null) {

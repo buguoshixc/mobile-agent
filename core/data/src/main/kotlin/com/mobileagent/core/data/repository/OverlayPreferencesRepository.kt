@@ -1,0 +1,88 @@
+package com.mobileagent.core.data.repository
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
+
+class OverlayPreferencesRepository(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+    private val stringListSerializer = ListSerializer(String.serializer())
+
+    private val _floatingBallEnabled = MutableStateFlow(prefs.getBoolean(KEY_FLOATING_BALL_ENABLED, false))
+    val floatingBallEnabled: StateFlow<Boolean> = _floatingBallEnabled.asStateFlow()
+
+    private val _recentCommands = MutableStateFlow(loadRecentCommands())
+    val recentCommands: StateFlow<List<String>> = _recentCommands.asStateFlow()
+
+    private val _selectedMcpServerIds = MutableStateFlow(loadSelectedMcpServerIds())
+    val selectedMcpServerIds: StateFlow<Set<String>?> = _selectedMcpServerIds.asStateFlow()
+
+    @Synchronized
+    fun setFloatingBallEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FLOATING_BALL_ENABLED, enabled).apply()
+        _floatingBallEnabled.value = enabled
+    }
+
+    @Synchronized
+    fun recordRecentCommand(command: String) {
+        val trimmed = command.trim()
+        if (trimmed.isEmpty()) return
+        val updated = (listOf(trimmed) + _recentCommands.value.filterNot { it == trimmed })
+            .take(MAX_RECENT_COMMANDS)
+        prefs.edit()
+            .putString(KEY_RECENT_COMMANDS, json.encodeToString(stringListSerializer, updated))
+            .apply()
+        _recentCommands.value = updated
+    }
+
+    @Synchronized
+    fun setSelectedMcpServerIds(serverIds: Set<String>?) {
+        val editor = prefs.edit().putBoolean(KEY_HAS_CUSTOM_MCP_SELECTION, serverIds != null)
+        if (serverIds != null) {
+            editor.putString(
+                KEY_SELECTED_MCP_SERVER_IDS,
+                json.encodeToString(stringListSerializer, serverIds.toList()),
+            )
+        } else {
+            editor.remove(KEY_SELECTED_MCP_SERVER_IDS)
+        }
+        editor.apply()
+        _selectedMcpServerIds.value = serverIds
+    }
+
+    private fun loadRecentCommands(): List<String> {
+        val raw = prefs.getString(KEY_RECENT_COMMANDS, null) ?: return emptyList()
+        return runCatching {
+            json.decodeFromString(stringListSerializer, raw)
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(MAX_RECENT_COMMANDS)
+        }.getOrDefault(emptyList())
+    }
+
+    private fun loadSelectedMcpServerIds(): Set<String>? {
+        if (!prefs.getBoolean(KEY_HAS_CUSTOM_MCP_SELECTION, false)) return null
+        val raw = prefs.getString(KEY_SELECTED_MCP_SERVER_IDS, null) ?: return emptySet()
+        return runCatching {
+            json.decodeFromString(stringListSerializer, raw).toSet()
+        }.getOrDefault(emptySet())
+    }
+
+    private companion object {
+        const val PREFS_NAME = "mobile_agent_overlay_prefs"
+        const val KEY_FLOATING_BALL_ENABLED = "floatingBallEnabled"
+        const val KEY_RECENT_COMMANDS = "recentCommands"
+        const val KEY_SELECTED_MCP_SERVER_IDS = "selectedMcpServerIds"
+        const val KEY_HAS_CUSTOM_MCP_SELECTION = "hasCustomMcpSelection"
+        const val MAX_RECENT_COMMANDS = 6
+    }
+}

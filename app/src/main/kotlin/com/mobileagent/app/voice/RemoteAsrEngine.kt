@@ -1,0 +1,244 @@
+package com.mobileagent.app.voice
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import com.mobileagent.core.data.repository.ModelProfileRepository
+import com.mobileagent.core.data.repository.VoiceSettingsRepository
+import com.mobileagent.core.llm.RemoteAsrClient
+import com.mobileagent.core.llm.RemoteAsrRequest
+import com.mobileagent.core.llm.WavAudioEncoder
+import com.mobileagent.core.model.VoiceEngineType
+import com.mobileagent.core.model.VoiceInputEngine
+import com.mobileagent.core.model.VoiceSettings
+import com.mobileagent.core.model.VoiceState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+class RemoteAsrEngine(
+    context: Context,
+    private val remoteAsrClient: RemoteAsrClient,
+    private val voiceSettingsRepository: VoiceSettingsRepository,
+    private val modelProfileRepository: ModelProfileRepository,
+) : VoiceInputEngine {
+
+    @Suppress("unused")
+    private val appContext = context.applicationContext
+
+    private val activeSession = AtomicReference<RecordingSession?>(null)
+
+    @SuppressLint("MissingPermission")
+    override fun startListening(): Flow<VoiceState> = channelFlow {
+        val session = RecordingSession()
+        activeSession.set(session)
+        try {
+            send(VoiceState.Preparing)
+            val settings = voiceSettingsRepository.getSettings()
+            if (settings.engineType == VoiceEngineType.SYSTEM_SPEECH_RECOGNIZER) {
+                send(VoiceState.Error("当前语音识别引擎为系统语音识别，请在「模型」页切换为远程 ASR 引擎后再试"))
+                return@channelFlow
+            }
+
+            val remoteConfig = resolveRemoteConfig(settings)
+            if (remoteConfig.apiKey.isBlank()) {
+                send(
+                    VoiceState.Error(
+                        "请先在「模型」页的语音识别设置中配置远程 ASR API Key（或选择复用已有模型配置）。",
+                    ),
+                )
+                return@channelFlow
+            }
+
+            val pcmBytes = withContext(Dispatchers.IO) {
+                recordPcm(session)
+            }
+            if (session.cancelled.get()) {
+                return@channelFlow
+            }
+            if (pcmBytes == null) {
+                return@channelFlow
+            }
+            if (pcmBytes.size < MIN_PCM_BYTES) {
+                send(VoiceState.Error("录音时间过短，请按住说话并重试"))
+                return@channelFlow
+            }
+
+            val wavBytes = WavAudioEncoder.encodePcm16ToWav(pcmBytes)
+            send(VoiceState.Transcribing)
+            val result = remoteAsrClient.transcribe(
+                RemoteAsrRequest(
+                    audioBytes = wavBytes,
+                    mimeType = "audio/wav",
+                    fileName = "voice_input.wav",
+                    engineType = settings.engineType,
+                    baseUrl = remoteConfig.baseUrl,
+                    modelId = remoteConfig.modelId,
+                    apiKey = remoteConfig.apiKey,
+                    languageTag = settings.languageTag,
+                    prompt = settings.remotePrompt,
+                ),
+            )
+            if (session.cancelled.get()) {
+                return@channelFlow
+            }
+            result.fold(
+                onSuccess = { text ->
+                    val trimmed = text.trim()
+                    if (trimmed.isEmpty()) {
+                        send(VoiceState.Error("未识别到有效语音内容，请重试"))
+                    } else {
+                        send(VoiceState.Final(trimmed))
+                    }
+                },
+                onFailure = { error ->
+                    if (error is CancellationException) throw error
+                    val detail = error.message?.takeIf { it.isNotBlank() } ?: "请检查网络与 API 配置"
+                    send(VoiceState.Error("语音转写失败：$detail"))
+                },
+            )
+        } finally {
+            activeSession.compareAndSet(session, null)
+        }
+    }
+
+    override suspend fun stopListening() {
+        activeSession.get()?.isRecording?.set(false)
+    }
+
+    override fun cancel() {
+        activeSession.get()?.let { session ->
+            session.cancelled.set(true)
+            session.isRecording.set(false)
+        }
+    }
+
+    private suspend fun resolveRemoteConfig(settings: VoiceSettings): ResolvedRemoteConfig {
+        val defaultBaseUrl = settings.engineType.defaultBaseUrl()
+        val defaultModelId = settings.engineType.defaultModelId()
+        val configuredBaseUrl = settings.remoteBaseUrl.trim()
+        val configuredModelId = settings.remoteModelId.trim()
+        var baseUrl = configuredBaseUrl.ifBlank { defaultBaseUrl }
+        var apiKey = voiceSettingsRepository.getApiKey()
+
+        val reuseProfileId = settings.reuseProfileId
+        if (reuseProfileId != null) {
+            val profile = modelProfileRepository.getAllProfiles().firstOrNull { it.id == reuseProfileId }
+            if (profile != null) {
+                val profileApiKey = modelProfileRepository.getApiKey(profile.id)
+                if (profileApiKey.isNotBlank()) {
+                    if (configuredBaseUrl.isBlank() || configuredBaseUrl == defaultBaseUrl) {
+                        baseUrl = profile.baseUrl.trim().ifBlank { baseUrl }
+                    }
+                    if (apiKey.isBlank()) {
+                        apiKey = profileApiKey
+                    }
+                }
+            }
+        }
+        return ResolvedRemoteConfig(
+            baseUrl = baseUrl,
+            modelId = configuredModelId.ifBlank { defaultModelId },
+            apiKey = apiKey,
+        )
+    }
+
+    private suspend fun kotlinx.coroutines.channels.ProducerScope<VoiceState>.recordPcm(
+        session: RecordingSession,
+    ): ByteArray? {
+        val output = ByteArrayOutputStream()
+        var audioRecord: AudioRecord? = null
+        try {
+            if (session.cancelled.get()) return null
+            val minBufferSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, CHANNEL_CONFIG, AUDIO_ENCODING)
+            if (minBufferSize <= 0) {
+                send(VoiceState.Error("当前设备无法初始化录音，请检查麦克风后重试"))
+                return null
+            }
+            val bufferSize = maxOf(minBufferSize, CHUNK_BYTES * 2)
+            val record = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                SAMPLE_RATE,
+                CHANNEL_CONFIG,
+                AUDIO_ENCODING,
+                bufferSize,
+            )
+            audioRecord = record
+            if (record.state != AudioRecord.STATE_INITIALIZED) {
+                send(VoiceState.Error("无法启动麦克风录音，请检查麦克风是否被占用后重试"))
+                return null
+            }
+
+            val buffer = ByteArray(CHUNK_BYTES)
+            var totalBytes = 0
+            record.startRecording()
+            while (session.isRecording.get() && !session.cancelled.get() && totalBytes < MAX_PCM_BYTES) {
+                val remaining = MAX_PCM_BYTES - totalBytes
+                val read = record.read(buffer, 0, minOf(buffer.size, remaining))
+                if (read > 0) {
+                    output.write(buffer, 0, read)
+                    totalBytes += read
+                    val amplitude = WavAudioEncoder.calculateNormalizedAmplitude(buffer, read)
+                    send(VoiceState.Recording(amplitude))
+                } else if (read < 0) {
+                    break
+                }
+            }
+            if (session.cancelled.get()) return null
+            return output.toByteArray()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (se: SecurityException) {
+            send(
+                VoiceState.Error(
+                    "需要麦克风权限才能使用语音输入，请授权后重试",
+                    requiresPermission = true,
+                ),
+            )
+            return null
+        } catch (t: Throwable) {
+            send(VoiceState.Error("录音失败：${t.message ?: "未知错误"}"))
+            return null
+        } finally {
+            val record = audioRecord
+            if (record != null) {
+                runCatching {
+                    if (record.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        record.stop()
+                    }
+                }
+                runCatching { record.release() }
+            }
+            session.isRecording.set(false)
+        }
+    }
+
+    private data class ResolvedRemoteConfig(
+        val baseUrl: String,
+        val modelId: String,
+        val apiKey: String,
+    )
+
+    private class RecordingSession {
+        val isRecording = AtomicBoolean(true)
+        val cancelled = AtomicBoolean(false)
+    }
+
+    private companion object {
+        const val SAMPLE_RATE = 16_000
+        const val CHANNEL_CONFIG = AudioFormat.CHANNEL_IN_MONO
+        const val AUDIO_ENCODING = AudioFormat.ENCODING_PCM_16BIT
+        const val BYTES_PER_SAMPLE = 2
+        const val MAX_RECORDING_SECONDS = 60
+        const val MAX_PCM_BYTES = SAMPLE_RATE * BYTES_PER_SAMPLE * MAX_RECORDING_SECONDS
+        const val MIN_PCM_BYTES = 3_200
+        const val CHUNK_BYTES = 3_200
+    }
+}

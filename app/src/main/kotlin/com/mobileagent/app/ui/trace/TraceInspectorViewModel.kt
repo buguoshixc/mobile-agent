@@ -1,28 +1,71 @@
 package com.mobileagent.app.ui.trace
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mobileagent.core.data.repository.ChatRepository
 import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
+import com.mobileagent.core.model.ExecutionStepType
+import com.mobileagent.core.model.SafetyDecision
+import com.mobileagent.core.model.ToolNamespace
+import com.mobileagent.core.model.TraceAttachmentCacheManager
+import com.mobileagent.core.model.TraceCacheCleanupReport
+import com.mobileagent.core.model.TraceCacheStats
+import com.mobileagent.core.model.TraceExportSummary
+import com.mobileagent.core.model.TraceSanitizer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 
-@Serializable
-private data class ExportedTrace(
-    val run: ExecutionRun,
-    val steps: List<ExecutionStep>,
-)
+enum class TraceStepFilter(val label: String) {
+    ALL("全部"),
+    LLM("LLM"),
+    MCP("MCP 报文"),
+    GUI("GUI 操屏"),
+    SAFETY("审批/接管"),
+    ERROR("错误"),
+}
+
+object TraceStepClassifier {
+    fun matches(step: ExecutionStep, filter: TraceStepFilter): Boolean = when (filter) {
+        TraceStepFilter.ALL -> true
+        TraceStepFilter.LLM -> step.stepType == ExecutionStepType.PLANNING ||
+            step.stepType == ExecutionStepType.LLM_RESPONSE ||
+            step.stepType == ExecutionStepType.FINAL_ANSWER
+
+        TraceStepFilter.MCP -> step.toolName?.startsWith(ToolNamespace.MCP_PREFIX) == true
+        TraceStepFilter.GUI -> step.toolName?.startsWith(ToolNamespace.DEVICE_PREFIX) == true
+        TraceStepFilter.SAFETY -> step.stepType == ExecutionStepType.APPROVAL ||
+            step.stepType == ExecutionStepType.HUMAN_TAKEOVER ||
+            step.stepType == ExecutionStepType.SAFETY_CHECK ||
+            step.safetyDecision == SafetyDecision.CONFIRM_REQUIRED ||
+            step.safetyDecision == SafetyDecision.APPROVED ||
+            step.safetyDecision == SafetyDecision.DENIED ||
+            step.safetyDecision == SafetyDecision.HUMAN_TAKEOVER
+
+        TraceStepFilter.ERROR -> step.stepType == ExecutionStepType.ERROR
+    }
+
+    fun isMcpStep(step: ExecutionStep): Boolean =
+        step.toolName?.startsWith(ToolNamespace.MCP_PREFIX) == true
+
+    fun isGuiStep(step: ExecutionStep): Boolean =
+        step.toolName?.startsWith(ToolNamespace.DEVICE_PREFIX) == true
+}
 
 class TraceInspectorViewModel(
     val runId: String,
     chatRepository: ChatRepository,
+    private val cacheManager: TraceAttachmentCacheManager? = null,
 ) : ViewModel() {
-
-    private val prettyJson = Json { prettyPrint = true; encodeDefaults = true }
 
     val run: StateFlow<ExecutionRun?> = chatRepository.observeRun(runId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
@@ -30,11 +73,84 @@ class TraceInspectorViewModel(
     val steps: StateFlow<List<ExecutionStep>> = chatRepository.observeSteps(runId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    private val _selectedFilter = MutableStateFlow(TraceStepFilter.ALL)
+    val selectedFilter: StateFlow<TraceStepFilter> = _selectedFilter.asStateFlow()
+
+    private val _expandGeneration = MutableStateFlow(0)
+    val expandGeneration: StateFlow<Int> = _expandGeneration.asStateFlow()
+
+    private val _defaultExpanded = MutableStateFlow(false)
+    val defaultExpanded: StateFlow<Boolean> = _defaultExpanded.asStateFlow()
+
+    private val _cacheStats = MutableStateFlow<TraceCacheStats?>(null)
+    val cacheStats: StateFlow<TraceCacheStats?> = _cacheStats.asStateFlow()
+
+    val summary: StateFlow<TraceExportSummary?> = combine(run, steps) { currentRun, currentSteps ->
+        currentRun?.let { TraceSanitizer.buildSummary(it, currentSteps) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    val filteredSteps: StateFlow<List<ExecutionStep>> = combine(steps, selectedFilter) { list, filter ->
+        list.filter { TraceStepClassifier.matches(it, filter) }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    init {
+        refreshCacheStats()
+    }
+
+    fun setFilter(filter: TraceStepFilter) {
+        _selectedFilter.value = filter
+    }
+
+    fun toggleAllExpanded() {
+        _defaultExpanded.value = !_defaultExpanded.value
+        _expandGeneration.value += 1
+    }
+
+    fun refreshCacheStats() {
+        val manager = cacheManager ?: return
+        viewModelScope.launch {
+            val stats = withContext(Dispatchers.IO) { manager.getStats() }
+            _cacheStats.value = stats
+        }
+    }
+
+    fun touchAttachment(path: String) {
+        val manager = cacheManager ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { manager.touch(File(path)) }
+        }
+    }
+
+    suspend fun runCacheCleanup(): TraceCacheCleanupReport? {
+        val manager = cacheManager ?: return null
+        return withContext(Dispatchers.IO) {
+            val report = manager.cleanup()
+            _cacheStats.value = manager.getStats()
+            report
+        }
+    }
+
     fun buildExportJson(): String? {
         val currentRun = run.value ?: return null
-        return prettyJson.encodeToString(
-            ExportedTrace.serializer(),
-            ExportedTrace(run = currentRun, steps = steps.value),
+        return TraceSanitizer.exportPrettyJson(
+            run = currentRun,
+            steps = steps.value,
         )
+    }
+
+    fun suggestedExportFileName(): String {
+        val shortId = runId.replace(Regex("[^A-Za-z0-9_-]"), "").take(8).ifBlank { "trace" }
+        return "mobile_agent_trace_${shortId}_sanitized.json"
+    }
+
+    suspend fun writeSanitizedExportFile(context: Context): Result<File> = withContext(Dispatchers.IO) {
+        val jsonText = buildExportJson()
+            ?: return@withContext Result.failure(IllegalStateException("当前轨迹尚未加载完成"))
+        runCatching {
+            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val file = File(exportDir, suggestedExportFileName())
+            file.writeText(jsonText, Charsets.UTF_8)
+            file
+        }
     }
 }

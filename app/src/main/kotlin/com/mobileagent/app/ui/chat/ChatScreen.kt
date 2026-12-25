@@ -1,6 +1,16 @@
 package com.mobileagent.app.ui.chat
 
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -25,7 +36,9 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Forum
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Timeline
@@ -40,10 +53,12 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -56,19 +71,26 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobileagent.app.service.AgentForegroundService
+import com.mobileagent.app.voice.VoicePermissionBridge
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ChatMessage
 import com.mobileagent.core.model.MessageRole
 import com.mobileagent.core.model.TakeoverRequest
 import com.mobileagent.core.model.TakeoverTriggerType
+import com.mobileagent.core.model.VoiceState
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 
@@ -89,9 +111,54 @@ fun ChatScreen(
     val profiles by viewModel.modelProfiles.collectAsStateWithLifecycle()
     val pendingApproval by viewModel.pendingApproval.collectAsStateWithLifecycle()
     val pendingTakeover by viewModel.pendingTakeover.collectAsStateWithLifecycle()
+    val enabledMcpServers by viewModel.enabledMcpServers.collectAsStateWithLifecycle()
+    val selectedMcpServerIds by viewModel.selectedMcpServerIds.collectAsStateWithLifecycle()
+    val floatingBallEnabled by viewModel.floatingBallEnabled.collectAsStateWithLifecycle()
+    val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
 
     var inputText by remember { mutableStateOf("") }
     var showSessionMenu by remember { mutableStateOf(false) }
+    var overlayPermissionMessage by remember { mutableStateOf<String?>(null) }
+    var voiceReadyHint by remember { mutableStateOf<String?>(null) }
+    var micPressed by remember { mutableStateOf(false) }
+
+    val voicePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            viewModel.clearVoiceState()
+            voiceReadyHint = "麦克风权限已授予，按住麦克风按钮开始说话"
+        } else {
+            voiceReadyHint = "未授予麦克风权限，无法使用语音输入"
+        }
+    }
+
+    val openOverlaySettings: () -> Unit = {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:${context.packageName}"),
+        )
+        runCatching { context.startActivity(intent) }.onFailure {
+            runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)) }
+        }
+    }
+
+    LaunchedEffect(voiceState) {
+        val state = voiceState
+        if (state is VoiceState.Final) {
+            val recognized = state.text.trim()
+            if (recognized.isNotEmpty()) {
+                inputText = if (inputText.isBlank()) {
+                    recognized
+                } else {
+                    inputText.trimEnd() + " " + recognized
+                }
+            }
+            voiceReadyHint = null
+            viewModel.clearVoiceState()
+        }
+    }
 
     val activeSession = sessions.firstOrNull { it.id == activeSessionId }
     val plannerProfile = profiles.firstOrNull { it.isDefaultPlanner } ?: profiles.firstOrNull()
@@ -125,6 +192,33 @@ fun ChatScreen(
                 }
             },
             actions = {
+                IconButton(
+                    onClick = {
+                        if (floatingBallEnabled) {
+                            AgentForegroundService.disableFloatingBall(context)
+                            overlayPermissionMessage = null
+                        } else if (Settings.canDrawOverlays(context)) {
+                            AgentForegroundService.enableFloatingBall(context)
+                            overlayPermissionMessage = null
+                        } else {
+                            overlayPermissionMessage = "开启悬浮球需要「显示在其他应用上层」权限，请先在系统设置中授权"
+                            openOverlaySettings()
+                        }
+                    },
+                    colors = if (floatingBallEnabled) {
+                        IconButtonDefaults.iconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        )
+                    } else {
+                        IconButtonDefaults.iconButtonColors()
+                    },
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PictureInPictureAlt,
+                        contentDescription = if (floatingBallEnabled) "关闭悬浮球" else "开启悬浮球",
+                    )
+                }
                 Box {
                     IconButton(onClick = { showSessionMenu = true }) {
                         Icon(Icons.Default.Forum, contentDescription = "切换会话")
@@ -181,6 +275,31 @@ fun ChatScreen(
                 }
             },
         )
+
+        if (overlayPermissionMessage != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = overlayPermissionMessage.orEmpty(),
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = openOverlaySettings) {
+                        Text("去授权")
+                    }
+                    TextButton(onClick = { overlayPermissionMessage = null }) {
+                        Text("关闭")
+                    }
+                }
+            }
+        }
 
         if (runState.errorBanner != null) {
             Surface(
@@ -261,45 +380,155 @@ fun ChatScreen(
             }
         }
 
+        val currentStartVoice by rememberUpdatedState(viewModel::startVoiceListening)
+        val currentStopVoice by rememberUpdatedState(viewModel::stopVoiceListening)
+        val currentIsRunning by rememberUpdatedState(runState.isRunning)
+        val currentPermissionLauncher by rememberUpdatedState(voicePermissionLauncher)
+        val voiceBarVisible = voiceState.isVoiceUiActive() ||
+            (voiceState is VoiceState.Idle && !voiceReadyHint.isNullOrBlank())
+        val voiceActiveUi = voiceState.isVoiceUiActive()
+        val micBackground = when {
+            micPressed -> MaterialTheme.colorScheme.tertiary
+            voiceActiveUi -> MaterialTheme.colorScheme.tertiaryContainer
+            runState.isRunning -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+            else -> MaterialTheme.colorScheme.surfaceVariant
+        }
+        val micTint = when {
+            micPressed -> MaterialTheme.colorScheme.onTertiary
+            runState.isRunning -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        }
+
         Surface(
             tonalElevation = 3.dp,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                OutlinedTextField(
-                    value = inputText,
-                    onValueChange = { inputText = it },
-                    placeholder = { Text("输入指令，优先通过已连 MCP 工具执行...") },
-                    modifier = Modifier.weight(1f),
-                    maxLines = 4,
-                    enabled = !runState.isRunning,
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                if (runState.isRunning) {
-                    FilledIconButton(
-                        onClick = { viewModel.stopCurrentRun() },
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = MaterialTheme.colorScheme.error,
-                            contentColor = MaterialTheme.colorScheme.onError,
-                        ),
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (enabledMcpServers.isNotEmpty()) {
+                    val enabledIds = enabledMcpServers.map { it.id }.toSet()
+                    val selection = selectedMcpServerIds
+                    val allSelected = selection == null || enabledIds.all { it in selection }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(Icons.Default.Stop, contentDescription = "一键停止")
+                        FilterChip(
+                            selected = allSelected,
+                            onClick = { viewModel.selectAllMcpServers() },
+                            label = {
+                                Text(
+                                    text = "全部 MCP",
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            },
+                        )
+                        enabledMcpServers.forEach { server ->
+                            val selected = selection == null || server.id in selection
+                            FilterChip(
+                                selected = selected,
+                                onClick = { viewModel.toggleMcpServerSelection(server.id) },
+                                label = {
+                                    Text(
+                                        text = server.name,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = 120.dp),
+                                    )
+                                },
+                            )
+                        }
                     }
-                } else {
-                    FilledIconButton(
-                        onClick = {
-                            val toSend = inputText
-                            inputText = ""
-                            viewModel.sendMessage(toSend)
+                }
+
+                if (voiceBarVisible) {
+                    ChatVoiceStatusBar(
+                        voiceState = voiceState,
+                        hint = voiceReadyHint,
+                        onRequestPermission = {
+                            voicePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         },
-                        enabled = inputText.isNotBlank(),
+                        onCancel = { viewModel.cancelVoiceListening() },
+                        onDismissError = { viewModel.clearVoiceState() },
+                        onDismissHint = { voiceReadyHint = null },
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.Bottom,
+                ) {
+                    OutlinedTextField(
+                        value = inputText,
+                        onValueChange = { inputText = it },
+                        placeholder = { Text("输入指令，优先通过已选 MCP 工具执行...") },
+                        modifier = Modifier.weight(1f),
+                        maxLines = 4,
+                        enabled = !runState.isRunning,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(micBackground)
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    if (currentIsRunning) return@awaitEachGesture
+                                    if (!VoicePermissionBridge.hasRecordAudioPermission(context)) {
+                                        down.consume()
+                                        currentPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        return@awaitEachGesture
+                                    }
+                                    down.consume()
+                                    micPressed = true
+                                    voiceReadyHint = null
+                                    currentStartVoice()
+                                    try {
+                                        waitForUpOrCancellation()
+                                    } finally {
+                                        micPressed = false
+                                        currentStopVoice()
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送")
+                        Icon(
+                            imageVector = Icons.Default.Mic,
+                            contentDescription = if (micPressed) "松开结束" else "按住说话",
+                            tint = micTint,
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    if (runState.isRunning) {
+                        FilledIconButton(
+                            onClick = { viewModel.stopCurrentRun() },
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ),
+                        ) {
+                            Icon(Icons.Default.Stop, contentDescription = "一键停止")
+                        }
+                    } else {
+                        FilledIconButton(
+                            onClick = {
+                                val toSend = inputText
+                                inputText = ""
+                                viewModel.sendMessage(toSend)
+                            },
+                            enabled = inputText.isNotBlank(),
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "发送")
+                        }
                     }
                 }
             }
@@ -324,6 +553,140 @@ fun ChatScreen(
 }
 
 @Composable
+private fun ChatVoiceStatusBar(
+    voiceState: VoiceState,
+    hint: String?,
+    onRequestPermission: () -> Unit,
+    onCancel: () -> Unit,
+    onDismissError: () -> Unit,
+    onDismissHint: () -> Unit,
+) {
+    val isError = voiceState is VoiceState.Error
+    val isHint = voiceState is VoiceState.Idle && !hint.isNullOrBlank()
+    val containerColor = when {
+        isError -> MaterialTheme.colorScheme.errorContainer
+        isHint -> MaterialTheme.colorScheme.tertiaryContainer
+        else -> MaterialTheme.colorScheme.secondaryContainer
+    }
+    val contentColor = when {
+        isError -> MaterialTheme.colorScheme.onErrorContainer
+        isHint -> MaterialTheme.colorScheme.onTertiaryContainer
+        else -> MaterialTheme.colorScheme.onSecondaryContainer
+    }
+    Surface(
+        color = containerColor,
+        contentColor = contentColor,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            when (voiceState) {
+                VoiceState.Preparing -> VoiceRow(
+                    message = "正在准备语音识别...",
+                    onCancel = onCancel,
+                )
+
+                is VoiceState.Recording -> {
+                    VoiceRow(
+                        message = "正在聆听，松开结束",
+                        onCancel = onCancel,
+                    )
+                    LinearProgressIndicator(
+                        progress = { voiceState.amplitude.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp),
+                    )
+                }
+
+                is VoiceState.Partial -> {
+                    VoiceRow(
+                        message = voiceState.text.ifBlank { "正在聆听..." },
+                        onCancel = onCancel,
+                    )
+                    LinearProgressIndicator(
+                        progress = { voiceState.amplitude.coerceIn(0f, 1f) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp),
+                    )
+                }
+
+                VoiceState.Transcribing -> VoiceRow(
+                    message = "正在转写语音...",
+                    onCancel = onCancel,
+                )
+
+                is VoiceState.Error -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = voiceState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (voiceState.requiresPermission) {
+                            TextButton(onClick = onRequestPermission) {
+                                Text("授权麦克风")
+                            }
+                        }
+                        TextButton(onClick = onDismissError) {
+                            Text("关闭")
+                        }
+                    }
+                }
+
+                is VoiceState.Final -> Unit
+
+                VoiceState.Idle -> {
+                    if (!hint.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = hint,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = onDismissHint) {
+                                Text("关闭")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceRow(
+    message: String,
+    onCancel: () -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        TextButton(onClick = onCancel) {
+            Text("取消")
+        }
+    }
+}
+
+@Composable
 private fun EmptyChatPlaceholder(
     hasModel: Boolean,
     onNavigateToModels: () -> Unit,
@@ -336,13 +699,13 @@ private fun EmptyChatPlaceholder(
     ) {
         Column(modifier = Modifier.padding(20.dp)) {
             Text(
-                text = "Mobile Agent · Milestone 2",
+                text = "Mobile Agent · Milestone 3",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "GUI 操屏 + 悬浮窗 + 安全接管闭环已就绪。支持无障碍 / Shizuku 双后端跨 App 操屏、精简 UI 树与 SoM 视觉感知、悬浮状态条（暂停 / 急停）、高危操作确认与人工接管恢复。",
+                text = "GUI 操屏 + 常驻悬浮球 + 语音输入 + 安全接管闭环已就绪。支持无障碍 / Shizuku 双后端跨 App 操屏、精简 UI 树与 SoM 视觉感知、悬浮球拖动吸边与快捷输入（文字 / 按住说话语音 / MCP Server 勾选）、运行状态条（暂停 / 急停）、高危操作确认与人工接管恢复。",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -582,6 +945,13 @@ private fun HighRiskApprovalDialog(
         },
     )
 }
+
+private fun VoiceState.isVoiceUiActive(): Boolean =
+    this is VoiceState.Preparing ||
+        this is VoiceState.Recording ||
+        this is VoiceState.Partial ||
+        this is VoiceState.Transcribing ||
+        this is VoiceState.Error
 
 @Composable
 private fun HumanTakeoverDialog(

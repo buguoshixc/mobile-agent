@@ -3,15 +3,21 @@ package com.mobileagent.app.ui.chat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mobileagent.app.runtime.AgentExecutionCoordinator
+import com.mobileagent.app.voice.VoiceInputCoordinator
 import com.mobileagent.core.data.repository.ChatRepository
+import com.mobileagent.core.data.repository.McpConfigRepository
 import com.mobileagent.core.data.repository.ModelProfileRepository
+import com.mobileagent.core.data.repository.OverlayPreferencesRepository
 import com.mobileagent.core.model.AgentState
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ChatMessage
 import com.mobileagent.core.model.ChatSession
 import com.mobileagent.core.model.ExecutionStep
+import com.mobileagent.core.model.McpServerConfig
 import com.mobileagent.core.model.ModelProfile
 import com.mobileagent.core.model.TakeoverRequest
+import com.mobileagent.core.model.VoiceState
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -42,6 +48,9 @@ class ChatViewModel(
     private val chatRepository: ChatRepository,
     private val modelProfileRepository: ModelProfileRepository,
     private val coordinator: AgentExecutionCoordinator,
+    private val mcpConfigRepository: McpConfigRepository,
+    private val overlayPreferencesRepository: OverlayPreferencesRepository,
+    private val voiceInputEngine: VoiceInputCoordinator,
 ) : ViewModel() {
 
     val sessions: StateFlow<List<ChatSession>> = chatRepository.observeSessions()
@@ -49,6 +58,21 @@ class ChatViewModel(
 
     val modelProfiles: StateFlow<List<ModelProfile>> = modelProfileRepository.observeProfiles()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val enabledMcpServers: StateFlow<List<McpServerConfig>> = mcpConfigRepository.observeServers()
+        .map { servers -> servers.filter { it.enabled } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val selectedMcpServerIds: StateFlow<Set<String>?> =
+        overlayPreferencesRepository.selectedMcpServerIds
+
+    val floatingBallEnabled: StateFlow<Boolean> = overlayPreferencesRepository.floatingBallEnabled
+
+    private val _voiceState = MutableStateFlow<VoiceState>(VoiceState.Idle)
+    val voiceState: StateFlow<VoiceState> = _voiceState.asStateFlow()
+
+    private var voiceJob: Job? = null
+    private var voiceGeneration = 0L
 
     val pendingApproval: StateFlow<ApprovalRequest?> = coordinator.runtimeState
         .map { it.pendingApproval }
@@ -150,10 +174,69 @@ class ChatViewModel(
         coordinator.startRun(
             sessionId = _activeSessionId.value,
             rawText = text,
+            activeMcpServerIds = selectedMcpServerIds.value,
             onSessionResolved = { resolvedSessionId ->
                 _activeSessionId.value = resolvedSessionId
             },
         )
+    }
+
+    fun toggleMcpServerSelection(serverId: String) {
+        val allIds = enabledMcpServers.value.map { it.id }.toSet()
+        val selected = overlayPreferencesRepository.selectedMcpServerIds.value
+        val current = if (selected == null) allIds else selected.intersect(allIds)
+        val updated = if (serverId in current) current - serverId else current + serverId
+        overlayPreferencesRepository.setSelectedMcpServerIds(if (updated == allIds) null else updated)
+    }
+
+    fun selectAllMcpServers() {
+        overlayPreferencesRepository.setSelectedMcpServerIds(null)
+    }
+
+    fun startVoiceListening() {
+        val generation = ++voiceGeneration
+        voiceJob?.cancel()
+        voiceJob = null
+        voiceInputEngine.cancel()
+        _voiceState.value = VoiceState.Preparing
+        voiceJob = viewModelScope.launch {
+            var terminal = false
+            try {
+                voiceInputEngine.startListening().collect { state ->
+                    if (voiceGeneration != generation) return@collect
+                    _voiceState.value = state
+                    if (state is VoiceState.Final || state is VoiceState.Error) {
+                        terminal = true
+                    }
+                }
+            } finally {
+                if (voiceGeneration == generation) {
+                    if (!terminal && _voiceState.value.isActiveCapture()) {
+                        _voiceState.value = VoiceState.Idle
+                    }
+                    voiceJob = null
+                }
+            }
+        }
+    }
+
+    fun stopVoiceListening() {
+        viewModelScope.launch {
+            runCatching { voiceInputEngine.stopListening() }
+        }
+    }
+
+    fun cancelVoiceListening() {
+        voiceGeneration++
+        voiceJob?.cancel()
+        voiceJob = null
+        voiceInputEngine.cancel()
+        _voiceState.value = VoiceState.Idle
+    }
+
+    fun clearVoiceState() {
+        if (_voiceState.value.isActiveCapture()) return
+        _voiceState.value = VoiceState.Idle
     }
 
     fun togglePause() {
@@ -172,3 +255,9 @@ class ChatViewModel(
         coordinator.respondTakeover(resumed = resumed, userNote = userNote)
     }
 }
+
+private fun VoiceState.isActiveCapture(): Boolean =
+    this is VoiceState.Preparing ||
+        this is VoiceState.Recording ||
+        this is VoiceState.Partial ||
+        this is VoiceState.Transcribing
