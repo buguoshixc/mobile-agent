@@ -20,6 +20,8 @@ interface DeviceAutomationGateway {
         stepIndex: Int? = null,
     ): ScreenState
 
+    suspend fun captureDiagnosticScreen(): ScreenState = captureScreen(includeVisual = false)
+
     suspend fun listApps(query: String? = null): List<InstalledAppInfo>
 
     suspend fun openApp(packageName: String): DeviceActionOutcome

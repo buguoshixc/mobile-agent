@@ -29,17 +29,22 @@ class HybridScreenPerceptor(
         forceVisual: Boolean = false,
         runId: String? = null,
         stepIndex: Int? = null,
+        includeOwnApp: Boolean = false,
     ): ScreenState {
-        val foregroundApp = attemptOr(defaultValue = null) { deviceController.getForegroundApp() }
+        val foregroundApp = attemptOr(defaultValue = null) {
+            deviceController.getForegroundApp(includeOwnApp)
+        }
         val (displayWidth, displayHeight) = attemptOr(defaultValue = 0 to 0) { deviceController.getDisplaySize() }
-        val rawNodes = attemptOr(defaultValue = emptyList()) { deviceController.dumpUiNodes() }
+        val rawNodes = attemptOr(defaultValue = emptyList()) {
+            deviceController.dumpUiNodes(includeOwnApp)
+        }
 
         val pruned = pruner.prune(
             rawNodes = rawNodes,
             screenWidth = displayWidth,
             screenHeight = displayHeight,
             foregroundApp = foregroundApp,
-            excludedPackages = setOf(ownPackageName),
+            excludedPackages = if (includeOwnApp) emptySet() else setOf(ownPackageName),
         )
 
         val baseState = ScreenState(

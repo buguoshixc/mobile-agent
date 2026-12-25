@@ -72,7 +72,10 @@ class AccessibilityDeviceController(
         return metrics.widthPixels to metrics.heightPixels
     }
 
-    override suspend fun getForegroundApp(): ForegroundAppInfo? {
+    override suspend fun getForegroundApp(): ForegroundAppInfo? =
+        getForegroundApp(includeOwnApp = false)
+
+    override suspend fun getForegroundApp(includeOwnApp: Boolean): ForegroundAppInfo? {
         val service = AccessibilityServiceHolder.getService() ?: return null
         val ownPackage = context.packageName
         val windowPackage = try {
@@ -82,7 +85,7 @@ class AccessibilityDeviceController(
         }
         val rootPackage = try {
             service.rootInActiveWindow?.packageName?.toString()
-                ?.takeIf { it.isNotBlank() && it != ownPackage }
+                ?.takeIf { it.isNotBlank() && (includeOwnApp || it != ownPackage) }
         } catch (t: Throwable) {
             null
         }
@@ -139,11 +142,15 @@ class AccessibilityDeviceController(
         )
     }
 
-    override suspend fun dumpUiNodes(): List<RawUiNode> {
+    override suspend fun dumpUiNodes(): List<RawUiNode> =
+        dumpUiNodes(includeOwnApp = false)
+
+    override suspend fun dumpUiNodes(includeOwnApp: Boolean): List<RawUiNode> {
         val service = AccessibilityServiceHolder.getService() ?: return emptyList()
         val ownPackage = context.packageName
+        val excludedPackage = if (includeOwnApp) null else ownPackage
         return try {
-            val roots = collectWindowRoots(service, ownPackage)
+            val roots = collectWindowRoots(service, ownPackage, includeOwnApp)
             val result = ArrayList<RawUiNode>()
             for ((windowId, root) in roots) {
                 if (result.size >= MAX_TREE_NODES) break
@@ -153,7 +160,7 @@ class AccessibilityDeviceController(
                     parentKey = null,
                     path = ROOT_PATH,
                     depth = 0,
-                    ownPackage = ownPackage,
+                    excludedPackage = excludedPackage,
                     output = result,
                 )
             }
@@ -683,6 +690,7 @@ class AccessibilityDeviceController(
     private fun collectWindowRoots(
         service: AccessibilityService,
         ownPackage: String,
+        includeOwnApp: Boolean,
     ): List<Pair<Int, AccessibilityNodeInfo>> {
         val windows = try {
             service.windows
@@ -703,7 +711,10 @@ class AccessibilityDeviceController(
                 } catch (t: Throwable) {
                     null
                 } ?: continue
-                if (root.packageName?.toString() == ownPackage) continue
+                val rootPackage = root.packageName?.toString()
+                if (rootPackage == ownPackage) {
+                    if (!includeOwnApp || window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                }
                 if (!shouldIncludeWindow(window, root, ownPackage)) continue
                 roots.add(window.id to root)
             }
@@ -714,7 +725,7 @@ class AccessibilityDeviceController(
             } catch (t: Throwable) {
                 null
             }
-            if (activeRoot != null && activeRoot.packageName?.toString() != ownPackage) {
+            if (activeRoot != null && (includeOwnApp || activeRoot.packageName?.toString() != ownPackage)) {
                 val windowId = try {
                     activeRoot.windowId
                 } catch (t: Throwable) {
@@ -782,12 +793,12 @@ class AccessibilityDeviceController(
         parentKey: String?,
         path: String,
         depth: Int,
-        ownPackage: String,
+        excludedPackage: String?,
         output: MutableList<RawUiNode>,
     ) {
         if (output.size >= MAX_TREE_NODES || depth > MAX_TREE_DEPTH) return
         val nodePackage = node.packageName?.toString()
-        if (nodePackage == ownPackage) return
+        if (excludedPackage != null && nodePackage == excludedPackage) return
 
         val nodeKey = "w$windowId:$path"
         output.add(node.toRawUiNode(nodeKey, parentKey, windowId))
@@ -811,7 +822,7 @@ class AccessibilityDeviceController(
                 parentKey = nodeKey,
                 path = "$path.$i",
                 depth = depth + 1,
-                ownPackage = ownPackage,
+                excludedPackage = excludedPackage,
                 output = output,
             )
         }
@@ -860,18 +871,37 @@ class AccessibilityDeviceController(
     private fun findForegroundPackageFromWindows(service: AccessibilityService, ownPackage: String): String? {
         val windows = service.windows ?: return null
         val candidates = windows.mapNotNull { window ->
-            val pkg = window.root?.packageName?.toString()
-                ?.takeIf { it.isNotBlank() && it != ownPackage }
+            val root = try {
+                window.root
+            } catch (t: Throwable) {
+                null
+            } ?: return@mapNotNull null
+            val pkg = root.packageName?.toString()?.takeIf { it.isNotBlank() }
                 ?: return@mapNotNull null
-            WindowPackage(window = window, packageName = pkg)
+            val isApp = window.type == AccessibilityWindowInfo.TYPE_APPLICATION
+            val isExcludedType = when (window.type) {
+                AccessibilityWindowInfo.TYPE_INPUT_METHOD,
+                AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER,
+                AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY,
+                -> true
+                else -> false
+            }
+            if (isExcludedType) return@mapNotNull null
+            val isInteractive = if (isApp) {
+                true
+            } else {
+                (window.isActive || window.isFocused) && hasInteractiveNode(root, ownPackage)
+            }
+            AccessibilityWindowCandidate(
+                packageName = pkg,
+                isApplicationWindow = isApp,
+                isActive = window.isActive,
+                isFocused = window.isFocused,
+                isInteractive = isInteractive,
+            )
         }
-        if (candidates.isEmpty()) return null
-        return candidates.firstOrNull {
-            it.window.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.window.isActive
-        }?.packageName
-            ?: candidates.firstOrNull { it.window.isActive }?.packageName
-            ?: candidates.firstOrNull { it.window.type == AccessibilityWindowInfo.TYPE_APPLICATION }?.packageName
-            ?: candidates.first().packageName
+        return WindowSelectionPolicy.selectForegroundPackage(candidates, ownPackage)
     }
 
     private fun resolveAppLabel(pkg: String): String {
@@ -890,11 +920,6 @@ class AccessibilityDeviceController(
         data class Success(val result: AndroidScreenshotResult) : ScreenshotCapture
         data class Failure(val errorCode: Int, val errorReason: String? = null) : ScreenshotCapture
     }
-
-    private data class WindowPackage(
-        val window: AccessibilityWindowInfo,
-        val packageName: String,
-    )
 
     companion object {
         private const val ROOT_PATH = "0"

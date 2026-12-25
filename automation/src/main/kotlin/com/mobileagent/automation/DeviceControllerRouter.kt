@@ -98,10 +98,13 @@ class DeviceControllerRouter(
 
     override suspend fun getDisplaySize(): Pair<Int, Int> = resolveController().getDisplaySize()
 
-    override suspend fun getForegroundApp(): ForegroundAppInfo? {
+    override suspend fun getForegroundApp(): ForegroundAppInfo? =
+        getForegroundApp(includeOwnApp = false)
+
+    override suspend fun getForegroundApp(includeOwnApp: Boolean): ForegroundAppInfo? {
         val (primary, fallback) = resolveOrderedControllers()
         val first = try {
-            primary.getForegroundApp()
+            primary.getForegroundApp(includeOwnApp)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -109,7 +112,7 @@ class DeviceControllerRouter(
         }
         if (first != null || fallback == null || !safeIsAvailable(fallback)) return first
         return try {
-            fallback.getForegroundApp()
+            fallback.getForegroundApp(includeOwnApp)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -120,10 +123,13 @@ class DeviceControllerRouter(
     override suspend fun listInstalledApps(query: String?): List<InstalledAppInfo> =
         resolveController().listInstalledApps(query)
 
-    override suspend fun dumpUiNodes(): List<RawUiNode> {
+    override suspend fun dumpUiNodes(): List<RawUiNode> =
+        dumpUiNodes(includeOwnApp = false)
+
+    override suspend fun dumpUiNodes(includeOwnApp: Boolean): List<RawUiNode> {
         val (primary, fallback) = resolveOrderedControllers()
         val first = try {
-            primary.dumpUiNodes()
+            primary.dumpUiNodes(includeOwnApp)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -131,7 +137,7 @@ class DeviceControllerRouter(
         }
         if (first.isNotEmpty() || fallback == null || !safeIsAvailable(fallback)) return first
         return try {
-            fallback.dumpUiNodes()
+            fallback.dumpUiNodes(includeOwnApp)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {

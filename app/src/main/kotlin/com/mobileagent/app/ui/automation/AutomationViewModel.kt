@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -43,6 +44,7 @@ data class ScreenDiagnostic(
     val screenWidth: Int,
     val screenHeight: Int,
     val nodeCount: Int,
+    val captureDurationMs: Long,
     val hasPasswordField: Boolean,
     val isSecureScreen: Boolean,
     val screenSignature: String,
@@ -250,8 +252,10 @@ class AutomationViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isCapturingScreen = true, diagnosticError = null) }
             try {
-                val screen = deviceGateway.captureScreen(includeVisual = false)
-                val diagnostic = buildDiagnostic(screen)
+                val startMs = SystemClock.elapsedRealtime()
+                val screen = deviceGateway.captureDiagnosticScreen()
+                val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                val diagnostic = buildDiagnostic(screen, elapsedMs)
                 _uiState.update {
                     it.copy(
                         isCapturingScreen = false,
@@ -286,7 +290,7 @@ class AutomationViewModel(
             .filter { it.source == ToolSource.DEVICE || it.name.startsWith("device.") }
             .sortedBy { it.name }
 
-    private fun buildDiagnostic(screen: ScreenState): ScreenDiagnostic {
+    private fun buildDiagnostic(screen: ScreenState, captureDurationMs: Long): ScreenDiagnostic {
         val foreground = screen.foregroundApp
         val foregroundLabel = when {
             foreground == null -> "未获取到前台应用（请确认无障碍服务已连接）"
@@ -306,6 +310,7 @@ class AutomationViewModel(
             screenWidth = screen.width,
             screenHeight = screen.height,
             nodeCount = screen.compactNodes.size,
+            captureDurationMs = captureDurationMs,
             hasPasswordField = screen.hasPasswordField,
             isSecureScreen = screen.isSecureScreen,
             screenSignature = screen.screenSignature,

@@ -269,7 +269,10 @@ class ShizukuDeviceController(
         return metrics.widthPixels to metrics.heightPixels
     }
 
-    override suspend fun getForegroundApp(): ForegroundAppInfo? {
+    override suspend fun getForegroundApp(): ForegroundAppInfo? =
+        getForegroundApp(includeOwnApp = false)
+
+    override suspend fun getForegroundApp(includeOwnApp: Boolean): ForegroundAppInfo? {
         val fallback = accessibilityFallback
         if (fallback != null) {
             val fallbackAvailable = try {
@@ -281,7 +284,7 @@ class ShizukuDeviceController(
             }
             if (fallbackAvailable) {
                 val foreground = try {
-                    fallback.getForegroundApp()
+                    fallback.getForegroundApp(includeOwnApp)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
@@ -353,7 +356,10 @@ class ShizukuDeviceController(
         )
     }
 
-    override suspend fun dumpUiNodes(): List<RawUiNode> {
+    override suspend fun dumpUiNodes(): List<RawUiNode> =
+        dumpUiNodes(includeOwnApp = false)
+
+    override suspend fun dumpUiNodes(includeOwnApp: Boolean): List<RawUiNode> {
         val fallback = accessibilityFallback
         if (fallback != null) {
             val fallbackAvailable = try {
@@ -365,7 +371,7 @@ class ShizukuDeviceController(
             }
             if (fallbackAvailable) {
                 val nodes = try {
-                    fallback.dumpUiNodes()
+                    fallback.dumpUiNodes(includeOwnApp)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {

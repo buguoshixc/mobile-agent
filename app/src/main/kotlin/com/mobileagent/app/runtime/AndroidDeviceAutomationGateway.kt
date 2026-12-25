@@ -42,6 +42,14 @@ class AndroidDeviceAutomationGateway(
         return screen
     }
 
+    override suspend fun captureDiagnosticScreen(): ScreenState {
+        return perceptor.captureScreen(
+            includeVisual = false,
+            forceVisual = false,
+            includeOwnApp = true,
+        )
+    }
+
     override suspend fun listApps(query: String?): List<InstalledAppInfo> =
         deviceController.listInstalledApps(query)
 

@@ -70,8 +70,10 @@ interface DeviceController {
     suspend fun isAvailable(): Boolean
     suspend fun getDisplaySize(): Pair<Int, Int>
     suspend fun getForegroundApp(): ForegroundAppInfo?
+    suspend fun getForegroundApp(includeOwnApp: Boolean): ForegroundAppInfo? = getForegroundApp()
     suspend fun listInstalledApps(query: String? = null): List<InstalledAppInfo>
     suspend fun dumpUiNodes(): List<RawUiNode>
+    suspend fun dumpUiNodes(includeOwnApp: Boolean): List<RawUiNode> = dumpUiNodes()
     suspend fun takeScreenshot(): ScreenshotResult
     suspend fun click(x: Int, y: Int): ActionResult
     suspend fun longPress(x: Int, y: Int, durationMs: Long = 600L): ActionResult
