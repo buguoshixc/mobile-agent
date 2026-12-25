@@ -18,4 +18,21 @@
 
 ## 当前状态
 
-目前处于架构设计与工程初始化阶段，即将进入 **Milestone 1（端侧大脑 + 远程 MCP 客户端闭环）** 开发。
+已完成 **Milestone 1（端侧大脑 + 远程 MCP 工具闭环）**：
+
+- 多模块 Gradle 工程骨架（`:core:model`、`:core:llm`、`:core:mcp`、`:core:safety`、`:core:agent`、`:core:data`、`:automation`、`:app`）；
+- 多供应商大模型路由（OpenAI-Compatible、Gemini 原生、Anthropic 原生）与「默认规划模型 / 可选视觉模型」双模型配置；
+- 远程 MCP 客户端（Streamable HTTP + `Mcp-Session-Id` 与 Legacy HTTP+SSE 自动回退、自定义鉴权 Headers、工具注解风险推导）；
+- `ToolRegistry`、`SafetyGuard` 高危审批拦截与 ReAct 编排引擎；
+- Room 本地持久化 + Android Keystore AES-256-GCM 凭据加密存储；
+- Jetpack Compose 主界面（多会话流式对话、高危工具确认弹窗、执行轨迹回放 Trace Inspector、模型配置页、MCP 管理页）。
+
+## 本地构建与测试
+
+```powershell
+# 运行纯 JVM 单元测试
+.\gradlew.bat test
+
+# 构建 Android Debug APK（需提前在 local.properties 配置 sdk.dir）
+.\gradlew.bat :app:assembleDebug
+```
