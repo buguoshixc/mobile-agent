@@ -21,6 +21,7 @@ import com.mobileagent.app.overlay.OverlayModeReducer
 import com.mobileagent.app.overlay.RuntimeOverlayManager
 import com.mobileagent.app.runtime.AgentExecutionCoordinator
 import com.mobileagent.app.runtime.AgentRuntimeState
+import com.mobileagent.automation.shizuku.ShizukuDeviceController
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -38,6 +39,7 @@ class AgentForegroundService : LifecycleService() {
     private val coordinator: AgentExecutionCoordinator by inject()
     private val overlayManager: RuntimeOverlayManager by inject()
     private val overlayPreferencesRepository: OverlayPreferencesRepository by inject()
+    private val shizukuController: ShizukuDeviceController by inject()
 
     private var stateObserverJob: Job? = null
     private var foregroundStarted = false
@@ -54,9 +56,24 @@ class AgentForegroundService : LifecycleService() {
             ACTION_ENABLE_FLOATING_BALL -> handleEnableFloatingBallAction()
             ACTION_DISABLE_FLOATING_BALL -> handleDisableFloatingBallAction()
             ACTION_RUN_FINISHED -> handleRunFinishedAction()
-            ACTION_TOGGLE_PAUSE -> coordinator.togglePause()
-            ACTION_EMERGENCY_STOP -> handleEmergencyStop()
+            ACTION_TOGGLE_PAUSE -> {
+                ensureForegroundIfNeeded()
+                coordinator.togglePause()
+            }
+
+            ACTION_EMERGENCY_STOP -> {
+                ensureForegroundIfNeeded()
+                handleEmergencyStop()
+            }
+
             ACTION_STOP -> stopCleanly()
+            null -> {
+                if (!coordinator.runtimeState.value.isRunning &&
+                    !overlayPreferencesRepository.floatingBallEnabled.value
+                ) {
+                    stopCleanly()
+                }
+            }
         }
         return START_NOT_STICKY
     }
@@ -65,8 +82,11 @@ class AgentForegroundService : LifecycleService() {
         stateObserverJob?.cancel()
         stateObserverJob = null
         overlayManager.hide()
+        if (!coordinator.runtimeState.value.isRunning) {
+            runCatching { shizukuController.unbind() }
+        }
         if (foregroundStarted) {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
             foregroundStarted = false
         }
         runCatching { NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID) }
@@ -163,19 +183,35 @@ class AgentForegroundService : LifecycleService() {
         )
     }
 
-    private fun startForegroundWithNotification(notification: Notification) {
+    private fun ensureForegroundIfNeeded() {
+        if (foregroundStarted) return
+        val state = coordinator.runtimeState.value
+        val notification = if (state.isRunning) buildNotification(state) else buildStandbyNotification()
+        startForegroundWithNotification(notification)
+    }
+
+    private fun startForegroundWithNotification(notification: Notification): Boolean {
         val foregroundType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
             0
         }
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            notification,
-            foregroundType,
-        )
-        foregroundStarted = true
+        return try {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                foregroundType,
+            )
+            foregroundStarted = true
+            true
+        } catch (_: Throwable) {
+            // Android 12-15 may reject FGS starts from restricted background states or ROM policies.
+            // Never crash: degrade to best-effort notification while keeping in-process execution alive.
+            foregroundStarted = false
+            notifyNotification(notification)
+            false
+        }
     }
 
     private fun startObservingRuntimeState() {
@@ -216,7 +252,7 @@ class AgentForegroundService : LifecycleService() {
     }
 
     private fun handleEmergencyStop() {
-        coordinator.emergencyStop()
+        coordinator.emergencyStop(notifyService = false)
         if (overlayPreferencesRepository.floatingBallEnabled.value) {
             enterFloatingBallStandby()
         } else {
@@ -230,7 +266,7 @@ class AgentForegroundService : LifecycleService() {
         observer?.cancel()
         overlayManager.hide()
         if (foregroundStarted) {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
             foregroundStarted = false
         }
         runCatching { NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID) }
@@ -364,10 +400,10 @@ class AgentForegroundService : LifecycleService() {
         private const val REQUEST_EMERGENCY_STOP = 2003
         private const val REQUEST_DISABLE_BALL = 2004
 
-        fun start(context: Context) {
+        fun start(context: Context): Boolean {
             val appContext = context.applicationContext
             val intent = Intent(appContext, AgentForegroundService::class.java).setAction(ACTION_START)
-            ContextCompat.startForegroundService(appContext, intent)
+            return startForegroundServiceSafely(appContext, intent)
         }
 
         fun stop(context: Context) {
@@ -382,11 +418,9 @@ class AgentForegroundService : LifecycleService() {
         fun enableFloatingBall(context: Context) {
             val appContext = context.applicationContext
             updateFloatingBallPreference(appContext, true)
-            try {
-                val intent = Intent(appContext, AgentForegroundService::class.java)
-                    .setAction(ACTION_ENABLE_FLOATING_BALL)
-                ContextCompat.startForegroundService(appContext, intent)
-            } catch (_: Throwable) {
+            val intent = Intent(appContext, AgentForegroundService::class.java)
+                .setAction(ACTION_ENABLE_FLOATING_BALL)
+            if (!startForegroundServiceSafely(appContext, intent)) {
                 updateFloatingBallPreference(appContext, false)
             }
         }
@@ -394,11 +428,9 @@ class AgentForegroundService : LifecycleService() {
         fun disableFloatingBall(context: Context) {
             val appContext = context.applicationContext
             updateFloatingBallPreference(appContext, false)
-            try {
-                val intent = Intent(appContext, AgentForegroundService::class.java)
-                    .setAction(ACTION_DISABLE_FLOATING_BALL)
-                ContextCompat.startForegroundService(appContext, intent)
-            } catch (_: Throwable) {
+            val intent = Intent(appContext, AgentForegroundService::class.java)
+                .setAction(ACTION_DISABLE_FLOATING_BALL)
+            if (!startForegroundServiceSafely(appContext, intent)) {
                 stop(appContext)
             }
         }
@@ -414,12 +446,21 @@ class AgentForegroundService : LifecycleService() {
                 stop(appContext)
                 return
             }
-            try {
-                val intent = Intent(appContext, AgentForegroundService::class.java)
-                    .setAction(ACTION_RUN_FINISHED)
+            val intent = Intent(appContext, AgentForegroundService::class.java)
+                .setAction(ACTION_RUN_FINISHED)
+            startForegroundServiceSafely(appContext, intent)
+        }
+
+        private fun startForegroundServiceSafely(appContext: Context, intent: Intent): Boolean {
+            return try {
                 ContextCompat.startForegroundService(appContext, intent)
+                true
             } catch (_: Throwable) {
-                // Best effort: the service is normally already running in standby.
+                // Fallback to regular startService if FGS start is restricted from background.
+                runCatching {
+                    appContext.startService(intent)
+                    true
+                }.getOrDefault(false)
             }
         }
 

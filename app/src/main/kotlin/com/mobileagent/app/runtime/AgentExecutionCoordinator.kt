@@ -23,6 +23,7 @@ import com.mobileagent.core.model.ExecutionStep
 import com.mobileagent.core.model.LlmMessage
 import com.mobileagent.core.model.MessageRole
 import com.mobileagent.core.model.TakeoverRequest
+import com.mobileagent.core.model.TraceSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -346,7 +347,7 @@ class AgentExecutionCoordinator(
                 throw ce
             } catch (e: Exception) {
                 val rid = runId
-                val msg = e.message ?: "执行异常"
+                val msg = TraceSanitizer.sanitizeText(e.message ?: "执行异常")
                 withContext(NonCancellable) {
                     val sid = resolvedSessionId
                     if (sid != null && rid != null && !runFinished) {
@@ -414,7 +415,7 @@ class AgentExecutionCoordinator(
         _runtimeState.update { it.copy(isPaused = paused) }
     }
 
-    fun emergencyStop() {
+    fun emergencyStop(notifyService: Boolean = true) {
         approvalHandler.cancelPending()
         takeoverHandler.cancelPending()
         pauseController.reset()
@@ -433,7 +434,9 @@ class AgentExecutionCoordinator(
                 pendingTakeover = null,
             )
         }
-        AgentForegroundService.onRunFinished(appContext)
+        if (notifyService) {
+            AgentForegroundService.onRunFinished(appContext)
+        }
     }
 
     fun respondApproval(approved: Boolean, reason: String? = null) {

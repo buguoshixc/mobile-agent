@@ -481,13 +481,25 @@ class AgentOrchestrator(
                     awaitPauseIfNeeded()
 
                     val argsJson = json.encodeToString(JsonObject.serializer(), toolCall.arguments)
-                    val agentTool = toolRegistry.getTool(toolCall.name)
+                    val registeredTool = toolRegistry.getTool(toolCall.name)
+                    val isBlockedBySessionScope = registeredTool != null &&
+                        config.activeMcpServerIds != null &&
+                        registeredTool.definition.serverId != null &&
+                        registeredTool.definition.serverId !in config.activeMcpServerIds
+                    val agentTool = if (isBlockedBySessionScope) null else registeredTool
                     if (agentTool == null) {
                         val missingContent = json.encodeToString(
                             JsonObject.serializer(),
                             buildJsonObject {
-                                put("error", "TOOL_NOT_FOUND")
-                                put("message", "未找到已注册的工具: ${toolCall.name}")
+                                put("error", if (isBlockedBySessionScope) "TOOL_DISABLED_FOR_SESSION" else "TOOL_NOT_FOUND")
+                                put(
+                                    "message",
+                                    if (isBlockedBySessionScope) {
+                                        "工具 ${toolCall.name} 所属 MCP Server 未在当前会话启用"
+                                    } else {
+                                        "未找到已注册的工具: ${toolCall.name}"
+                                    },
+                                )
                             },
                         )
                         val missingStep = ExecutionStep(

@@ -24,6 +24,9 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import io.ktor.utils.io.readUTF8Line
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.Json
@@ -113,6 +116,7 @@ class AnthropicNativeProvider(
 
             val channel = response.bodyAsChannel()
             while (true) {
+                currentCoroutineContext().ensureActive()
                 val line = channel.readUTF8Line() ?: break
                 val trimmed = line.trim()
                 if (!trimmed.startsWith("data:")) continue
@@ -221,6 +225,8 @@ class AnthropicNativeProvider(
                 message = "连接成功：${response.text.take(80).ifBlank { "收到有效响应" }}",
                 modelId = response.modelId.ifBlank { profile.modelId },
             )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             ConnectionTestResult(
                 success = false,

@@ -28,6 +28,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -171,6 +173,14 @@ class RemoteMcpClient(
                 )
             }
             val key = sessionKey(session)
+            state.onClosed = {
+                legacySessions.remove(key, state)
+                sessionAuthHeaders.remove(key)
+            }
+            if (state.closed) {
+                state.close()
+                throw McpException("MCP Legacy SSE 会话在握手后已断开")
+            }
             legacySessions.put(key, state)?.close()
             sessionAuthHeaders[key] = authHeaders.toMap()
             return session
@@ -278,6 +288,19 @@ class RemoteMcpClient(
             if (!sid.isNullOrBlank()) {
                 deleteStreamableSessionSilently(session.serverConfig, sid, effectiveAuth)
             }
+        }
+    }
+
+    override fun isSessionAlive(session: McpSession): Boolean {
+        val key = sessionKey(session)
+        return when (session.resolvedTransport) {
+            McpTransportType.LEGACY_SSE -> {
+                val state = legacySessions[key]
+                state != null && !state.closed && state.job?.isActive != false
+            }
+
+            McpTransportType.STREAMABLE_HTTP -> sessionAuthHeaders.containsKey(key)
+            McpTransportType.AUTO -> false
         }
     }
 
@@ -829,6 +852,9 @@ class RemoteMcpClient(
 
         var job: Job? = null
 
+        @Volatile
+        var onClosed: (() -> Unit)? = null
+
         fun registerPending(
             idKey: String,
             deferred: CompletableDeferred<JsonRpcResponse>,
@@ -845,22 +871,29 @@ class RemoteMcpClient(
 
         fun failStream(message: String, cause: Throwable? = null) {
             val failure = cause as? McpException ?: McpException(message, cause = cause)
+            var didClose = false
             synchronized(lock) {
                 if (closed) return
                 closed = true
+                didClose = true
                 pending.values.forEach { it.completeExceptionally(failure) }
                 pending.clear()
             }
             if (!endpointDeferred.isCompleted) {
                 endpointDeferred.completeExceptionally(failure)
             }
+            if (didClose) {
+                onClosed?.invoke()
+            }
         }
 
         fun close() {
             val failure = McpException("MCP Legacy SSE 会话已关闭")
+            var didClose = false
             synchronized(lock) {
                 if (!closed) {
                     closed = true
+                    didClose = true
                     pending.values.forEach { it.completeExceptionally(failure) }
                     pending.clear()
                 }
@@ -869,6 +902,9 @@ class RemoteMcpClient(
                 endpointDeferred.completeExceptionally(failure)
             }
             job?.cancel(CancellationException("MCP Legacy SSE 会话已关闭"))
+            if (didClose) {
+                onClosed?.invoke()
+            }
         }
     }
 }
@@ -900,6 +936,7 @@ private suspend fun readSseEvents(
     }
 
     while (true) {
+        currentCoroutineContext().ensureActive()
         val line = channel.readUTF8Line() ?: break
         if (line.isEmpty()) {
             if (dispatch()) return

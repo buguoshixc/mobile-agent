@@ -64,4 +64,6 @@ interface McpClient {
         session: McpSession,
         authHeaders: Map<String, String> = emptyMap(),
     )
+
+    fun isSessionAlive(session: McpSession): Boolean = true
 }
