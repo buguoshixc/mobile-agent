@@ -31,7 +31,7 @@ data class PhoneMcpHttpOutcome(
 class PhoneMcpJsonRpcHandler(
     private val toolHandler: PhoneMcpToolHandler,
     private val serverName: String = "mobile-agent-phone",
-    private val serverVersion: String = "0.2.0",
+    private val serverVersion: String = "0.2.2",
     private val protocolVersion: String = "2025-03-26",
     private val json: Json = DefaultMcpJson,
 ) {
