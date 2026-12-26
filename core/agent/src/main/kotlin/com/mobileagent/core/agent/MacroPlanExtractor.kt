@@ -31,6 +31,7 @@ internal data class ParsedCompactNode(
     val top: Int,
     val right: Int,
     val bottom: Int,
+    val viewId: String? = null,
 ) {
     val centerX: Int get() = (left + right) / 2
     val centerY: Int get() = (top + bottom) / 2
@@ -52,8 +53,9 @@ internal object CompactTreeSnapshotParser {
     private val HEADER_PKG_REGEX = Regex("\\(([A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+)\\)")
     private val HEADER_SCREEN_REGEX = Regex("Screen:\\s*(\\d+)x(\\d+)")
     private val NODE_LINE_REGEX = Regex(
-        """^\[(\d+)]\s+(\S+)(?:\s+"((?:\\.|[^"\\])*)")?\s+\((\d+),(\d+),(\d+),(\d+)\).*""",
+        """^\[(\d+)]\s+(\S+)(?:\s+"((?:\\.|[^"\\])*)")?\s+\((\d+),(\d+),(\d+),(\d+)\)(.*)$""",
     )
+    private val VIEW_ID_REGEX = Regex("""\bid=([^\s,\]]+)""")
 
     fun parse(snapshotText: String?): ParsedCompactScreen? {
         if (snapshotText.isNullOrBlank()) return null
@@ -77,7 +79,9 @@ internal object CompactTreeSnapshotParser {
             val top = m.groupValues[5].toIntOrNull() ?: continue
             val right = m.groupValues[6].toIntOrNull() ?: continue
             val bottom = m.groupValues[7].toIntOrNull() ?: continue
-            nodes[nodeId] = ParsedCompactNode(nodeId, role, label, left, top, right, bottom)
+            val suffix = m.groupValues.getOrNull(8).orEmpty()
+            val viewId = VIEW_ID_REGEX.find(suffix)?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }
+            nodes[nodeId] = ParsedCompactNode(nodeId, role, label, left, top, right, bottom, viewId)
             if (label.length in 2..20 && anchors.size < 3 && label !in anchors) {
                 anchors.add(label)
             }
@@ -400,6 +404,7 @@ object MacroPlanExtractor {
         )
         return MacroNodeSelector(
             label = node.label.takeIf { it.isNotBlank() },
+            viewId = node.viewId?.takeIf { it.isNotBlank() },
             role = node.role.takeIf { it.isNotBlank() },
             normalizedX = normX,
             normalizedY = normY,

@@ -108,6 +108,7 @@ val appModule = module {
             mcpConfigRepository = get<McpConfigRepository>(),
             overlayPreferencesRepository = get<OverlayPreferencesRepository>(),
             voiceInputEngine = get<VoiceInputCoordinator>(),
+            skillRepository = get<SkillRepository>(),
         )
     }
     single<OverlayAvoidanceController> { get<RuntimeOverlayManager>() }
@@ -230,6 +231,7 @@ val appModule = module {
             mcpConfigRepository = get<McpConfigRepository>(),
             overlayPreferencesRepository = get<OverlayPreferencesRepository>(),
             voiceInputEngine = get<VoiceInputCoordinator>(),
+            skillRepository = get<SkillRepository>(),
         )
     }
     viewModel {

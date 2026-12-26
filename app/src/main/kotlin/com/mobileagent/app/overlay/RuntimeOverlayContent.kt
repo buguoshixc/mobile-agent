@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lan
@@ -86,6 +87,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mobileagent.app.runtime.AgentRuntimeState
 import com.mobileagent.app.ui.theme.MobileAgentTheme
 import com.mobileagent.core.model.AgentState
+import com.mobileagent.core.model.SkillDefinition
 import com.mobileagent.core.model.TakeoverTriggerType
 import com.mobileagent.core.model.VoiceState
 import kotlinx.coroutines.Dispatchers
@@ -119,6 +121,7 @@ fun RuntimeOverlayContent(
     onToggleMcpServer: (String) -> Unit,
     onSelectAllMcpServers: () -> Unit,
     onRecentCommandSelected: (String) -> Unit,
+    onRunMacroSkill: (SkillDefinition) -> Unit = {},
     onSubmitCommand: (String) -> Unit,
     onTogglePause: () -> Unit,
     onEmergencyStop: () -> Unit,
@@ -159,6 +162,7 @@ fun RuntimeOverlayContent(
                 onToggleMcpServer = onToggleMcpServer,
                 onSelectAllMcpServers = onSelectAllMcpServers,
                 onRecentCommandSelected = onRecentCommandSelected,
+                onRunMacroSkill = onRunMacroSkill,
                 onSubmitCommand = onSubmitCommand,
             )
 
@@ -447,6 +451,7 @@ private fun QuickInputOverlay(
     onToggleMcpServer: (String) -> Unit,
     onSelectAllMcpServers: () -> Unit,
     onRecentCommandSelected: (String) -> Unit,
+    onRunMacroSkill: (SkillDefinition) -> Unit,
     onSubmitCommand: (String) -> Unit,
 ) {
     Surface(
@@ -532,6 +537,39 @@ private fun QuickInputOverlay(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.widthIn(max = 120.dp),
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+
+            if (snapshot.macroSkills.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    snapshot.macroSkills.forEach { skill ->
+                        AssistChip(
+                            onClick = { onRunMacroSkill(skill) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Bolt,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = skill.name,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.widthIn(max = 140.dp),
                                 )
                             },
                         )

@@ -8,6 +8,7 @@ import com.mobileagent.core.data.repository.ChatRepository
 import com.mobileagent.core.data.repository.McpConfigRepository
 import com.mobileagent.core.data.repository.ModelProfileRepository
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
+import com.mobileagent.core.data.repository.SkillRepository
 import com.mobileagent.core.model.AgentState
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ChatMessage
@@ -16,6 +17,7 @@ import com.mobileagent.core.model.ExecutionStep
 import com.mobileagent.core.model.McpServerConfig
 import com.mobileagent.core.model.ModelProfile
 import com.mobileagent.core.model.PhoneMcpServerStatus
+import com.mobileagent.core.model.SkillDefinition
 import com.mobileagent.core.model.TakeoverRequest
 import com.mobileagent.core.model.VirtualDisplaySessionState
 import com.mobileagent.core.model.VoiceState
@@ -56,6 +58,7 @@ class ChatViewModel(
     private val mcpConfigRepository: McpConfigRepository,
     private val overlayPreferencesRepository: OverlayPreferencesRepository,
     private val voiceInputEngine: VoiceInputCoordinator,
+    private val skillRepository: SkillRepository,
 ) : ViewModel() {
 
     val sessions: StateFlow<List<ChatSession>> = chatRepository.observeSessions()
@@ -66,6 +69,10 @@ class ChatViewModel(
 
     val enabledMcpServers: StateFlow<List<McpServerConfig>> = mcpConfigRepository.observeServers()
         .map { servers -> servers.filter { it.enabled } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val macroSkills: StateFlow<List<SkillDefinition>> = skillRepository.observeAll()
+        .map { skills -> skills.filter { it.enabled && it.hasMacro } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val selectedMcpServerIds: StateFlow<Set<String>?> =
@@ -182,6 +189,18 @@ class ChatViewModel(
         coordinator.startRun(
             sessionId = _activeSessionId.value,
             rawText = text,
+            activeMcpServerIds = selectedMcpServerIds.value,
+            onSessionResolved = { resolvedSessionId ->
+                _activeSessionId.value = resolvedSessionId
+            },
+        )
+    }
+
+    fun runMacroSkill(skill: SkillDefinition) {
+        if (coordinator.runtimeState.value.isRunning) return
+        coordinator.startSkillMacro(
+            skill = skill,
+            sessionId = _activeSessionId.value,
             activeMcpServerIds = selectedMcpServerIds.value,
             onSessionResolved = { resolvedSessionId ->
                 _activeSessionId.value = resolvedSessionId

@@ -43,7 +43,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Forum
@@ -114,7 +116,9 @@ import com.mobileagent.app.service.AgentForegroundService
 import com.mobileagent.app.voice.VoicePermissionBridge
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ChatMessage
+import com.mobileagent.core.model.ChatSession
 import com.mobileagent.core.model.MessageRole
+import com.mobileagent.core.model.SkillDefinition
 import com.mobileagent.core.model.TakeoverRequest
 import com.mobileagent.core.model.TakeoverTriggerType
 import com.mobileagent.core.model.VoiceState
@@ -140,6 +144,7 @@ fun ChatScreen(
     val pendingTakeover by viewModel.pendingTakeover.collectAsStateWithLifecycle()
     val enabledMcpServers by viewModel.enabledMcpServers.collectAsStateWithLifecycle()
     val selectedMcpServerIds by viewModel.selectedMcpServerIds.collectAsStateWithLifecycle()
+    val macroSkills by viewModel.macroSkills.collectAsStateWithLifecycle()
     val floatingBallEnabled by viewModel.floatingBallEnabled.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -167,6 +172,8 @@ fun ChatScreen(
 
     var inputText by remember { mutableStateOf("") }
     var showSessionMenu by remember { mutableStateOf(false) }
+    var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
     var overlayPermissionMessage by remember { mutableStateOf<String?>(null) }
     var voiceReadyHint by remember { mutableStateOf<String?>(null) }
     var micPressed by remember { mutableStateOf(false) }
@@ -317,17 +324,33 @@ fun ChatScreen(
                                     )
                                 },
                                 trailingIcon = {
-                                    IconButton(
-                                        onClick = {
-                                            viewModel.deleteSession(session.id)
-                                        },
-                                        modifier = Modifier.size(28.dp),
-                                    ) {
-                                        Icon(
-                                            Icons.Default.Delete,
-                                            contentDescription = "删除会话",
-                                            modifier = Modifier.size(16.dp),
-                                        )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = {
+                                                showSessionMenu = false
+                                                renamingSession = session
+                                                renameDraft = session.title
+                                            },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Edit,
+                                                contentDescription = "重命名会话",
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                viewModel.deleteSession(session.id)
+                                            },
+                                            modifier = Modifier.size(28.dp),
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Delete,
+                                                contentDescription = "删除会话",
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
                                     }
                                 },
                                 onClick = {
@@ -402,8 +425,10 @@ fun ChatScreen(
                 item {
                     EmptyChatPlaceholder(
                         hasModel = plannerProfile != null,
+                        macroSkills = macroSkills,
                         onNavigateToModels = onNavigateToModels,
                         onPickSuggestion = { inputText = it },
+                        onRunMacroSkill = { viewModel.runMacroSkill(it) },
                     )
                 }
             }
@@ -712,6 +737,41 @@ fun ChatScreen(
             onCancel = { viewModel.respondTakeover(resumed = false) },
         )
     }
+
+    renamingSession?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renamingSession = null },
+            title = { Text("重命名会话") },
+            text = {
+                OutlinedTextField(
+                    value = renameDraft,
+                    onValueChange = { renameDraft = it.take(40) },
+                    singleLine = true,
+                    label = { Text("会话标题") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleaned = renameDraft.trim()
+                        if (cleaned.isNotEmpty()) {
+                            viewModel.renameSession(target.id, cleaned)
+                        }
+                        renamingSession = null
+                    },
+                    enabled = renameDraft.trim().isNotEmpty(),
+                ) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingSession = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -900,8 +960,10 @@ private val ChatSuggestions = listOf(
 @Composable
 private fun EmptyChatPlaceholder(
     hasModel: Boolean,
+    macroSkills: List<SkillDefinition>,
     onNavigateToModels: () -> Unit,
     onPickSuggestion: (String) -> Unit,
+    onRunMacroSkill: (SkillDefinition) -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     Column(
@@ -948,6 +1010,52 @@ private fun EmptyChatPlaceholder(
             CapabilityPill(Icons.Default.Mic, "按住说话")
             CapabilityPill(Icons.Default.Extension, "MCP 工具")
             CapabilityPill(Icons.Default.Security, "安全接管")
+        }
+
+        if (macroSkills.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(22.dp))
+            Text(
+                text = "一键快捷宏（零 Token 快路径）",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.primary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 4.dp, bottom = 8.dp),
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                macroSkills.take(8).forEach { skill ->
+                    Surface(
+                        onClick = { onRunMacroSkill(skill) },
+                        shape = RoundedCornerShape(14.dp),
+                        color = colors.primaryContainer.copy(alpha = 0.55f),
+                        contentColor = colors.onPrimaryContainer,
+                        border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.28f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Default.Bolt,
+                                contentDescription = null,
+                                tint = colors.primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = skill.name,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         if (!hasModel) {
@@ -1065,12 +1173,20 @@ private fun ChatMessageBubble(
                 border = if (isUser) null else BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.7f)),
             ) {
                 SelectionContainer {
-                    Text(
-                        text = message.content,
-                        color = if (isUser) colors.onPrimary else colors.onSurface,
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                    )
+                    if (isUser) {
+                        Text(
+                            text = message.content,
+                            color = colors.onPrimary,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    } else {
+                        ChatMarkdownText(
+                            content = message.content,
+                            textColor = colors.onSurface,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        )
+                    }
                 }
             }
             if (!isUser && !message.runId.isNullOrBlank()) {

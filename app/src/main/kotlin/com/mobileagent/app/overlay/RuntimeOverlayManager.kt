@@ -36,7 +36,9 @@ import com.mobileagent.app.voice.VoicePermissionBridge
 import com.mobileagent.automation.OverlayAvoidanceController
 import com.mobileagent.core.data.repository.McpConfigRepository
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
+import com.mobileagent.core.data.repository.SkillRepository
 import com.mobileagent.core.model.McpServerConfig
+import com.mobileagent.core.model.SkillDefinition
 import com.mobileagent.core.model.VoiceState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,6 +67,7 @@ data class OverlayUiSnapshot(
     val enabledMcpServers: List<McpServerConfig> = emptyList(),
     val selectedMcpServerIds: Set<String>? = null,
     val recentCommands: List<String> = emptyList(),
+    val macroSkills: List<SkillDefinition> = emptyList(),
     val directVoiceActive: Boolean = false,
     val permissionNotice: String? = null,
     val ballEdge: SnapEdge = SnapEdge.RIGHT,
@@ -72,6 +75,7 @@ data class OverlayUiSnapshot(
 
 private data class OverlayCallbacks(
     val onSubmitCommand: (String, Set<String>?) -> Unit,
+    val onRunMacroSkill: (SkillDefinition, Set<String>?) -> Unit,
     val onTogglePause: () -> Unit,
     val onEmergencyStop: () -> Unit,
     val onApprove: () -> Unit,
@@ -94,6 +98,7 @@ class RuntimeOverlayManager(
     private val mcpConfigRepository: McpConfigRepository,
     private val overlayPreferencesRepository: OverlayPreferencesRepository,
     private val voiceInputEngine: VoiceInputCoordinator,
+    private val skillRepository: SkillRepository,
 ) : OverlayAvoidanceController {
 
     private val appContext = context.applicationContext
@@ -143,6 +148,10 @@ class RuntimeOverlayManager(
 
     val recentCommands: StateFlow<List<String>> = overlayPreferencesRepository.recentCommands
 
+    val macroSkills: StateFlow<List<SkillDefinition>> = skillRepository.observeAll()
+        .map { skills -> skills.filter { it.enabled && it.hasMacro }.take(8) }
+        .stateIn(mainScope, SharingStarted.Eagerly, emptyList())
+
     val uiSnapshot: StateFlow<OverlayUiSnapshot> = combine(
         combine(
             _overlayMode,
@@ -159,13 +168,14 @@ class RuntimeOverlayManager(
                 selectedMcpServerIds = selected,
             )
         },
-        recentCommands,
+        combine(recentCommands, macroSkills) { recent, macros -> recent to macros },
         _directVoiceActive,
         _permissionNotice,
         _ballAnchor,
-    ) { snapshot, recent, direct, notice, anchor ->
+    ) { snapshot, (recent, macros), direct, notice, anchor ->
         snapshot.copy(
             recentCommands = recent,
+            macroSkills = macros,
             directVoiceActive = direct,
             permissionNotice = notice,
             ballEdge = anchor.edge,
@@ -198,6 +208,7 @@ class RuntimeOverlayManager(
     fun show(
         stateFlow: StateFlow<AgentRuntimeState>,
         onSubmitCommand: (String, Set<String>?) -> Unit,
+        onRunMacroSkill: (SkillDefinition, Set<String>?) -> Unit = { _, _ -> },
         onTogglePause: () -> Unit,
         onEmergencyStop: () -> Unit,
         onApprove: () -> Unit,
@@ -212,6 +223,7 @@ class RuntimeOverlayManager(
         mainScope.launch {
             callbacks = OverlayCallbacks(
                 onSubmitCommand = onSubmitCommand,
+                onRunMacroSkill = onRunMacroSkill,
                 onTogglePause = onTogglePause,
                 onEmergencyStop = onEmergencyStop,
                 onApprove = onApprove,
@@ -286,6 +298,7 @@ class RuntimeOverlayManager(
                         overlayPreferencesRepository.setSelectedMcpServerIds(null)
                     },
                     onRecentCommandSelected = { command -> _quickInputText.value = command },
+                    onRunMacroSkill = { skill -> runMacroFromQuickInput(skill) },
                     onSubmitCommand = { text -> submitQuickInput(text) },
                     onTogglePause = { callbacks?.onTogglePause?.invoke() },
                     onEmergencyStop = { callbacks?.onEmergencyStop?.invoke() },
@@ -732,6 +745,18 @@ class RuntimeOverlayManager(
         val selected = overlayPreferencesRepository.selectedMcpServerIds.value ?: return null
         val normalized = selected.intersect(allIds)
         return if (normalized == allIds) null else normalized
+    }
+
+    private fun runMacroFromQuickInput(skill: SkillDefinition) {
+        if (_overlayMode.value != OverlayMode.QUICK_INPUT) return
+        val selected = effectiveSelectedMcpServerIds()
+        cancelVoiceInternal()
+        _permissionNotice.value = null
+        _quickInputText.value = ""
+        callbacks?.onRunMacroSkill?.invoke(skill, selected)
+        if (_overlayMode.value == OverlayMode.QUICK_INPUT) {
+            updateOverlayModeInternal(OverlayMode.RUNNING)
+        }
     }
 
     private fun submitQuickInput(rawText: String) {

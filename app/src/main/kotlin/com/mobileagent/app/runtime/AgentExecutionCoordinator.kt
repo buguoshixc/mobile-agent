@@ -364,6 +364,12 @@ class AgentExecutionCoordinator(
 
                 eventFlow.collect { event ->
                     when (event) {
+                        is AgentRunEvent.MacroHandoff -> {
+                            _runtimeState.update {
+                                it.copy(activeMacroName = null)
+                            }
+                        }
+
                         is AgentRunEvent.StateChanged -> {
                             _runtimeState.update {
                                 it.copy(

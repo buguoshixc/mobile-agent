@@ -312,6 +312,9 @@ class MacroReplayEngineTest {
         assertEquals(2, llm.callCount)
         assertTrue(gateway.actions.contains("open_app:com.demo.meituan"))
         assertTrue(gateway.actions.contains("click_node:关闭广告弹窗"))
+        val handoffEvent = events.filterIsInstance<AgentRunEvent.MacroHandoff>().singleOrNull()
+        assertNotNull(handoffEvent)
+        assertEquals("美团外卖", handoffEvent!!.macroName)
         val handoffPromptSent = llm.capturedRequests.first().messages.last().textContent
         assertTrue(handoffPromptSent.contains("第 1 步已完成"))
         assertTrue(handoffPromptSent.contains("外卖"))

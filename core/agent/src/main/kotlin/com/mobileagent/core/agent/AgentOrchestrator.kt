@@ -55,6 +55,7 @@ data class AgentRunConfig(
     val initialForegroundPackage: String? = null,
     val startingStepIndex: Int = 0,
     val convergenceWarningRemainingSteps: Int = 3,
+    val startedAtOverride: Long? = null,
 )
 
 sealed interface AgentRunEvent {
@@ -62,6 +63,12 @@ sealed interface AgentRunEvent {
         val runId: String,
         val state: AgentState,
         val statusMessage: String,
+    ) : AgentRunEvent
+
+    data class MacroHandoff(
+        val runId: String,
+        val macroName: String,
+        val reason: String,
     ) : AgentRunEvent
 
     data class TextDelta(
@@ -130,7 +137,7 @@ class AgentOrchestrator(
         pauseController: RunPauseController? = null,
         deviceGateway: DeviceAutomationGateway? = null,
     ): Flow<AgentRunEvent> = flow {
-        val startedAt = System.currentTimeMillis()
+        val startedAt = config.startedAtOverride ?: System.currentTimeMillis()
         var totalUsage = TokenUsage()
         var stepIndex = config.startingStepIndex.coerceAtLeast(0)
         val stuckDetector = StuckDetector(config.stuckThreshold)

@@ -486,6 +486,13 @@ class MacroReplayEngine(
             }
 
             emit(
+                AgentRunEvent.MacroHandoff(
+                    runId = runId,
+                    macroName = plan.name,
+                    reason = reason,
+                ),
+            )
+            emit(
                 AgentRunEvent.StateChanged(
                     runId = runId,
                     state = AgentState.PLANNING,
@@ -524,7 +531,9 @@ class MacroReplayEngine(
                 routing = routing,
                 approvalHandler = approvalHandler,
                 config = config.copy(
+                    maxSteps = maxOf(config.maxSteps, stepIndex + MIN_HANDOFF_RECOVERY_STEPS),
                     startingStepIndex = stepIndex,
+                    startedAtOverride = startedAt,
                     initialForegroundPackage = latestScreen?.foregroundApp?.packageName
                         ?: config.initialForegroundPackage,
                 ),
@@ -852,5 +861,9 @@ class MacroReplayEngine(
         }
         appendLine()
         append("请基于当前界面直接处理弹窗/异常并继续完成剩余目标；若需重新查看界面可调用 device.get_screen。")
+    }
+
+    private companion object {
+        const val MIN_HANDOFF_RECOVERY_STEPS = 6
     }
 }

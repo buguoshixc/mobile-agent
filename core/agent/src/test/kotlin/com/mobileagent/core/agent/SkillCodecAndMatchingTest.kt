@@ -209,4 +209,45 @@ class SkillCodecAndMatchingTest {
         assertEquals(MacroStepType.MCP_TOOL, plan.steps[2].actionType)
         assertEquals(listOf("mcp.notion.append_note"), skill.mcpTools)
     }
+
+    @Test
+    fun macroPlanExtractorParsesOptionalViewIdFromCompactTreeSnapshot() {
+        val run = ExecutionRun(
+            id = "run_101",
+            sessionId = "sess_1",
+            status = AgentState.COMPLETED,
+            plannerModel = "gpt-4o",
+        )
+        val treeWithViewId = """
+            App: 示例商城 (com.demo.shop) | Screen: 1000x2000
+            [1] btn "立即搜索" (100,200,300,400) [clickable, id=com.demo.shop:id/btn_search]
+        """.trimIndent()
+        val steps = listOf(
+            ExecutionStep(
+                id = "s0",
+                runId = run.id,
+                stepIndex = 0,
+                stepType = ExecutionStepType.TOOL_CALL,
+                foregroundPackage = "com.demo.shop",
+                uiTreeSnapshot = treeWithViewId,
+                toolName = DeviceToolNames.GET_SCREEN,
+                toolArgsJson = "{}",
+                toolResultJson = """{"success":true}""",
+            ),
+            ExecutionStep(
+                id = "s1",
+                runId = run.id,
+                stepIndex = 1,
+                stepType = ExecutionStepType.TOOL_CALL,
+                foregroundPackage = "com.demo.shop",
+                uiTreeSnapshot = treeWithViewId,
+                toolName = DeviceToolNames.CLICK_NODE,
+                toolArgsJson = """{"node_id":1}""",
+                toolResultJson = """{"success":true}""",
+            ),
+        )
+        val plan = MacroPlanExtractor.extractFromTrace(run, steps, name = "搜索宏")
+        assertNotNull(plan)
+        assertEquals("com.demo.shop:id/btn_search", plan!!.steps.single().selector?.viewId)
+    }
 }

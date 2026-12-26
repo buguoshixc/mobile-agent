@@ -182,6 +182,13 @@ class AgentForegroundService : LifecycleService() {
                     activeMcpServerIds = selectedMcpIds,
                 )
             },
+            onRunMacroSkill = { skill, selectedMcpIds ->
+                coordinator.startSkillMacro(
+                    skill = skill,
+                    sessionId = null,
+                    activeMcpServerIds = selectedMcpIds,
+                )
+            },
             onTogglePause = { coordinator.togglePause() },
             onEmergencyStop = { handleEmergencyStop() },
             onApprove = { coordinator.respondApproval(approved = true) },
