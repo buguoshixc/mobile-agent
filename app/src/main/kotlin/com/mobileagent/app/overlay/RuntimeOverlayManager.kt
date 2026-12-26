@@ -3,7 +3,6 @@ package com.mobileagent.app.overlay
 import android.content.Context
 import android.content.Intent
 import android.graphics.PixelFormat
-import android.os.Build
 import android.provider.Settings
 import android.view.Choreographer
 import android.view.ContextThemeWrapper
@@ -484,16 +483,14 @@ class RuntimeOverlayManager(
         if (OverlayWindowFocusPolicy.watchesOutsideTouch(mode, hidden)) {
             flags = flags or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            params.fitInsetsTypes = if (fitIme) {
-                WindowInsets.Type.statusBars() or
-                    WindowInsets.Type.navigationBars() or
-                    WindowInsets.Type.ime()
-            } else {
-                WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
-            }
-            params.isFitInsetsIgnoringVisibility = false
+        params.fitInsetsTypes = if (fitIme) {
+            WindowInsets.Type.statusBars() or
+                WindowInsets.Type.navigationBars() or
+                WindowInsets.Type.ime()
+        } else {
+            WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars()
         }
+        params.isFitInsetsIgnoringVisibility = false
         when (mode) {
             OverlayMode.HIDDEN -> Unit
 

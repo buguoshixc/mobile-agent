@@ -58,4 +58,24 @@ class ChatMarkdownParserTest {
         assertTrue(spans.all { it is InlineMarkdownSpan.Plain })
         assertEquals("2 * 3 = 6 and `unclosed", spans.joinToString("") { (it as InlineMarkdownSpan.Plain).text })
     }
+
+    @Test
+    fun parsesBlockquotesAndHorizontalDividers() {
+        val sample = """
+            > 第一行引用
+            > 第二行引用
+            ---
+            正文内容
+        """.trimIndent()
+
+        val blocks = ChatMarkdownParser.parseBlocks(sample)
+        assertEquals(
+            listOf(
+                MarkdownBlock.Blockquote("第一行引用\n第二行引用"),
+                MarkdownBlock.Divider,
+                MarkdownBlock.Paragraph("正文内容"),
+            ),
+            blocks,
+        )
+    }
 }

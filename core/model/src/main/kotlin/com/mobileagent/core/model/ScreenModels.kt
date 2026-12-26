@@ -138,4 +138,46 @@ data class ScreenState(
         compactNodes
             .filter { it.normalizedBounds.contains(normX, normY) }
             .minByOrNull { it.normalizedBounds.area }
+
+    /**
+     * Enriches [compactTreeText] with per-node `id=<viewId>` annotations from [compactNodes] for
+     * persisted execution trace snapshots and deterministic macro extraction, without adding
+     * verbose resource ID tokens to LLM prompts.
+     */
+    fun buildAuditTreeSnapshot(): String {
+        if (compactTreeText.isBlank() || compactNodes.isEmpty()) return compactTreeText
+        val viewIdByNodeId = buildMap {
+            for (node in compactNodes) {
+                val sanitized = node.viewId
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.replace(AUDIT_VIEW_ID_UNSAFE_REGEX, "_")
+                if (sanitized != null) {
+                    put(node.nodeId, sanitized)
+                }
+            }
+        }
+        if (viewIdByNodeId.isEmpty()) return compactTreeText
+
+        return compactTreeText.lineSequence().joinToString("\n") { line ->
+            val nodeId = AUDIT_NODE_PREFIX_REGEX
+                .find(line.trimStart())
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.toIntOrNull()
+            val viewId = nodeId?.let { viewIdByNodeId[it] }
+            val suffix = line.substringAfterLast(')', missingDelimiterValue = "")
+            if (viewId != null && !AUDIT_VIEW_ID_ATTR_REGEX.containsMatchIn(suffix)) {
+                "$line id=$viewId"
+            } else {
+                line
+            }
+        }
+    }
+
+    companion object {
+        private val AUDIT_NODE_PREFIX_REGEX = Regex("""^\[(\d+)]\s+""")
+        private val AUDIT_VIEW_ID_ATTR_REGEX = Regex("""\bid=[^\s,\]]+""")
+        private val AUDIT_VIEW_ID_UNSAFE_REGEX = Regex("""[\s,\]]+""")
+    }
 }

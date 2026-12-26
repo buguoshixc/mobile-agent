@@ -250,4 +250,84 @@ class SkillCodecAndMatchingTest {
         assertNotNull(plan)
         assertEquals("com.demo.shop:id/btn_search", plan!!.steps.single().selector?.viewId)
     }
+
+    @Test
+    fun screenStateAuditTreeSnapshotEndToEndPreservesViewIdForMacroExtraction() {
+        val rawTree = """
+            App: 示例商城 (com.demo.shop) | Screen: 1000x2000
+            [1] btn "订单 id=42" (100,200,300,400) [clickable]
+            [2] text "提示" (10,20,200,60)
+        """.trimIndent()
+        val screen = com.mobileagent.core.model.ScreenState(
+            foregroundApp = com.mobileagent.core.model.ForegroundAppInfo(
+                packageName = "com.demo.shop",
+                appName = "示例商城",
+            ),
+            width = 1000,
+            height = 2000,
+            compactNodes = listOf(
+                com.mobileagent.core.model.CompactUiNode(
+                    nodeId = 1,
+                    nodeKey = "n1",
+                    role = "btn",
+                    label = "订单 id=42",
+                    bounds = com.mobileagent.core.model.UiBounds(100, 200, 300, 400),
+                    normalizedBounds = com.mobileagent.core.model.NormalizedBounds(100, 100, 300, 200),
+                    isClickable = true,
+                    viewId = "com.demo.shop:id/order_confirm",
+                ),
+                com.mobileagent.core.model.CompactUiNode(
+                    nodeId = 2,
+                    nodeKey = "n2",
+                    role = "text",
+                    label = "提示",
+                    bounds = com.mobileagent.core.model.UiBounds(10, 20, 200, 60),
+                    normalizedBounds = com.mobileagent.core.model.NormalizedBounds(10, 10, 200, 30),
+                    viewId = null,
+                ),
+            ),
+            compactTreeText = rawTree,
+        )
+
+        val auditSnapshot = screen.buildAuditTreeSnapshot()
+        // Prompt text itself remains unmodified (no extra tokens sent to LLM).
+        assertEquals(rawTree, screen.compactTreeText)
+        assertTrue(auditSnapshot.contains("id=com.demo.shop:id/order_confirm"))
+
+        val run = ExecutionRun(
+            id = "run_102",
+            sessionId = "sess_1",
+            status = AgentState.COMPLETED,
+            plannerModel = "gpt-4o",
+        )
+        val steps = listOf(
+            ExecutionStep(
+                id = "s0",
+                runId = run.id,
+                stepIndex = 0,
+                stepType = ExecutionStepType.TOOL_CALL,
+                foregroundPackage = "com.demo.shop",
+                uiTreeSnapshot = auditSnapshot,
+                toolName = DeviceToolNames.GET_SCREEN,
+                toolArgsJson = "{}",
+                toolResultJson = """{"success":true}""",
+            ),
+            ExecutionStep(
+                id = "s1",
+                runId = run.id,
+                stepIndex = 1,
+                stepType = ExecutionStepType.TOOL_CALL,
+                foregroundPackage = "com.demo.shop",
+                uiTreeSnapshot = auditSnapshot,
+                toolName = DeviceToolNames.CLICK_NODE,
+                toolArgsJson = """{"node_id":1}""",
+                toolResultJson = """{"success":true}""",
+            ),
+        )
+        val plan = MacroPlanExtractor.extractFromTrace(run, steps, name = "订单确认宏")
+        assertNotNull(plan)
+        val selector = plan!!.steps.single().selector
+        assertEquals("com.demo.shop:id/order_confirm", selector?.viewId)
+        assertEquals("订单 id=42", selector?.label)
+    }
 }

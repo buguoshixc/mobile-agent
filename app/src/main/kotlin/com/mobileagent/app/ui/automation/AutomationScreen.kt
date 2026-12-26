@@ -1109,6 +1109,8 @@ private fun openAppDetailsSettings(context: Context) {
     tryLaunchSettings(context, intent)
 }
 
+// Accessibility/overlay automation agents explicitly guide users to system battery exemption settings.
+@SuppressLint("BatteryLife")
 private fun launchRomIntentTargets(context: Context, targets: List<RomIntentTarget>): Boolean {
     for (target in targets) {
         val intent = when {

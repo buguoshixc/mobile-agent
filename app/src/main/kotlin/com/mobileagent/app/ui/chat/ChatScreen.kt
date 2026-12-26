@@ -172,6 +172,7 @@ fun ChatScreen(
 
     var inputText by remember { mutableStateOf("") }
     var showSessionMenu by remember { mutableStateOf(false) }
+    var showMacroMenu by remember { mutableStateOf(false) }
     var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
     var renameDraft by remember { mutableStateOf("") }
     var overlayPermissionMessage by remember { mutableStateOf<String?>(null) }
@@ -270,6 +271,60 @@ fun ChatScreen(
                 }
             },
             actions = {
+                if (macroSkills.isNotEmpty()) {
+                    Box {
+                        IconButton(
+                            onClick = { showMacroMenu = true },
+                            enabled = !runState.isRunning,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Bolt,
+                                contentDescription = "一键快捷宏",
+                                tint = if (runState.isRunning) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showMacroMenu,
+                            onDismissRequest = { showMacroMenu = false },
+                        ) {
+                            macroSkills.forEach { skill ->
+                                val stepCount = skill.macroPlan?.steps?.size ?: 0
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = skill.name,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                fontWeight = FontWeight.Medium,
+                                            )
+                                            Text(
+                                                text = "零 Token 快路径 · $stepCount 步",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.Bolt,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                        )
+                                    },
+                                    onClick = {
+                                        showMacroMenu = false
+                                        viewModel.runMacroSkill(skill)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
                 IconButton(
                     onClick = {
                         if (floatingBallEnabled) {
@@ -1298,9 +1353,9 @@ private fun LiveRunCard(
                     color = colors.surfaceContainer,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = runState.streamingText,
-                        style = MaterialTheme.typography.bodyMedium,
+                    ChatMarkdownText(
+                        content = runState.streamingText,
+                        textColor = colors.onSurface,
                         modifier = Modifier.padding(12.dp),
                     )
                 }
