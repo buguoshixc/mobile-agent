@@ -91,6 +91,7 @@ import com.mobileagent.app.rom.RomFamily
 import com.mobileagent.app.rom.RomIntentTarget
 import com.mobileagent.app.ui.trace.formatByteSize
 import com.mobileagent.automation.ControllerBackend
+import com.mobileagent.core.data.repository.OverlayPreferencesRepository
 import com.mobileagent.core.model.ExecutionDisplayMode
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolRiskHint
@@ -263,6 +264,12 @@ fun AutomationScreen(
                     onRequestPermission = viewModel::requestShizukuPermission,
                     onSelectBackend = viewModel::setPreferredBackend,
                     onSelectDisplayMode = viewModel::setExecutionDisplayMode,
+                )
+            }
+            item(key = "step-budget") {
+                StepBudgetCard(
+                    maxAgentSteps = uiState.maxAgentSteps,
+                    onSelectMaxSteps = viewModel::setMaxAgentSteps,
                 )
             }
             item(key = "diagnostic") {
@@ -805,6 +812,60 @@ private fun ShizukuBackendCard(
                     enabled = !uiState.shizukuPermissionGranted,
                 ) {
                     Text(if (uiState.shizukuPermissionGranted) "已授权" else "请求 Shizuku 权限")
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StepBudgetCard(
+    maxAgentSteps: Int,
+    onSelectMaxSteps: (Int) -> Unit,
+) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Text(
+                        text = "单次任务步数预算（Step Budget）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "限制单次 ReAct 编排最大步数，剩余不足 3 步时自动注入收敛提醒，防止死循环或异常耗尽 Token。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                StatusBadge(
+                    granted = true,
+                    text = "${maxAgentSteps} 步",
+                )
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                OverlayPreferencesRepository.STEP_BUDGET_PRESETS.forEach { preset ->
+                    val label = if (preset == OverlayPreferencesRepository.DEFAULT_MAX_AGENT_STEPS) {
+                        "${preset} 步（推荐）"
+                    } else {
+                        "${preset} 步"
+                    }
+                    FilterChip(
+                        selected = maxAgentSteps == preset,
+                        onClick = { onSelectMaxSteps(preset) },
+                        label = { Text(label) },
+                    )
                 }
             }
         }

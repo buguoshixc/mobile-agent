@@ -14,6 +14,7 @@ import com.mobileagent.app.ui.trace.TraceInspectorViewModel
 import com.mobileagent.app.voice.AndroidSpeechRecognizerEngine
 import com.mobileagent.app.voice.RemoteAsrEngine
 import com.mobileagent.app.voice.VoiceInputCoordinator
+import com.mobileagent.automation.ControllerBackend
 import com.mobileagent.automation.DeviceController
 import com.mobileagent.automation.DeviceControllerRouter
 import com.mobileagent.automation.OverlayAvoidanceController
@@ -125,10 +126,24 @@ val appModule = module {
         )
     }
     single {
+        val prefs = get<OverlayPreferencesRepository>()
         DeviceControllerRouter(
             accessibilityController = get<AccessibilityDeviceController>(),
             shizukuController = get<ShizukuDeviceController>(),
-        )
+        ).apply {
+            val savedBackend = if (
+                prefs.preferredBackendName.value.equals(
+                    OverlayPreferencesRepository.BACKEND_SHIZUKU,
+                    ignoreCase = true,
+                )
+            ) {
+                ControllerBackend.SHIZUKU
+            } else {
+                ControllerBackend.ACCESSIBILITY
+            }
+            setPreferredBackend(savedBackend)
+            setExecutionDisplayMode(prefs.executionDisplayMode.value)
+        }
     }
     single<DeviceController> { get<DeviceControllerRouter>() }
 

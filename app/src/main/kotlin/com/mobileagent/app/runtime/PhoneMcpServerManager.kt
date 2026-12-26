@@ -89,6 +89,9 @@ class PhoneMcpServerManager(
     @Volatile
     private var inFlightCallJob: Job? = null
 
+    @Volatile
+    private var localRunActiveProvider: () -> Boolean = { false }
+
     val config: StateFlow<PhoneMcpServerConfig> = repository.config
 
     private val _status = MutableStateFlow(PhoneMcpServerStatus(port = repository.config.value.port))
@@ -134,6 +137,33 @@ class PhoneMcpServerManager(
         )
     }
 
+    fun setLocalRunActiveProvider(provider: () -> Boolean) {
+        localRunActiveProvider = provider
+    }
+
+    suspend fun restoreDisplayModeAfterLocalRun(localRunStartedVirtualDisplay: Boolean) {
+        lifecycleMutex.withLock {
+            withContext(Dispatchers.IO) {
+                if (!_status.value.isRunning) {
+                    if (localRunStartedVirtualDisplay) {
+                        runCatching { deviceRouter.releaseVirtualDisplay() }
+                    }
+                    return@withContext
+                }
+                val cfg = repository.config.value
+                if (cfg.useVirtualDisplay) {
+                    val vdState = deviceRouter.prepareDisplayForRun(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+                    ownsVirtualDisplay = vdState.isVirtualDisplayActive
+                } else {
+                    ownsVirtualDisplay = false
+                    if (localRunStartedVirtualDisplay) {
+                        runCatching { deviceRouter.releaseVirtualDisplay() }
+                    }
+                }
+            }
+        }
+    }
+
     suspend fun updateConfig(
         port: Int? = null,
         mdnsEnabled: Boolean? = null,
@@ -149,9 +179,18 @@ class PhoneMcpServerManager(
             )
         }
         if (_status.value.isRunning) {
-            // Restart cleanly to apply port / mDNS / virtual display changes.
-            stopServer(updatePreference = false)
-            startServer(updated)
+            if (localRunActiveProvider()) {
+                _status.update {
+                    it.copy(
+                        port = updated.port,
+                        lastCallSummary = "配置已保存，待当前本地任务结束后生效",
+                    )
+                }
+            } else {
+                // Restart cleanly to apply port / mDNS / virtual display changes.
+                stopServer(updatePreference = false)
+                startServer(updated)
+            }
         } else {
             _status.update { it.copy(port = updated.port, lanIp = resolveLanIpv4Address()) }
         }
@@ -168,7 +207,7 @@ class PhoneMcpServerManager(
                     val lanIp = resolveLanIpv4Address()
                         ?: error("未检测到局域网 Wi-Fi/以太网 IPv4 地址，请先连接局域网后再开启手机 MCP Server")
 
-                    if (cfg.useVirtualDisplay) {
+                    if (cfg.useVirtualDisplay && !localRunActiveProvider()) {
                         val vdState = deviceRouter.prepareDisplayForRun(ExecutionDisplayMode.VIRTUAL_DISPLAY)
                         ownsVirtualDisplay = vdState.isVirtualDisplayActive
                     } else {
@@ -277,6 +316,15 @@ class PhoneMcpServerManager(
             arguments: JsonObject,
             sessionId: String?,
         ): PhoneMcpToolCallResult = callMutex.withLock {
+            if (localRunActiveProvider()) {
+                val busyMsg = "手机端正在执行本地 Agent 任务，暂不接受远程 MCP 操屏调用，请等待本地任务完成或急停后再试"
+                _status.update { it.copy(lastCallSummary = busyMsg) }
+                return@withLock PhoneMcpToolCallResult(busyMsg, isError = true)
+            }
+            if (ownsVirtualDisplay && !deviceRouter.displaySessionState.value.isVirtualDisplayActive) {
+                val restored = deviceRouter.prepareDisplayForRun(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+                ownsVirtualDisplay = restored.isVirtualDisplayActive
+            }
             val tool = exposedToolsByName[name]
                 ?: return@withLock PhoneMcpToolCallResult("未找到工具: $name", isError = true)
 

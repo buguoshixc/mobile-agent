@@ -65,6 +65,7 @@ data class AutomationUiState(
     val preferredBackend: ControllerBackend = ControllerBackend.ACCESSIBILITY,
     val activeBackend: ControllerBackend? = null,
     val executionDisplayMode: ExecutionDisplayMode = ExecutionDisplayMode.MAIN_SCREEN,
+    val maxAgentSteps: Int = OverlayPreferencesRepository.DEFAULT_MAX_AGENT_STEPS,
     val displaySession: VirtualDisplaySessionState = VirtualDisplaySessionState(),
     val deviceGatewayAvailable: Boolean = false,
     val deviceManufacturerModel: String = "",
@@ -119,7 +120,9 @@ class AutomationViewModel(
             detectedRomFamily = detectedFamily,
             selectedRomFamily = detectedFamily,
             floatingBallEnabled = overlayPreferencesRepository.floatingBallEnabled.value,
+            preferredBackend = parseControllerBackend(overlayPreferencesRepository.preferredBackendName.value),
             executionDisplayMode = overlayPreferencesRepository.executionDisplayMode.value,
+            maxAgentSteps = overlayPreferencesRepository.maxAgentSteps.value,
             displaySession = deviceRouter.displaySessionState.value,
         ),
     )
@@ -127,6 +130,9 @@ class AutomationViewModel(
 
     init {
         toolRegistry.registerAll(DeviceToolFactory.createAll(deviceGateway))
+        deviceRouter.setPreferredBackend(
+            parseControllerBackend(overlayPreferencesRepository.preferredBackendName.value),
+        )
         deviceRouter.setExecutionDisplayMode(overlayPreferencesRepository.executionDisplayMode.value)
         viewModelScope.launch {
             AccessibilityServiceHolder.isConnected.collect { connected ->
@@ -139,8 +145,20 @@ class AutomationViewModel(
             }
         }
         viewModelScope.launch {
+            overlayPreferencesRepository.preferredBackendName.collect { name ->
+                val backend = parseControllerBackend(name)
+                deviceRouter.setPreferredBackend(backend)
+                _uiState.update { it.copy(preferredBackend = backend) }
+            }
+        }
+        viewModelScope.launch {
             overlayPreferencesRepository.executionDisplayMode.collect { mode ->
                 _uiState.update { it.copy(executionDisplayMode = mode) }
+            }
+        }
+        viewModelScope.launch {
+            overlayPreferencesRepository.maxAgentSteps.collect { steps ->
+                _uiState.update { it.copy(maxAgentSteps = steps) }
             }
         }
         viewModelScope.launch {
@@ -248,9 +266,29 @@ class AutomationViewModel(
     }
 
     fun setPreferredBackend(backend: ControllerBackend) {
+        overlayPreferencesRepository.setPreferredBackendName(backend.name)
         deviceRouter.setPreferredBackend(backend)
-        _uiState.update { it.copy(preferredBackend = backend) }
+        _uiState.update {
+            it.copy(
+                preferredBackend = backend,
+                statusMessage = when (backend) {
+                    ControllerBackend.ACCESSIBILITY -> "已将首选操屏后端设为无障碍服务（重启后保持）"
+                    ControllerBackend.SHIZUKU -> "已将首选操屏后端设为 Shizuku 增强（重启后保持）"
+                },
+            )
+        }
         refreshStatus()
+    }
+
+    fun setMaxAgentSteps(maxSteps: Int) {
+        overlayPreferencesRepository.setMaxAgentSteps(maxSteps)
+        val clamped = overlayPreferencesRepository.maxAgentSteps.value
+        _uiState.update {
+            it.copy(
+                maxAgentSteps = clamped,
+                statusMessage = "已将单次任务步数上限设为 $clamped 步（接近上限将自动提醒模型收敛）",
+            )
+        }
     }
 
     fun setExecutionDisplayMode(mode: ExecutionDisplayMode) {
@@ -375,6 +413,13 @@ class AutomationViewModel(
             false
         }
     }
+
+    private fun parseControllerBackend(raw: String): ControllerBackend =
+        if (raw.equals(OverlayPreferencesRepository.BACKEND_SHIZUKU, ignoreCase = true)) {
+            ControllerBackend.SHIZUKU
+        } else {
+            ControllerBackend.ACCESSIBILITY
+        }
 
     private companion object {
         const val MAX_DIAGNOSTIC_TREE_CHARS = 4000

@@ -424,4 +424,135 @@ class OrchestratorHardeningTest {
         streamJob.join()
         assertEquals(AgentState.CANCELLED, cancelledStreamRun?.status)
     }
+
+    @Test
+    fun orchestratorInjectsConvergenceWarningOnceWhenApproachingStepBudget() = runTest {
+        val registry = ToolRegistry().apply {
+            register(
+                object : AgentTool {
+                    override val definition = ToolDefinition(
+                        name = "mcp.srv_a.ping",
+                        description = "Ping",
+                        inputSchema = buildJsonObject {},
+                        riskHint = ToolRiskHint.READ_ONLY,
+                        source = ToolSource.MCP,
+                        serverId = "srv_a",
+                        originalName = "ping",
+                    )
+
+                    override suspend fun execute(callId: String, arguments: JsonObject): ToolExecutionResult =
+                        ToolExecutionResult(callId, definition.name, "pong")
+                },
+            )
+        }
+
+        val capturedRequests = mutableListOf<LlmRequest>()
+        val responses = ArrayDeque(
+            listOf(
+                LlmResponse("", listOf(ToolCall("tc1", "mcp.srv_a.ping", buildJsonObject {}))),
+                LlmResponse("", listOf(ToolCall("tc2", "mcp.srv_a.ping", buildJsonObject {}))),
+                LlmResponse("已收敛并总结完成"),
+            ),
+        )
+        val llm = object : LlmGateway {
+            override fun resolveTargetModel(routing: ModelRoutingConfig, request: LlmRequest) = routing.planner
+            override suspend fun complete(routing: ModelRoutingConfig, request: LlmRequest) = responses.removeFirst()
+            override fun stream(routing: ModelRoutingConfig, request: LlmRequest): Flow<LlmStreamEvent> = flow {
+                capturedRequests.add(request)
+                emit(LlmStreamEvent.Completed(responses.removeFirst()))
+            }
+
+            override suspend fun testConnection(
+                profile: ModelProfile,
+                apiKey: String,
+                customHeaders: Map<String, String>,
+            ) = ConnectionTestResult(true, 1, "ok", profile.modelId)
+        }
+
+        val events = mutableListOf<AgentRunEvent>()
+        AgentOrchestrator(llm, registry).run(
+            sessionId = "sess-budget",
+            history = emptyList(),
+            userMessage = LlmMessage.user("检查状态"),
+            routing = routing,
+            approvalHandler = FlowApprovalHandler(),
+            config = AgentRunConfig(maxSteps = 5, convergenceWarningRemainingSteps = 3),
+        ).collect { events.add(it) }
+
+        val finished = events.filterIsInstance<AgentRunEvent.RunFinished>().single()
+        assertEquals(AgentState.COMPLETED, finished.run.status)
+        assertEquals("已收敛并总结完成", finished.finalAnswer)
+        assertEquals(3, capturedRequests.size)
+
+        // Turn 1 (stepIndex=0): no convergence warning on first turn
+        assertFalse(
+            capturedRequests[0].messages.any { it.textContent.contains("系统步数预算提醒") },
+        )
+        // Turn 2 (stepIndex=2, remaining=3): warning injected once
+        val turn2Warnings = capturedRequests[1].messages.count { it.textContent.contains("系统步数预算提醒") }
+        assertEquals(1, turn2Warnings)
+        assertTrue(
+            capturedRequests[1].messages.any { it.textContent.contains("仅剩 3 步") },
+        )
+        // Turn 3 (stepIndex=4, remaining=1): warning is NOT duplicated
+        val turn3Warnings = capturedRequests[2].messages.count { it.textContent.contains("系统步数预算提醒") }
+        assertEquals(1, turn3Warnings)
+    }
+
+    @Test
+    fun orchestratorSkipsConvergenceWarningWhenThresholdDisabled() = runTest {
+        val registry = ToolRegistry().apply {
+            register(
+                object : AgentTool {
+                    override val definition = ToolDefinition(
+                        name = "mcp.srv_a.ping",
+                        description = "Ping",
+                        inputSchema = buildJsonObject {},
+                        riskHint = ToolRiskHint.READ_ONLY,
+                        source = ToolSource.MCP,
+                        serverId = "srv_a",
+                        originalName = "ping",
+                    )
+
+                    override suspend fun execute(callId: String, arguments: JsonObject): ToolExecutionResult =
+                        ToolExecutionResult(callId, definition.name, "pong")
+                },
+            )
+        }
+        val capturedRequests = mutableListOf<LlmRequest>()
+        val responses = ArrayDeque(
+            listOf(
+                LlmResponse("", listOf(ToolCall("tc1", "mcp.srv_a.ping", buildJsonObject {}))),
+                LlmResponse("done"),
+            ),
+        )
+        val llm = object : LlmGateway {
+            override fun resolveTargetModel(routing: ModelRoutingConfig, request: LlmRequest) = routing.planner
+            override suspend fun complete(routing: ModelRoutingConfig, request: LlmRequest) = responses.removeFirst()
+            override fun stream(routing: ModelRoutingConfig, request: LlmRequest): Flow<LlmStreamEvent> = flow {
+                capturedRequests.add(request)
+                emit(LlmStreamEvent.Completed(responses.removeFirst()))
+            }
+
+            override suspend fun testConnection(
+                profile: ModelProfile,
+                apiKey: String,
+                customHeaders: Map<String, String>,
+            ) = ConnectionTestResult(true, 1, "ok", profile.modelId)
+        }
+
+        AgentOrchestrator(llm, registry).run(
+            sessionId = "sess-budget-off",
+            history = emptyList(),
+            userMessage = LlmMessage.user("检查"),
+            routing = routing,
+            approvalHandler = FlowApprovalHandler(),
+            config = AgentRunConfig(maxSteps = 4, convergenceWarningRemainingSteps = 0),
+        ).collect { }
+
+        assertEquals(2, capturedRequests.size)
+        assertFalse(
+            capturedRequests.last().messages.any { it.textContent.contains("系统步数预算提醒") },
+        )
+    }
 }

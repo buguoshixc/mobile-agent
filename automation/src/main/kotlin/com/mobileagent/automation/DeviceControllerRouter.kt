@@ -147,10 +147,17 @@ class DeviceControllerRouter(
     /**
      * Moves [packageName] from the background VirtualDisplay onto the physical main screen
      * (Display 0) so the user can handle login/payment/CAPTCHA/FLAG_SECURE manually.
+     *
+     * When a VirtualDisplay session is active and the app is successfully moved to Display 0,
+     * this router also transitions the active display session back to [ExecutionDisplayMode.MAIN_SCREEN]
+     * (Display 0) so subsequent screen captures and actions after takeover resume operate on the
+     * main screen instead of the now-empty virtual display.
      */
     suspend fun bringAppToMainScreen(packageName: String): ActionResult {
         val pkg = packageName.trim()
         if (pkg.isEmpty()) return ActionResult.Failure("目标应用包名为空")
+        val wasVirtual = isVirtualDisplaySessionActive()
+        val configuredMode = _displaySessionState.value.configuredMode
         val vdController = shizukuController as? VirtualDisplayCapableController
         if (vdController != null && safeIsAvailable(vdController)) {
             val moved = try {
@@ -161,11 +168,24 @@ class DeviceControllerRouter(
                 ActionResult.Failure(t.message ?: t.javaClass.simpleName)
             }
             if (moved is ActionResult.Success) {
+                if (wasVirtual) {
+                    degradeToMainScreen(
+                        configuredMode = configuredMode,
+                        reason = "已将 $pkg 切回主屏供人工接管，后续步骤将在主屏继续执行",
+                    )
+                }
                 return moved
             }
         }
         if (safeIsAvailable(accessibilityController)) {
-            return accessibilityController.openApp(pkg)
+            val opened = accessibilityController.openApp(pkg)
+            if (opened is ActionResult.Success && wasVirtual) {
+                degradeToMainScreen(
+                    configuredMode = configuredMode,
+                    reason = "已将 $pkg 切回主屏供人工接管，后续步骤将在主屏继续执行",
+                )
+            }
+            return opened
         }
         return ActionResult.Failure("无法将 $pkg 切回主屏，请手动打开目标应用")
     }

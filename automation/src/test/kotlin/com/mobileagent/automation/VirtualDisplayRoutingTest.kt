@@ -241,4 +241,72 @@ class VirtualDisplayRoutingTest {
         val shot = router.takeScreenshot()
         assertEquals(ScreenshotResult.SecureScreenBlocked, shot)
     }
+
+    @Test
+    fun bringAppToMainScreenTransitionsSessionBackToMainScreenForTakeoverResume() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController()
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+
+        val prepared = router.prepareDisplayForRun()
+        assertTrue(prepared.isVirtualDisplayActive)
+        assertEquals(9, shizuku.targetDisplayId)
+        assertEquals(ActionResult.Success, router.click(100, 100))
+        assertEquals(listOf(9), shizuku.clickDisplayIds)
+
+        val shot = router.takeScreenshot()
+        assertTrue(shot is ScreenshotResult.Success)
+        assertNotNull(router.virtualDisplayPreviewFrame.value)
+
+        // User taps "切回主屏人工接管"
+        assertEquals(ActionResult.Success, router.bringAppToMainScreen("com.virtual.app"))
+        assertEquals(listOf("com.virtual.app"), shizuku.broughtToMainPackages)
+
+        // Session must now route to main screen (Display 0) so resume operates on physical display.
+        val afterTakeoverState = router.displaySessionState.value
+        assertFalse(afterTakeoverState.isVirtualDisplayActive)
+        assertEquals(ExecutionDisplayMode.MAIN_SCREEN, afterTakeoverState.activeMode)
+        assertEquals(0, afterTakeoverState.displayId)
+        assertEquals(0, shizuku.targetDisplayId)
+        assertNull(router.virtualDisplayPreviewFrame.value)
+        assertTrue(afterTakeoverState.fallbackReason.orEmpty().contains("com.virtual.app"))
+
+        // Subsequent screen queries and clicks operate on Display 0, not Display 9.
+        assertEquals(1080 to 2400, router.getDisplaySize())
+        assertEquals("com.main.app", router.getForegroundApp()?.packageName)
+        assertEquals(ActionResult.Success, router.click(300, 400))
+        assertEquals(1, a11y.clickCalls)
+        assertEquals(listOf(9), shizuku.clickDisplayIds)
+
+        // Even when preferred backend is Shizuku, targetDisplayId stays 0 (main display).
+        router.setPreferredBackend(ControllerBackend.SHIZUKU)
+        assertEquals(ActionResult.Success, router.click(320, 420))
+        assertEquals(listOf(9, 0), shizuku.clickDisplayIds)
+    }
+
+    @Test
+    fun mainScreenLocalRunThenRestoreVirtualDisplayRebindsTargetDisplay() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController()
+        val router = DeviceControllerRouter(a11y, shizuku)
+
+        // 1. Phone MCP Server prepares VirtualDisplay
+        val mcpState = router.prepareDisplayForRun(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+        assertTrue(mcpState.isVirtualDisplayActive)
+        assertEquals(9, shizuku.targetDisplayId)
+
+        // 2. Local run temporarily uses MAIN_SCREEN
+        val localState = router.prepareDisplayForRun(ExecutionDisplayMode.MAIN_SCREEN)
+        assertFalse(localState.isVirtualDisplayActive)
+        assertEquals(0, shizuku.targetDisplayId)
+
+        // 3. After local run finishes, Phone MCP restores VIRTUAL_DISPLAY cleanly
+        val restored = router.prepareDisplayForRun(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+        assertTrue(restored.isVirtualDisplayActive)
+        assertEquals(9, restored.displayId)
+        assertEquals(9, shizuku.targetDisplayId)
+        assertEquals(ActionResult.Success, router.click(120, 240))
+        assertEquals(listOf(9), shizuku.clickDisplayIds)
+    }
 }

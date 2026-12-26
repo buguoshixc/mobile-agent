@@ -54,6 +54,7 @@ data class AgentRunConfig(
     val stuckThreshold: Int = 3,
     val initialForegroundPackage: String? = null,
     val startingStepIndex: Int = 0,
+    val convergenceWarningRemainingSteps: Int = 3,
 )
 
 sealed interface AgentRunEvent {
@@ -133,6 +134,7 @@ class AgentOrchestrator(
         var totalUsage = TokenUsage()
         var stepIndex = config.startingStepIndex.coerceAtLeast(0)
         val stuckDetector = StuckDetector(config.stuckThreshold)
+        var convergenceHintInjected = false
 
         fun buildRun(status: AgentState, errorMessage: String? = null, finishedAt: Long? = null): ExecutionRun =
             ExecutionRun(
@@ -422,6 +424,21 @@ class AgentOrchestrator(
                 }
 
                 awaitPauseIfNeeded()
+
+                val remainingSteps = config.maxSteps - stepIndex
+                val warningThreshold = config.convergenceWarningRemainingSteps.coerceAtLeast(0)
+                if (!convergenceHintInjected &&
+                    warningThreshold > 0 &&
+                    stepIndex > config.startingStepIndex &&
+                    remainingSteps in 1..warningThreshold
+                ) {
+                    convergenceHintInjected = true
+                    workingMessages.add(
+                        LlmMessage.user(
+                            "[系统步数预算提醒] 当前任务剩余步数仅剩 $remainingSteps 步（上限 ${config.maxSteps} 步）。请尽快收敛：如已收集到足够信息请直接给出最终答复；若仍需关键人工操作请调用 device.request_human_takeover，避免继续发散探索导致超限中断。",
+                        ),
+                    )
+                }
 
                 val availableTools = toolRegistry.listDefinitions(config.activeMcpServerIds)
                 emit(AgentRunEvent.StateChanged(runId, AgentState.PLANNING, "第 ${stepIndex + 1} 步：模型思考与规划中..."))

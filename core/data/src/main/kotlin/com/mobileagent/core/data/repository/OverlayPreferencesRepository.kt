@@ -29,10 +29,30 @@ class OverlayPreferencesRepository(context: Context) {
     private val _executionDisplayMode = MutableStateFlow(loadExecutionDisplayMode())
     val executionDisplayMode: StateFlow<ExecutionDisplayMode> = _executionDisplayMode.asStateFlow()
 
+    private val _preferredBackendName = MutableStateFlow(loadPreferredBackendName())
+    val preferredBackendName: StateFlow<String> = _preferredBackendName.asStateFlow()
+
+    private val _maxAgentSteps = MutableStateFlow(loadMaxAgentSteps())
+    val maxAgentSteps: StateFlow<Int> = _maxAgentSteps.asStateFlow()
+
     @Synchronized
     fun setExecutionDisplayMode(mode: ExecutionDisplayMode) {
         prefs.edit().putString(KEY_EXECUTION_DISPLAY_MODE, mode.name).apply()
         _executionDisplayMode.value = mode
+    }
+
+    @Synchronized
+    fun setPreferredBackendName(backendName: String) {
+        val normalized = normalizeBackendName(backendName)
+        prefs.edit().putString(KEY_PREFERRED_BACKEND, normalized).apply()
+        _preferredBackendName.value = normalized
+    }
+
+    @Synchronized
+    fun setMaxAgentSteps(maxSteps: Int) {
+        val clamped = clampMaxAgentSteps(maxSteps)
+        prefs.edit().putInt(KEY_MAX_AGENT_STEPS, clamped).apply()
+        _maxAgentSteps.value = clamped
     }
 
     @Synchronized
@@ -92,13 +112,39 @@ class OverlayPreferencesRepository(context: Context) {
         return runCatching { ExecutionDisplayMode.valueOf(raw) }.getOrDefault(ExecutionDisplayMode.MAIN_SCREEN)
     }
 
-    private companion object {
-        const val PREFS_NAME = "mobile_agent_overlay_prefs"
-        const val KEY_FLOATING_BALL_ENABLED = "floatingBallEnabled"
-        const val KEY_RECENT_COMMANDS = "recentCommands"
-        const val KEY_SELECTED_MCP_SERVER_IDS = "selectedMcpServerIds"
-        const val KEY_HAS_CUSTOM_MCP_SELECTION = "hasCustomMcpSelection"
-        const val KEY_EXECUTION_DISPLAY_MODE = "executionDisplayMode"
-        const val MAX_RECENT_COMMANDS = 6
+    private fun loadPreferredBackendName(): String {
+        val raw = prefs.getString(KEY_PREFERRED_BACKEND, null)
+        return normalizeBackendName(raw)
+    }
+
+    private fun loadMaxAgentSteps(): Int {
+        val stored = prefs.getInt(KEY_MAX_AGENT_STEPS, DEFAULT_MAX_AGENT_STEPS)
+        return clampMaxAgentSteps(stored)
+    }
+
+    companion object {
+        const val BACKEND_ACCESSIBILITY = "ACCESSIBILITY"
+        const val BACKEND_SHIZUKU = "SHIZUKU"
+        const val DEFAULT_MAX_AGENT_STEPS = 25
+        const val MIN_MAX_AGENT_STEPS = 10
+        const val MAX_MAX_AGENT_STEPS = 100
+        val STEP_BUDGET_PRESETS = listOf(15, 25, 40, 60)
+
+        fun normalizeBackendName(raw: String?): String = when (raw?.trim()?.uppercase()) {
+            BACKEND_SHIZUKU -> BACKEND_SHIZUKU
+            else -> BACKEND_ACCESSIBILITY
+        }
+
+        fun clampMaxAgentSteps(steps: Int): Int = steps.coerceIn(MIN_MAX_AGENT_STEPS, MAX_MAX_AGENT_STEPS)
+
+        private const val PREFS_NAME = "mobile_agent_overlay_prefs"
+        private const val KEY_FLOATING_BALL_ENABLED = "floatingBallEnabled"
+        private const val KEY_RECENT_COMMANDS = "recentCommands"
+        private const val KEY_SELECTED_MCP_SERVER_IDS = "selectedMcpServerIds"
+        private const val KEY_HAS_CUSTOM_MCP_SELECTION = "hasCustomMcpSelection"
+        private const val KEY_EXECUTION_DISPLAY_MODE = "executionDisplayMode"
+        private const val KEY_PREFERRED_BACKEND = "preferredBackend"
+        private const val KEY_MAX_AGENT_STEPS = "maxAgentSteps"
+        private const val MAX_RECENT_COMMANDS = 6
     }
 }

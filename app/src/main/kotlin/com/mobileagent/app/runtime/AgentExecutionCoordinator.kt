@@ -2,6 +2,7 @@ package com.mobileagent.app.runtime
 
 import android.content.Context
 import com.mobileagent.app.service.AgentForegroundService
+import com.mobileagent.automation.ControllerBackend
 import com.mobileagent.automation.DeviceControllerRouter
 import com.mobileagent.core.agent.AgentOrchestrator
 import com.mobileagent.core.agent.AgentRunConfig
@@ -103,7 +104,11 @@ class AgentExecutionCoordinator(
 
     init {
         registerDeviceTools()
+        deviceRouter.setPreferredBackend(
+            parsePreferredBackend(overlayPreferencesRepository.preferredBackendName.value),
+        )
         deviceRouter.setExecutionDisplayMode(overlayPreferencesRepository.executionDisplayMode.value)
+        phoneMcpServerManager.setLocalRunActiveProvider { _runtimeState.value.isRunning }
         scope.launch {
             approvalHandler.pendingRequest.collect { request ->
                 _runtimeState.update { it.copy(pendingApproval = request) }
@@ -178,6 +183,15 @@ class AgentExecutionCoordinator(
     ) {
         val text = rawText.trim()
         if (text.isEmpty() || _runtimeState.value.isRunning) return
+        val activeRemoteTool = phoneMcpServerManager.status.value.activeToolCall
+        if (!activeRemoteTool.isNullOrBlank()) {
+            _runtimeState.update {
+                it.copy(
+                    errorBanner = "当前正在处理局域网远程 MCP 调用（$activeRemoteTool），请稍候或先断开手机 MCP Server",
+                )
+            }
+            return
+        }
         overlayPreferencesRepository.recordRecentCommand(text)
 
         val currentPhoneMcp = _runtimeState.value.phoneMcpStatus
@@ -304,7 +318,7 @@ class AgentExecutionCoordinator(
                 }
                 val memories = memoryRepository.getEnabledMemories()
                 val runConfig = AgentRunConfig(
-                    maxSteps = 40,
+                    maxSteps = overlayPreferencesRepository.maxAgentSteps.value,
                     activeMcpServerIds = activeMcpServerIds,
                     memories = memories,
                     skills = enabledSkills,
@@ -503,8 +517,10 @@ class AgentExecutionCoordinator(
             } finally {
                 val rid = runId
                 withContext(NonCancellable) {
-                    if (startedVirtualDisplayForRun && !phoneMcpServerManager.status.value.isRunning) {
-                        runCatching { deviceRouter.releaseVirtualDisplay() }
+                    runCatching {
+                        phoneMcpServerManager.restoreDisplayModeAfterLocalRun(
+                            localRunStartedVirtualDisplay = startedVirtualDisplayForRun,
+                        )
                     }
                     if (generation == activeRunGeneration) {
                         activeRunJob = null
@@ -545,7 +561,7 @@ class AgentExecutionCoordinator(
             }
             if (result is com.mobileagent.automation.ActionResult.Success) {
                 _runtimeState.update {
-                    it.copy(statusMessage = "已将 $targetPackage 切回主屏，请完成后点击「我已完成，继续」")
+                    it.copy(statusMessage = "已将 $targetPackage 切回主屏并切换为主屏路由，请完成后点击「我已完成，继续」")
                 }
             } else if (result is com.mobileagent.automation.ActionResult.Failure) {
                 _runtimeState.update { it.copy(statusMessage = result.reason) }
@@ -625,4 +641,11 @@ class AgentExecutionCoordinator(
     private fun registerDeviceTools() {
         toolRegistry.registerAll(DeviceToolFactory.createAll(deviceGateway))
     }
+
+    private fun parsePreferredBackend(raw: String): ControllerBackend =
+        if (raw.equals(OverlayPreferencesRepository.BACKEND_SHIZUKU, ignoreCase = true)) {
+            ControllerBackend.SHIZUKU
+        } else {
+            ControllerBackend.ACCESSIBILITY
+        }
 }
