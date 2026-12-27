@@ -330,4 +330,71 @@ class SkillCodecAndMatchingTest {
         assertEquals("com.demo.shop:id/order_confirm", selector?.viewId)
         assertEquals("订单 id=42", selector?.label)
     }
+
+    @Test
+    fun skillCodecPreservesEmbeddedTripleBackticksAndSanitizesFrontmatterNewlines() {
+        val skillWithBackticks = sampleSkillWithMacro().copy(
+            name = "多行名称\n注入: false",
+            description = "第一行\n第二行",
+            macroPlan = sampleSkillWithMacro().macroPlan!!.copy(
+                steps = listOf(
+                    MacroStep(
+                        stepIndex = 0,
+                        actionType = MacroStepType.INPUT_TEXT,
+                        toolName = DeviceToolNames.INPUT_TEXT,
+                        description = "输入代码块",
+                        textInput = "```kotlin\nprintln(1)\n```",
+                    ),
+                ),
+            ),
+        )
+        val md = SkillCodec.encodeSkillToMarkdown(skillWithBackticks)
+        val imported = SkillCodec.importAuto(md).getOrThrow().single()
+        assertEquals("多行名称 注入: false", imported.name)
+        assertEquals("第一行 第二行", imported.description)
+        assertEquals(true, imported.enabled)
+        assertNotNull(imported.macroPlan)
+        assertEquals("```kotlin\nprintln(1)\n```", imported.macroPlan!!.steps.single().textInput)
+    }
+
+    @Test
+    fun macroPlanExtractorParsesHeaderlessCompactTreeWithoutDroppingFirstNode() {
+        val run = ExecutionRun(
+            id = "run_103",
+            sessionId = "sess_1",
+            status = AgentState.COMPLETED,
+            plannerModel = "gpt-4o",
+        )
+        val headerlessTree = """
+            [1] btn "立即购买" (100,200,300,400) [clickable]
+            [2] btn "取消" (400,200,600,400) [clickable]
+        """.trimIndent()
+        val steps = listOf(
+            ExecutionStep(
+                id = "s0",
+                runId = run.id,
+                stepIndex = 0,
+                stepType = ExecutionStepType.TOOL_CALL,
+                foregroundPackage = "com.demo.shop",
+                uiTreeSnapshot = headerlessTree,
+                toolName = DeviceToolNames.GET_SCREEN,
+                toolArgsJson = "{}",
+                toolResultJson = """{"success":true}""",
+            ),
+            ExecutionStep(
+                id = "s1",
+                runId = run.id,
+                stepIndex = 1,
+                stepType = ExecutionStepType.TOOL_CALL,
+                foregroundPackage = "com.demo.shop",
+                uiTreeSnapshot = headerlessTree,
+                toolName = DeviceToolNames.CLICK_NODE,
+                toolArgsJson = """{"node_id":1}""",
+                toolResultJson = """{"success":true}""",
+            ),
+        )
+        val plan = MacroPlanExtractor.extractFromTrace(run, steps, name = "无头树宏")
+        assertNotNull(plan)
+        assertEquals("立即购买", plan!!.steps.single().selector?.label)
+    }
 }

@@ -242,8 +242,8 @@ class UiTreePruner(private val maxNodes: Int = 120) {
         // Step 7: deterministic screen signature.
         val screenSignature = computeScreenSignature(foregroundApp, compactNodes)
 
-        // Step 8: password field detection.
-        val hasPasswordField = rawNodes.any { it.isVisibleToUser && it.isPassword } ||
+        // Step 8: password field detection (respects package exclusions and visible viewport).
+        val hasPasswordField = visibleNodes.any { it.isPassword } ||
             compactNodes.any { it.isPassword }
 
         val visualEvaluation = VisualUpgradePolicy.evaluate(
@@ -322,9 +322,13 @@ class UiTreePruner(private val maxNodes: Int = 120) {
 
     private fun collapseIdenticalWrapper(wrapper: WorkNode, child: WorkNode): List<WorkNode> {
         if (wrapper.effectiveLabel.isBlank() && child.effectiveLabel.isNotBlank()) {
-            // Keep the labeled inner node, discard the label-less outer wrapper.
+            // Keep the labeled inner node, discard the label-less outer wrapper while preserving flags.
             child.isClickable = child.isClickable || wrapper.isClickable
             child.isLongClickable = child.isLongClickable || wrapper.isLongClickable
+            child.isChecked = child.isChecked || wrapper.isChecked
+            child.isCheckable = child.isCheckable || wrapper.isCheckable
+            child.isScrollable = child.isScrollable || wrapper.isScrollable
+            child.isPassword = child.isPassword || wrapper.isPassword
             wrapper.children.clear()
             return listOf(child)
         }

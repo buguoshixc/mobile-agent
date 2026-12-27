@@ -30,10 +30,28 @@ jobs:
       - name: Ensure gradlew is executable
         run: chmod +x gradlew
 
-      - name: Run unit tests
-        run: ./gradlew test --stacktrace
+      - name: Verify release tag matches versionName
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          APP_VERSION="$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          if [ -z "$APP_VERSION" ]; then
+            echo "Error: Could not read versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          if [ "$TAG_VERSION" != "$APP_VERSION" ]; then
+            echo "Error: Git tag '${GITHUB_REF_NAME}' (version '${TAG_VERSION}') does not match app/build.gradle.kts versionName '${APP_VERSION}'."
+            exit 1
+          fi
+          echo "Verified tag ${GITHUB_REF_NAME} matches versionName ${APP_VERSION}."
 
-      - name: Prepare optional release signing keystore
+      - name: Run unit tests
+        run: ./gradlew unitTest --stacktrace
+
+      - name: Run Android Lint (all modules)
+        run: ./gradlew lintDebug --stacktrace
+
+      - name: Prepare release signing keystore
         id: signing
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
@@ -41,15 +59,28 @@ jobs:
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$RELEASE_STORE_PASSWORD" ] && [ -n "$RELEASE_KEY_ALIAS" ] && [ -n "$RELEASE_KEY_PASSWORD" ]; then
+          SET_COUNT=0
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then SET_COUNT=$((SET_COUNT + 1)); fi
+          if [ -n "$RELEASE_STORE_PASSWORD" ]; then SET_COUNT=$((SET_COUNT + 1)); fi
+          if [ -n "$RELEASE_KEY_ALIAS" ]; then SET_COUNT=$((SET_COUNT + 1)); fi
+          if [ -n "$RELEASE_KEY_PASSWORD" ]; then SET_COUNT=$((SET_COUNT + 1)); fi
+
+          if [ "$SET_COUNT" -eq 4 ]; then
             KEYSTORE_PATH="${RUNNER_TEMP}/release.keystore"
             printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$KEYSTORE_PATH"
             echo "RELEASE_STORE_FILE=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
             echo "signed=true" >> "$GITHUB_OUTPUT"
             echo "Release signing secrets detected; building signed Release APK."
+          elif [ "$SET_COUNT" -gt 0 ]; then
+            echo "Error: Incomplete release signing secrets configured ($SET_COUNT of 4 set)."
+            exit 1
+          elif [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "Error: Release signing secrets are required for tag-triggered releases ($GITHUB_REF_NAME)."
+            echo "Configure RELEASE_KEYSTORE_BASE64, RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, and RELEASE_KEY_PASSWORD."
+            exit 1
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "Release signing secrets not configured; building unsigned Release APK."
+            echo "Manual workflow_dispatch without signing secrets; building unsigned Release APK."
           fi
 
       - name: Assemble Release APK
@@ -99,7 +130,7 @@ jobs:
           if-no-files-found: error
 
       - name: Create or update GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && steps.signing.outputs.signed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

@@ -2,6 +2,7 @@ package com.mobileagent.core.llm
 
 import com.mobileagent.core.model.ConnectionTestResult
 import com.mobileagent.core.model.ContentPart
+import com.mobileagent.core.model.EndpointSecurityPolicy
 import com.mobileagent.core.model.LlmMessage
 import com.mobileagent.core.model.LlmRequest
 import com.mobileagent.core.model.LlmResponse
@@ -12,6 +13,7 @@ import com.mobileagent.core.model.ProviderType
 import com.mobileagent.core.model.ResolvedModelConfig
 import com.mobileagent.core.model.TokenUsage
 import com.mobileagent.core.model.ToolCall
+import com.mobileagent.core.model.TraceSanitizer
 import io.ktor.client.HttpClient
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -57,7 +59,7 @@ class OpenAiCompatibleProvider(
     ): LlmResponse {
         val codec = ToolWireNameCodec(request.tools.map { it.name })
         val payload = buildRequestPayload(config.profile, request, codec, stream = false)
-        val endpoint = resolveEndpoint(config.profile.baseUrl)
+        val endpoint = validateEndpoint(resolveEndpoint(config.profile.baseUrl))
 
         val response = httpClient.post(endpoint) {
             contentType(ContentType.Application.Json)
@@ -66,8 +68,9 @@ class OpenAiCompatibleProvider(
         }
         val rawBody = response.bodyAsText()
         if (!response.status.isSuccess()) {
+            val safeBody = TraceSanitizer.sanitizeText(rawBody.take(500))
             throw LlmException(
-                message = "OpenAI-Compatible 请求失败 (${response.status.value}): ${rawBody.take(500)}",
+                message = "OpenAI-Compatible 请求失败 (${response.status.value}): $safeBody",
                 httpStatus = response.status.value,
                 providerType = providerType,
             )
@@ -81,7 +84,7 @@ class OpenAiCompatibleProvider(
     ): Flow<LlmStreamEvent> = flow {
         val codec = ToolWireNameCodec(request.tools.map { it.name })
         val payload = buildRequestPayload(config.profile, request, codec, stream = true)
-        val endpoint = resolveEndpoint(config.profile.baseUrl)
+        val endpoint = validateEndpoint(resolveEndpoint(config.profile.baseUrl))
 
         val textBuilder = StringBuilder()
         val toolAccumulators = sortedMapOf<Int, MutableToolCallAccumulator>()
@@ -96,9 +99,9 @@ class OpenAiCompatibleProvider(
             setBody(json.encodeToString(JsonObject.serializer(), payload))
         }.execute { response ->
             if (!response.status.isSuccess()) {
-                val errBody = response.bodyAsText()
+                val errBody = TraceSanitizer.sanitizeText(response.bodyAsText().take(500))
                 throw LlmException(
-                    message = "OpenAI-Compatible 流式请求失败 (${response.status.value}): ${errBody.take(500)}",
+                    message = "OpenAI-Compatible 流式请求失败 (${response.status.value}): $errBody",
                     httpStatus = response.status.value,
                     providerType = providerType,
                 )
@@ -128,8 +131,9 @@ class OpenAiCompatibleProvider(
                     val errMsg = (errorEl as? JsonObject)?.get("message")
                         ?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull
                         ?: errorEl.toString()
+                    val safeMsg = TraceSanitizer.sanitizeText(errMsg.take(500))
                     throw LlmException(
-                        message = "OpenAI-Compatible 流式响应返回错误: ${errMsg.take(500)}",
+                        message = "OpenAI-Compatible 流式响应返回错误: $safeMsg",
                         providerType = providerType,
                     )
                 }
@@ -250,7 +254,7 @@ class OpenAiCompatibleProvider(
 
         put("messages", buildJsonArray {
             for (msg in request.messages) {
-                add(encodeMessage(msg, codec))
+                add(encodeMessage(msg, codec, supportsVision = profile.supportsVision))
             }
         })
 
@@ -272,7 +276,11 @@ class OpenAiCompatibleProvider(
         }
     }
 
-    private fun encodeMessage(msg: LlmMessage, codec: ToolWireNameCodec): JsonObject = buildJsonObject {
+    private fun encodeMessage(
+        msg: LlmMessage,
+        codec: ToolWireNameCodec,
+        supportsVision: Boolean = true,
+    ): JsonObject = buildJsonObject {
         put(
             "role",
             when (msg.role) {
@@ -290,7 +298,7 @@ class OpenAiCompatibleProvider(
             return@buildJsonObject
         }
 
-        if (msg.hasImages) {
+        if (msg.hasImages && supportsVision) {
             put("content", buildJsonArray {
                 for (part in msg.parts) {
                     when (part) {
@@ -313,7 +321,16 @@ class OpenAiCompatibleProvider(
                 }
             })
         } else {
-            val text = msg.textContent
+            val text = if (msg.hasImages) {
+                msg.parts.joinToString("\n") { part ->
+                    when (part) {
+                        is ContentPart.Text -> part.text
+                        is ContentPart.Image -> UNSUPPORTED_VISION_IMAGE_PLACEHOLDER
+                    }
+                }
+            } else {
+                msg.textContent
+            }
             if (text.isNotEmpty() || msg.toolCalls.isEmpty()) {
                 put("content", text)
             } else {
@@ -344,26 +361,27 @@ class OpenAiCompatibleProvider(
         codec: ToolWireNameCodec,
         fallbackModelId: String,
     ): LlmResponse {
-        val root = json.parseToJsonElement(rawBody).jsonObject
-        val modelId = root["model"]?.jsonPrimitive?.contentOrNull ?: fallbackModelId
-        val usageObj = root["usage"]?.takeIf { it is JsonObject }?.jsonObject
+        val root = (runCatching { json.parseToJsonElement(rawBody) }.getOrNull() as? JsonObject)
+            ?: throw LlmException("OpenAI-Compatible 响应不是有效的 JSON 对象", providerType = providerType)
+        val modelId = (root["model"] as? JsonPrimitive)?.contentOrNull ?: fallbackModelId
+        val usageObj = root["usage"] as? JsonObject
         val usage = TokenUsage(
-            inputTokens = usageObj?.get("prompt_tokens")?.jsonPrimitive?.intOrNull ?: 0,
-            outputTokens = usageObj?.get("completion_tokens")?.jsonPrimitive?.intOrNull ?: 0,
+            inputTokens = (usageObj?.get("prompt_tokens") as? JsonPrimitive)?.intOrNull ?: 0,
+            outputTokens = (usageObj?.get("completion_tokens") as? JsonPrimitive)?.intOrNull ?: 0,
         )
-        val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject
+        val choice = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
             ?: throw LlmException("OpenAI-Compatible 响应缺少 choices 字段", providerType = providerType)
-        val finishReason = choice["finish_reason"]?.jsonPrimitive?.contentOrNull
-        val message = choice["message"]?.jsonObject
+        val finishReason = (choice["finish_reason"] as? JsonPrimitive)?.contentOrNull
+        val message = choice["message"] as? JsonObject
             ?: throw LlmException("OpenAI-Compatible 响应缺少 message 字段", providerType = providerType)
 
         val text = extractContentText(message["content"])
-        val toolCalls = message["tool_calls"]?.takeIf { it is JsonArray }?.jsonArray.orEmpty().mapNotNull { item ->
-            val tcObj = item.takeIf { it is JsonObject }?.jsonObject ?: return@mapNotNull null
-            val id = tcObj["id"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull
+        val toolCalls = (message["tool_calls"] as? JsonArray).orEmpty().mapNotNull { item ->
+            val tcObj = item as? JsonObject ?: return@mapNotNull null
+            val id = (tcObj["id"] as? JsonPrimitive)?.contentOrNull
                 ?: "call_${UUID.randomUUID().toString().take(8)}"
-            val fn = tcObj["function"]?.takeIf { it is JsonObject }?.jsonObject ?: buildJsonObject {}
-            val wireName = fn["name"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull.orEmpty()
+            val fn = tcObj["function"] as? JsonObject ?: buildJsonObject {}
+            val wireName = (fn["name"] as? JsonPrimitive)?.contentOrNull.orEmpty()
             val argsObj = when (val argEl = fn["arguments"]) {
                 is JsonObject -> argEl
                 is JsonPrimitive -> parseArgumentsObject(argEl.contentOrNull ?: "{}")
@@ -388,7 +406,7 @@ class OpenAiCompatibleProvider(
         null -> ""
         is JsonPrimitive -> element.contentOrNull.orEmpty()
         is JsonArray -> element.mapNotNull { part ->
-            part.jsonObject["text"]?.jsonPrimitive?.contentOrNull
+            ((part as? JsonObject)?.get("text") as? JsonPrimitive)?.contentOrNull
         }.joinToString("\n")
         else -> ""
     }
@@ -397,12 +415,31 @@ class OpenAiCompatibleProvider(
         runCatching { json.parseToJsonElement(raw).jsonObject }
             .getOrElse { buildJsonObject { put("_raw", raw) } }
 
+    private fun validateEndpoint(endpoint: String): String =
+        EndpointSecurityPolicy.validateEndpointUrl(endpoint).getOrElse { err ->
+            throw LlmException(
+                message = err.message ?: "无效的接口地址",
+                providerType = providerType,
+                cause = err,
+            )
+        }
+
     private fun io.ktor.client.request.HttpRequestBuilder.applyAuthAndHeaders(config: ResolvedModelConfig) {
-        if (config.apiKey.isNotBlank()) {
+        val hasCustomAuth = config.customHeaders.keys.any {
+            it.trim().equals(HttpHeaders.Authorization, ignoreCase = true)
+        }
+        if (config.apiKey.isNotBlank() && !hasCustomAuth) {
+            headers.remove(HttpHeaders.Authorization)
             header(HttpHeaders.Authorization, "Bearer ${config.apiKey}")
         }
         config.customHeaders.forEach { (k, v) ->
-            if (k.isNotBlank()) header(k, v)
+            val cleanKey = k.trim()
+            if (cleanKey.isNotEmpty()) {
+                headers.names()
+                    .filter { it.equals(cleanKey, ignoreCase = true) }
+                    .forEach { headers.remove(it) }
+                header(cleanKey, v)
+            }
         }
     }
 
@@ -419,5 +456,9 @@ class OpenAiCompatibleProvider(
         var id: String = ""
         val name = StringBuilder()
         val arguments = StringBuilder()
+    }
+
+    private companion object {
+        const val UNSUPPORTED_VISION_IMAGE_PLACEHOLDER = "[图片已省略：当前模型不支持视觉输入]"
     }
 }

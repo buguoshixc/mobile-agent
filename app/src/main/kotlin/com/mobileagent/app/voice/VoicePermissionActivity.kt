@@ -20,6 +20,8 @@ class VoicePermissionActivity : ComponentActivity() {
             finish()
             return
         }
-        permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        if (savedInstanceState == null) {
+            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
     }
 }

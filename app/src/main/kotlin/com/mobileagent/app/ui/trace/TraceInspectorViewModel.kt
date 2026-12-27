@@ -18,6 +18,7 @@ import com.mobileagent.core.model.TraceCacheCleanupReport
 import com.mobileagent.core.model.TraceCacheStats
 import com.mobileagent.core.model.TraceExportSummary
 import com.mobileagent.core.model.TraceSanitizer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -135,12 +136,15 @@ class TraceInspectorViewModel(
         }
     }
 
-    fun buildExportJson(): String? {
+    suspend fun buildExportJson(): String? {
         val currentRun = run.value ?: return null
-        return TraceSanitizer.exportPrettyJson(
-            run = currentRun,
-            steps = steps.value,
-        )
+        val currentSteps = steps.value
+        return withContext(Dispatchers.Default) {
+            TraceSanitizer.exportPrettyJson(
+                run = currentRun,
+                steps = currentSteps,
+            )
+        }
     }
 
     fun suggestedExportFileName(): String {
@@ -177,20 +181,69 @@ class TraceInspectorViewModel(
             triggerKeywords = triggers,
             originalGoal = originalGoal,
         ) ?: return Result.failure(IllegalStateException("当前轨迹中没有可复用的操屏或 MCP 工具步骤"))
-        return runCatching {
+        return try {
             repo.upsert(skill)
-            skill
+            Result.success(skill)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
-    suspend fun writeSanitizedExportFile(context: Context): Result<File> = withContext(Dispatchers.IO) {
+    suspend fun writeSanitizedExportFile(context: Context): Result<File> {
         val jsonText = buildExportJson()
-            ?: return@withContext Result.failure(IllegalStateException("当前轨迹尚未加载完成"))
-        runCatching {
-            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val file = File(exportDir, suggestedExportFileName())
-            file.writeText(jsonText, Charsets.UTF_8)
-            file
+            ?: return Result.failure(IllegalStateException("当前轨迹尚未加载完成"))
+        return withContext(Dispatchers.IO) {
+            try {
+                TraceExportCacheCleaner.prune(context.cacheDir)
+                val exportDir = File(context.cacheDir, TraceExportCacheCleaner.EXPORTS_DIR_NAME).apply { mkdirs() }
+                val file = File(exportDir, suggestedExportFileName())
+                file.writeText(jsonText, Charsets.UTF_8)
+                Result.success(file)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
         }
+    }
+}
+
+object TraceExportCacheCleaner {
+    const val EXPORTS_DIR_NAME = "exports"
+    private const val MAX_AGE_MS = 24L * 60L * 60L * 1000L
+    private const val MAX_FILES = 10
+
+    fun prune(
+        cacheDir: File,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = MAX_AGE_MS,
+        maxFiles: Int = MAX_FILES,
+    ): Int {
+        val exportDir = File(cacheDir, EXPORTS_DIR_NAME)
+        if (!exportDir.isDirectory) return 0
+        val files = exportDir.listFiles()?.filter { it.isFile }.orEmpty()
+        if (files.isEmpty()) return 0
+
+        var deleted = 0
+        val remaining = mutableListOf<File>()
+        for (file in files) {
+            if ((nowMs - file.lastModified()) > maxAgeMs) {
+                if (file.delete()) deleted++
+            } else {
+                remaining.add(file)
+            }
+        }
+        val excess = remaining.size - maxFiles.coerceAtLeast(0)
+        if (excess > 0) {
+            remaining
+                .sortedBy { it.lastModified() }
+                .take(excess)
+                .forEach { file ->
+                    if (file.delete()) deleted++
+                }
+        }
+        return deleted
     }
 }

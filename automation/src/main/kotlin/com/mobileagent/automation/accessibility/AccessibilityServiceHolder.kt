@@ -39,6 +39,7 @@ object AccessibilityServiceHolder {
             if (this.service === service) {
                 this.service = null
                 _isConnected.value = false
+                _lastForegroundApp.value = null
             }
         }
     }

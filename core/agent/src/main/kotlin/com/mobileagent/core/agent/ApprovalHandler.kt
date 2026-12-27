@@ -15,31 +15,38 @@ interface ApprovalHandler {
 
 class FlowApprovalHandler : ApprovalHandler {
     private val mutex = Mutex()
+    private val stateLock = Any()
     private val _pendingRequest = MutableStateFlow<ApprovalRequest?>(null)
     val pendingRequest: StateFlow<ApprovalRequest?> = _pendingRequest.asStateFlow()
 
-    @Volatile
-    private var currentDeferred: CompletableDeferred<ApprovalResponse>? = null
+    private var activeEntry: PendingEntry? = null
 
     override suspend fun requestApproval(request: ApprovalRequest): ApprovalResponse = mutex.withLock {
         val deferred = CompletableDeferred<ApprovalResponse>()
-        currentDeferred = deferred
-        _pendingRequest.value = request
+        val entry = PendingEntry(request, deferred)
+        synchronized(stateLock) {
+            activeEntry = entry
+            _pendingRequest.value = request
+        }
         try {
             deferred.await()
         } finally {
-            if (currentDeferred === deferred) {
-                currentDeferred = null
-                _pendingRequest.value = null
+            synchronized(stateLock) {
+                if (activeEntry === entry) {
+                    activeEntry = null
+                    _pendingRequest.value = null
+                } else if (_pendingRequest.value?.id == request.id) {
+                    _pendingRequest.value = null
+                }
             }
         }
     }
 
     fun submitDecision(approved: Boolean, reason: String? = null) {
-        val request = _pendingRequest.value ?: return
-        currentDeferred?.complete(
+        val entry = synchronized(stateLock) { activeEntry } ?: return
+        entry.deferred.complete(
             ApprovalResponse(
-                requestId = request.id,
+                requestId = entry.request.id,
                 approved = approved,
                 reason = reason,
             ),
@@ -47,8 +54,17 @@ class FlowApprovalHandler : ApprovalHandler {
     }
 
     fun cancelPending() {
-        currentDeferred?.cancel()
-        currentDeferred = null
-        _pendingRequest.value = null
+        val entry = synchronized(stateLock) {
+            val current = activeEntry
+            activeEntry = null
+            _pendingRequest.value = null
+            current
+        }
+        entry?.deferred?.cancel()
     }
+
+    private class PendingEntry(
+        val request: ApprovalRequest,
+        val deferred: CompletableDeferred<ApprovalResponse>,
+    )
 }

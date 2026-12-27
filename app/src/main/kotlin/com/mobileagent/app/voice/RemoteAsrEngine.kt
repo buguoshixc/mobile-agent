@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -131,7 +132,7 @@ class RemoteAsrEngine(
             session.cancelAndUnblock()
             activeSession.compareAndSet(session, null)
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     override suspend fun stopListening() {
         activeSession.get()?.stopGracefully()

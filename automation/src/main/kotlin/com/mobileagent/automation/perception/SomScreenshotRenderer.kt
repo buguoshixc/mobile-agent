@@ -39,6 +39,38 @@ class SomScreenshotRenderer(
     val targetMaxLongEdgePx: Int
         get() = maxLongEdgePx
 
+    /**
+     * Avoids a redundant JPEG decode/re-encode pass when there are no interactive SoM marks to
+     * draw and the incoming JPEG is already within [maxLongEdgePx].
+     */
+    fun passThroughUnmarkedJpeg(
+        jpegBytes: ByteArray,
+        width: Int,
+        height: Int,
+        traceCacheDir: File? = null,
+        runId: String? = null,
+        stepIndex: Int? = null,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): SomRenderResult? {
+        if (jpegBytes.isEmpty() || width <= 0 || height <= 0) return null
+        if (max(width, height) > maxLongEdgePx) return null
+        val base64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+        val savedPath = writeToTraceCacheIfNeeded(
+            traceCacheDir = traceCacheDir,
+            bytes = jpegBytes,
+            runId = runId,
+            stepIndex = stepIndex,
+            timestampMs = timestampMs,
+        )
+        return SomRenderResult(
+            imageBytes = jpegBytes,
+            imageBase64 = base64,
+            width = width,
+            height = height,
+            screenshotPath = savedPath,
+        )
+    }
+
     fun render(
         screenshot: Bitmap,
         nodes: List<CompactUiNode>,

@@ -17,18 +17,29 @@ object HighRiskKeywordDetector {
         "delete", "remove", "destroy", "drop", "purge", "uninstall", "wipe", "truncate",
     )
 
+    private val camelCaseLowerToUpperRegex = Regex("""([a-z0-9])([A-Z])""")
+    private val acronymToWordRegex = Regex("""([A-Z]+)([A-Z][a-z])""")
+
     fun findMatchedKeyword(text: String): String? {
         if (text.isBlank()) return null
-        val lower = text.lowercase()
+        val normalized = normalizeForKeywordMatching(text)
         return highRiskKeywords.firstOrNull { keyword ->
             val isAsciiWord = keyword.all { ch ->
                 ch.code < 128 && (ch.isLetterOrDigit() || ch == '_')
             }
             if (isAsciiWord) {
-                Regex("""(^|[^a-z0-9])${Regex.escape(keyword)}([^a-z0-9]|$)""").containsMatchIn(lower)
+                val pattern = Regex("""(^|[^a-z0-9])${Regex.escape(keyword)}([^a-z0-9]|$)""")
+                pattern.containsMatchIn(normalized) ||
+                    (keyword.contains('_') && pattern.containsMatchIn(normalized.replace(' ', '_')))
             } else {
-                lower.contains(keyword)
+                normalized.contains(keyword)
             }
         }
     }
+
+    private fun normalizeForKeywordMatching(text: String): String =
+        text
+            .replace(acronymToWordRegex, "$1 $2")
+            .replace(camelCaseLowerToUpperRegex, "$1 $2")
+            .lowercase()
 }

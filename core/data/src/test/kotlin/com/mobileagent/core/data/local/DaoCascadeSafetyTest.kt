@@ -35,4 +35,15 @@ class DaoCascadeSafetyTest {
             )
         }
     }
+
+    @Test
+    fun `room schema json is exported for migration verification`() {
+        val schemaFile = java.io.File(
+            "schemas/com.mobileagent.core.data.local.MobileAgentDatabase/2.json",
+        )
+        assertTrue(
+            "Expected exported Room schema file at ${schemaFile.absolutePath}",
+            schemaFile.isFile && schemaFile.length() > 0L,
+        )
+    }
 }

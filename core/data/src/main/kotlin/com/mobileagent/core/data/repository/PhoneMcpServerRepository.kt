@@ -6,6 +6,8 @@ import com.mobileagent.core.model.SecretStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Stores non-sensitive Phone MCP Server configuration in SharedPreferences (default OFF) and
@@ -15,10 +17,17 @@ class PhoneMcpServerRepository(
     context: Context,
     private val secretStore: SecretStore,
 ) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs by lazy {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    private val tokenMutex = Mutex()
 
-    private val _config = MutableStateFlow(loadConfig())
-    val config: StateFlow<PhoneMcpServerConfig> = _config.asStateFlow()
+    private val _config: MutableStateFlow<PhoneMcpServerConfig> by lazy {
+        MutableStateFlow(loadConfig())
+    }
+    val config: StateFlow<PhoneMcpServerConfig>
+        get() = _config.asStateFlow()
 
     @Synchronized
     fun updateConfig(update: (PhoneMcpServerConfig) -> PhoneMcpServerConfig): PhoneMcpServerConfig {
@@ -34,18 +43,18 @@ class PhoneMcpServerRepository(
         return next
     }
 
-    suspend fun getOrCreateBearerToken(generator: () -> String): String {
+    suspend fun getOrCreateBearerToken(generator: () -> String): String = tokenMutex.withLock {
         val existing = secretStore.getSecret(SECRET_KEY_BEARER_TOKEN)?.trim()
-        if (!existing.isNullOrEmpty()) return existing
+        if (!existing.isNullOrEmpty()) return@withLock existing
         val created = generator()
         secretStore.putSecret(SECRET_KEY_BEARER_TOKEN, created)
-        return created
+        created
     }
 
-    suspend fun regenerateBearerToken(generator: () -> String): String {
+    suspend fun regenerateBearerToken(generator: () -> String): String = tokenMutex.withLock {
         val fresh = generator()
         secretStore.putSecret(SECRET_KEY_BEARER_TOKEN, fresh)
-        return fresh
+        fresh
     }
 
     private fun loadConfig(): PhoneMcpServerConfig = normalizeConfig(

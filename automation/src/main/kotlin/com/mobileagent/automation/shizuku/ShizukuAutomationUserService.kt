@@ -1,5 +1,6 @@
 package com.mobileagent.automation.shizuku
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
@@ -23,7 +24,6 @@ import kotlin.system.exitProcess
  *
  * Every command is executed through [ProcessBuilder] with an explicit argument list (no shell
  * interpolation) and a hard timeout so a stuck command can never block the user service forever.
- * Only [execCommand] intentionally runs an arbitrary caller-provided shell command.
  */
 @Keep
 class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
@@ -37,11 +37,14 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         val height: Int,
         val virtualDisplay: VirtualDisplay,
         val imageReader: ImageReader,
-        @Volatile var lastFramePng: ByteArray? = null,
+        val lock: Any = Any(),
+        var closed: Boolean = false,
+        var lastFramePng: ByteArray? = null,
     )
 
     private val virtualDisplays = ConcurrentHashMap<Int, VirtualDisplayHolder>()
     private val screenshotSeq = AtomicLong(0)
+    private val uiDumpSeq = AtomicLong(0)
 
     @Volatile
     private var lastVirtualDisplayError: String? = null
@@ -55,15 +58,13 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         exitProcess(0)
     }
 
-    override fun execCommand(command: String?): String? {
-        val cmd = command?.trim()
-        if (cmd.isNullOrEmpty()) return "ERROR: empty command"
-        val output = runCommand(COMMAND_TIMEOUT_MS, "/system/bin/sh", "-c", cmd)
-        return formatCommandOutput(output)
-    }
-
     override fun takeScreenshotPng(): ByteArray? {
-        val output = runCommand(SCREENSHOT_TIMEOUT_MS, "/system/bin/screencap", "-p")
+        val output = runCommand(
+            timeoutMs = SCREENSHOT_TIMEOUT_MS,
+            maxOutputBytes = MAX_BINARY_OUTPUT_BYTES,
+            "/system/bin/screencap",
+            "-p",
+        )
         val pngBytes = output.snapshotStdout()
         return if (output.exitCode == 0 && pngBytes.isNotEmpty()) {
             pngBytes
@@ -80,6 +81,10 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
             // Prefer reading directly from the VirtualDisplay's ImageReader surface when a frame
             // is available, since Android's `screencap -d` expects physical display IDs on many ROMs.
             captureFromVirtualDisplayImageReader(displayId)?.let { pngBytes ->
+                // Empty ByteArray signals confirmed FLAG_SECURE on this virtual display.
+                if (pngBytes.isEmpty()) {
+                    return writePngBytesToPfd(pngBytes)
+                }
                 writePngBytesToPfd(pngBytes)?.let { return it }
             }
         }
@@ -118,27 +123,52 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         dumpUiHierarchyXmlForDisplay(DEFAULT_DISPLAY_ID)
 
     override fun dumpUiHierarchyXmlForDisplay(displayId: Int): String? {
-        val dumpFile = File(UI_DUMP_PATH)
-        runCatching { if (dumpFile.exists()) dumpFile.delete() }
         if (displayId > DEFAULT_DISPLAY_ID) {
-            val out = runCommand(
-                UI_DUMP_TIMEOUT_MS,
-                "/system/bin/uiautomator",
-                "dump",
-                "--display-id",
-                displayId.toString(),
-                UI_DUMP_PATH,
-            )
-            if (out.exitCode != 0 || !dumpFile.exists()) {
+            // Stock AOSP `/system/bin/uiautomator dump` does not support `--display-id` and
+            // always dumps Display 0. VirtualDisplay UI trees are served via Accessibility
+            // `windowsOnAllDisplays` instead of risking Display-0 contamination.
+            return null
+        }
+        val dumpFile = createUniqueUiDumpFile()
+        return try {
+            val out = runCommand(UI_DUMP_TIMEOUT_MS, "/system/bin/uiautomator", "dump", dumpFile.absolutePath)
+            if (out.exitCode != 0 || !dumpFile.exists() || dumpFile.length() <= 0L) {
                 return null
             }
-        } else {
-            runCommand(UI_DUMP_TIMEOUT_MS, "/system/bin/uiautomator", "dump", UI_DUMP_PATH)
+            val xml = runCatching { dumpFile.readText(Charsets.UTF_8) }.getOrNull()
+            xml?.takeIf { it.isNotBlank() && it.contains("<hierarchy") }
+        } finally {
+            runCatching { if (dumpFile.exists()) dumpFile.delete() }
         }
-        if (!dumpFile.exists()) return null
-        val xml = runCatching { dumpFile.readText(Charsets.UTF_8) }.getOrNull()
-        runCatching { dumpFile.delete() }
-        return xml?.takeIf { it.isNotBlank() && it.contains("<hierarchy") }
+    }
+
+    override fun dumpUiHierarchyPfdForDisplay(displayId: Int): ParcelFileDescriptor? {
+        if (displayId > DEFAULT_DISPLAY_ID) {
+            // Stock AOSP `uiautomator dump` only targets Display 0.
+            return null
+        }
+        val dumpFile = createUniqueUiDumpFile()
+        return try {
+            val out = runCommand(UI_DUMP_TIMEOUT_MS, "/system/bin/uiautomator", "dump", dumpFile.absolutePath)
+            if (out.exitCode != 0 || !dumpFile.exists() || dumpFile.length() <= 0L) {
+                null
+            } else {
+                ParcelFileDescriptor.open(dumpFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+        } catch (_: Throwable) {
+            null
+        } finally {
+            // Unlink immediately while the returned FD keeps the underlying inode alive.
+            runCatching { if (dumpFile.exists()) dumpFile.delete() }
+        }
+    }
+
+    private fun createUniqueUiDumpFile(): File {
+        val file = File(
+            "/data/local/tmp/mobile_agent_uidump_${AndroidProcess.myPid()}_${uiDumpSeq.incrementAndGet()}.xml",
+        )
+        runCatching { if (file.exists()) file.delete() }
+        return file
     }
 
     override fun tap(x: Int, y: Int): Boolean = tapOnDisplay(DEFAULT_DISPLAY_ID, x, y)
@@ -225,7 +255,7 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
 
     override fun startAppOnDisplay(displayId: Int, packageName: String?): Boolean {
         val pkg = packageName?.trim().orEmpty()
-        if (pkg.isEmpty()) return false
+        if (!isValidPackageName(pkg)) return false
 
         val component = resolveLauncherComponent(pkg)
         if (component != null) {
@@ -284,7 +314,7 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
 
     override fun bringAppToMainDisplay(packageName: String?): Boolean {
         val pkg = packageName?.trim().orEmpty()
-        if (pkg.isEmpty()) return false
+        if (!isValidPackageName(pkg)) return false
         val component = resolveLauncherComponent(pkg)
         if (component != null) {
             val out = runCommand(
@@ -337,9 +367,7 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
     override fun createVirtualDisplay(name: String?, width: Int, height: Int, densityDpi: Int): Int {
         lastVirtualDisplayError = null
         val safeName = name?.trim()?.takeIf { it.isNotEmpty() } ?: "MobileAgentVirtualDisplay"
-        val safeWidth = width.coerceIn(360, 2160)
-        val safeHeight = height.coerceIn(640, 3840)
-        val safeDpi = densityDpi.coerceIn(120, 640)
+        val (safeWidth, safeHeight, safeDpi) = clampVirtualDisplaySpec(width, height, densityDpi)
 
         val ctx = resolveContextForDisplayManager()
         if (ctx == null) {
@@ -409,9 +437,13 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
 
     override fun releaseVirtualDisplay(displayId: Int): Boolean {
         val holder = virtualDisplays.remove(displayId) ?: return false
-        holder.lastFramePng = null
-        runCatching { holder.virtualDisplay.release() }
-        runCatching { holder.imageReader.close() }
+        synchronized(holder.lock) {
+            if (holder.closed) return false
+            holder.closed = true
+            holder.lastFramePng = null
+            runCatching { holder.virtualDisplay.release() }
+            runCatching { holder.imageReader.close() }
+        }
         return true
     }
 
@@ -424,7 +456,10 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         }
     }
 
+    @SuppressLint("PrivateApi")
     private fun resolveContextForDisplayManager(): Context? {
+        // ActivityThread reflection is only used as a fallback if Shizuku instantiates the
+        // no-arg constructor without injecting a Context.
         val base = appContext ?: runCatching {
             val activityThreadClass = Class.forName("android.app.ActivityThread")
             val currentThread = activityThreadClass.getMethod("currentActivityThread").invoke(null)
@@ -450,52 +485,71 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
 
     private fun captureFromVirtualDisplayImageReader(displayId: Int): ByteArray? {
         val holder = virtualDisplays[displayId] ?: return null
-        var image = runCatching { holder.imageReader.acquireLatestImage() }.getOrNull()
-        if (image == null && holder.lastFramePng == null) {
-            // Give SurfaceFlinger a brief window to deliver the initial frame after launch.
-            runCatching { Thread.sleep(120L) }
-            image = runCatching { holder.imageReader.acquireLatestImage() }.getOrNull()
-        }
-        if (image == null) {
-            return holder.lastFramePng
-        }
-        var rawBitmap: Bitmap? = null
-        var croppedBitmap: Bitmap? = null
-        return try {
-            val planes = image.planes
-            if (planes.isEmpty()) return holder.lastFramePng
-            val buffer = planes[0].buffer ?: return holder.lastFramePng
-            val pixelStride = planes[0].pixelStride
-            val rowStride = planes[0].rowStride
-            val rowPadding = rowStride - pixelStride * image.width
-            val bitmapWidth = image.width + (if (pixelStride > 0) rowPadding / pixelStride else 0)
-            if (bitmapWidth <= 0 || image.height <= 0) return holder.lastFramePng
+        val cachedFallback: ByteArray? = synchronized(holder.lock) {
+            if (holder.closed) return null
+            var image = runCatching { holder.imageReader.acquireLatestImage() }.getOrNull()
+            if (image == null && holder.lastFramePng == null) {
+                // Give SurfaceFlinger a brief window to deliver the initial frame after launch.
+                runCatching { Thread.sleep(120L) }
+                if (holder.closed) return null
+                image = runCatching { holder.imageReader.acquireLatestImage() }.getOrNull()
+            }
+            if (image == null) {
+                return@synchronized holder.lastFramePng
+            }
+            var rawBitmap: Bitmap? = null
+            var croppedBitmap: Bitmap? = null
+            try {
+                val planes = image.planes
+                if (planes.isEmpty()) return null
+                val buffer = planes[0].buffer ?: return null
+                val pixelStride = planes[0].pixelStride
+                val rowStride = planes[0].rowStride
+                val rowPadding = rowStride - pixelStride * image.width
+                val bitmapWidth = image.width + (if (pixelStride > 0) rowPadding / pixelStride else 0)
+                if (bitmapWidth <= 0 || image.height <= 0 || bitmapWidth < image.width) return null
 
-            val fullBitmap = Bitmap.createBitmap(bitmapWidth, image.height, Bitmap.Config.ARGB_8888)
-            rawBitmap = fullBitmap
-            fullBitmap.copyPixelsFromBuffer(buffer)
+                val fullBitmap = Bitmap.createBitmap(bitmapWidth, image.height, Bitmap.Config.ARGB_8888)
+                rawBitmap = fullBitmap
+                fullBitmap.copyPixelsFromBuffer(buffer)
 
-            val finalBitmap = if (bitmapWidth != image.width) {
-                Bitmap.createBitmap(fullBitmap, 0, 0, image.width, image.height).also {
-                    croppedBitmap = it
+                val finalBitmap = if (bitmapWidth != image.width) {
+                    Bitmap.createBitmap(fullBitmap, 0, 0, image.width, image.height).also {
+                        croppedBitmap = it
+                    }
+                } else {
+                    fullBitmap
                 }
-            } else {
-                fullBitmap
-            }
 
-            ByteArrayOutputStream().use { out ->
-                if (!finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) return holder.lastFramePng
-                out.toByteArray().takeIf { it.isNotEmpty() }?.also { fresh ->
-                    holder.lastFramePng = fresh
-                } ?: holder.lastFramePng
+                val fresh = ByteArrayOutputStream().use { out ->
+                    if (!finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
+                    out.toByteArray().takeIf { it.isNotEmpty() }
+                } ?: return null
+                holder.lastFramePng = fresh
+                return fresh
+            } catch (_: Throwable) {
+                return null
+            } finally {
+                runCatching { image.close() }
+                runCatching { croppedBitmap?.recycle() }
+                runCatching { rawBitmap?.recycle() }
             }
-        } catch (_: Throwable) {
-            holder.lastFramePng
-        } finally {
-            runCatching { image.close() }
-            runCatching { croppedBitmap?.recycle() }
-            runCatching { rawBitmap?.recycle() }
         }
+        // When no new frame arrived since the last capture, check whether a FLAG_SECURE window is
+        // now active on this virtual display so we never serve a stale pre-secure frame.
+        if (cachedFallback != null && hasSecureWindowOnDisplay(displayId)) {
+            synchronized(holder.lock) {
+                holder.lastFramePng = null
+            }
+            return ByteArray(0)
+        }
+        return cachedFallback
+    }
+
+    private fun hasSecureWindowOnDisplay(displayId: Int): Boolean {
+        val dump = runCommand(FOREGROUND_TIMEOUT_MS, "/system/bin/dumpsys", "window", "displays")
+        if (dump.exitCode != 0) return false
+        return parseHasSecureWindowForDisplay(dump.stdoutText(), displayId)
     }
 
     private fun writePngBytesToPfd(pngBytes: ByteArray): ParcelFileDescriptor? {
@@ -524,7 +578,16 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         }
     }
 
-    private fun runCommand(timeoutMs: Long, vararg command: String): CommandOutput {
+    private fun runCommand(
+        timeoutMs: Long,
+        vararg command: String,
+    ): CommandOutput = runCommand(timeoutMs, MAX_TEXT_OUTPUT_BYTES, *command)
+
+    private fun runCommand(
+        timeoutMs: Long,
+        maxOutputBytes: Int,
+        vararg command: String,
+    ): CommandOutput {
         val process: Process = try {
             ProcessBuilder(*command).redirectErrorStream(false).start()
         } catch (t: Throwable) {
@@ -535,10 +598,13 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
             )
         }
 
+        // Close stdin immediately so commands that probe stdin never stall until timeout.
+        runCatching { process.outputStream.close() }
+
         val stdout = ByteArrayOutputStream()
         val stderr = ByteArrayOutputStream()
-        val stdoutDrainer = drainAsync(process.inputStream, stdout)
-        val stderrDrainer = drainAsync(process.errorStream, stderr)
+        val stdoutDrainer = drainAsync(process.inputStream, stdout, maxOutputBytes)
+        val stderrDrainer = drainAsync(process.errorStream, stderr, MAX_STDERR_OUTPUT_BYTES)
 
         val finished = try {
             process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
@@ -550,6 +616,9 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         if (!finished) {
             process.destroyForcibly()
             runCatching { process.waitFor(WAIT_AFTER_DESTROY_MS, TimeUnit.MILLISECONDS) }
+            // Close pipes so drainer threads unblock even if a grandchild inherited stdout/stderr.
+            runCatching { process.inputStream.close() }
+            runCatching { process.errorStream.close() }
             joinQuietly(stdoutDrainer)
             joinQuietly(stderrDrainer)
             return CommandOutput(
@@ -569,16 +638,23 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         )
     }
 
-    private fun drainAsync(input: InputStream, sink: ByteArrayOutputStream): Thread {
+    private fun drainAsync(
+        input: InputStream,
+        sink: ByteArrayOutputStream,
+        maxBytes: Int,
+    ): Thread {
         val thread = Thread {
             try {
                 input.use { stream ->
                     val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    var captured = 0
                     while (true) {
                         val read = stream.read(buffer)
                         if (read < 0) break
-                        if (read > 0) {
-                            synchronized(sink) { sink.write(buffer, 0, read) }
+                        if (read > 0 && captured < maxBytes) {
+                            val toWrite = minOf(read, maxBytes - captured)
+                            synchronized(sink) { sink.write(buffer, 0, toWrite) }
+                            captured += toWrite
                         }
                     }
                 }
@@ -601,19 +677,6 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
     }
 
     private fun ByteArrayOutputStream.snapshot(): ByteArray = synchronized(this) { toByteArray() }
-
-    private fun formatCommandOutput(output: CommandOutput): String {
-        val stdout = output.stdoutText().trimEnd()
-        val stderr = output.stderrText.trim()
-        return when {
-            output.exitCode == 0 && stdout.isEmpty() && stderr.isNotEmpty() -> stderr
-            output.exitCode == 0 -> stdout
-            stderr.isNotEmpty() && stdout.isEmpty() -> "ERROR(exit=${output.exitCode}): $stderr"
-            stderr.isNotEmpty() -> "$stdout\nERROR(exit=${output.exitCode}): $stderr"
-            stdout.isEmpty() -> "ERROR(exit=${output.exitCode})"
-            else -> "$stdout\nERROR(exit=${output.exitCode})"
-        }
-    }
 
     // endregion
 
@@ -642,63 +705,6 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
             combined.contains("Exception", ignoreCase = true)
     }
 
-    private fun parseForegroundFromWindowDump(text: String): String? {
-        text.lineSequence().firstOrNull { it.contains("mCurrentFocus=") }
-            ?.let { parseComponentFromLine(it) }
-            ?.let { return it }
-        text.lineSequence().firstOrNull { it.contains("mFocusedApp=") }
-            ?.let { parseComponentFromLine(it) }
-            ?.let { return it }
-        return null
-    }
-
-    private fun parseForegroundFromWindowDumpForDisplay(text: String, displayId: Int): String? {
-        var inTargetSection = false
-        val targetMarker = "mDisplayId=$displayId"
-        val sectionLines = mutableListOf<String>()
-        for (line in text.lineSequence()) {
-            if (line.contains("Display:") && line.contains("mDisplayId=")) {
-                inTargetSection = line.contains(targetMarker)
-            }
-            if (inTargetSection) {
-                sectionLines.add(line)
-            }
-        }
-        if (sectionLines.isEmpty()) return null
-        val sectionText = sectionLines.joinToString("\n")
-        return parseForegroundFromWindowDump(sectionText)
-    }
-
-    private fun parseForegroundFromActivityDump(text: String): String? {
-        for (marker in ACTIVITY_FOCUS_MARKERS) {
-            text.lineSequence().firstOrNull { it.contains(marker) }
-                ?.let { parseComponentFromLine(it) }
-                ?.let { return it }
-        }
-        return null
-    }
-
-    private fun parseForegroundFromActivityDumpForDisplay(text: String, displayId: Int): String? {
-        var inTargetSection = false
-        val targetHeader = "Display #$displayId"
-        val sectionLines = mutableListOf<String>()
-        for (line in text.lineSequence()) {
-            val trimmed = line.trimStart()
-            if (trimmed.startsWith("Display #")) {
-                inTargetSection = trimmed.startsWith(targetHeader)
-            }
-            if (inTargetSection) {
-                sectionLines.add(line)
-            }
-        }
-        if (sectionLines.isEmpty()) return null
-        return parseForegroundFromActivityDump(sectionLines.joinToString("\n"))
-    }
-
-    private fun parseComponentFromLine(line: String): String? {
-        return COMPONENT_IN_LINE_REGEX.find(line)?.value
-    }
-
     // endregion
 
     private class CommandOutput(
@@ -720,7 +726,130 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         internal const val VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH = 1 shl 6
         internal const val VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
         internal const val VIRTUAL_DISPLAY_FLAG_TRUSTED = 1 shl 10
-        private const val UI_DUMP_PATH = "/data/local/tmp/mobile_agent_uidump.xml"
+        internal const val MIN_VIRTUAL_DISPLAY_WIDTH = 360
+        internal const val MAX_VIRTUAL_DISPLAY_WIDTH = 2160
+        internal const val MIN_VIRTUAL_DISPLAY_HEIGHT = 640
+        internal const val MAX_VIRTUAL_DISPLAY_HEIGHT = 3840
+        internal const val MIN_VIRTUAL_DISPLAY_DPI = 120
+        internal const val MAX_VIRTUAL_DISPLAY_DPI = 640
+
+        internal fun clampVirtualDisplaySpec(
+            width: Int,
+            height: Int,
+            densityDpi: Int,
+        ): Triple<Int, Int, Int> = Triple(
+            width.coerceIn(MIN_VIRTUAL_DISPLAY_WIDTH, MAX_VIRTUAL_DISPLAY_WIDTH),
+            height.coerceIn(MIN_VIRTUAL_DISPLAY_HEIGHT, MAX_VIRTUAL_DISPLAY_HEIGHT),
+            densityDpi.coerceIn(MIN_VIRTUAL_DISPLAY_DPI, MAX_VIRTUAL_DISPLAY_DPI),
+        )
+
+        internal fun isValidPackageName(packageName: String): Boolean =
+            PACKAGE_NAME_REGEX.matches(packageName)
+
+        internal fun parseForegroundFromWindowDump(text: String): String? {
+            if (WINDOW_DISPLAY_ID_REGEX.containsMatchIn(text)) {
+                parseForegroundFromWindowDumpForDisplay(text, DEFAULT_DISPLAY_ID)?.let { return it }
+            }
+            return parseForegroundFromWindowSection(text)
+        }
+
+        internal fun parseForegroundFromWindowDumpForDisplay(text: String, displayId: Int): String? {
+            val sectionText = extractWindowDisplaySection(text, displayId) ?: return null
+            return parseForegroundFromWindowSection(sectionText)
+        }
+
+        internal fun parseHasSecureWindowForDisplay(text: String, displayId: Int): Boolean {
+            val sectionText = extractWindowDisplaySection(text, displayId) ?: return false
+            val currentFocusLine = sectionText.lineSequence()
+                .firstOrNull { it.contains("mCurrentFocus=") }
+                ?: return false
+            if (currentFocusLine.contains("mCurrentFocus=null")) return false
+            val focusedComponent = parseComponentFromLine(currentFocusLine)
+            var inFocusedWindowBlock = focusedComponent == null
+            for (line in sectionText.lineSequence()) {
+                val trimmed = line.trimStart()
+                if (trimmed.startsWith("Window #")) {
+                    inFocusedWindowBlock = focusedComponent != null && line.contains(focusedComponent)
+                }
+                if (!inFocusedWindowBlock) continue
+                if (FLAG_SECURE_TOKEN_REGEX.containsMatchIn(line)) return true
+                val hexFlags = WINDOW_FLAGS_HEX_REGEX.find(line)?.groupValues?.getOrNull(1)
+                val parsedFlags = hexFlags?.toLongOrNull(16)
+                if (parsedFlags != null && (parsedFlags and WINDOW_FLAG_SECURE_BIT) != 0L) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun extractWindowDisplaySection(text: String, displayId: Int): String? {
+            var inTargetSection = false
+            val sectionLines = mutableListOf<String>()
+            for (line in text.lineSequence()) {
+                if (line.contains("Display:") && line.contains("mDisplayId=")) {
+                    val matchedId = WINDOW_DISPLAY_ID_REGEX.find(line)
+                        ?.groupValues
+                        ?.getOrNull(1)
+                        ?.toIntOrNull()
+                    inTargetSection = matchedId == displayId
+                }
+                if (inTargetSection) {
+                    sectionLines.add(line)
+                }
+            }
+            return sectionLines.takeIf { it.isNotEmpty() }?.joinToString("\n")
+        }
+
+        private fun parseForegroundFromWindowSection(sectionText: String): String? {
+            sectionText.lineSequence()
+                .filter { it.contains("mCurrentFocus=") }
+                .firstNotNullOfOrNull { parseComponentFromLine(it) }
+                ?.let { return it }
+            sectionText.lineSequence()
+                .filter { it.contains("mFocusedApp=") }
+                .firstNotNullOfOrNull { parseComponentFromLine(it) }
+                ?.let { return it }
+            return null
+        }
+
+        internal fun parseForegroundFromActivityDump(text: String): String? {
+            if (ACTIVITY_DISPLAY_HEADER_REGEX.containsMatchIn(text)) {
+                parseForegroundFromActivityDumpForDisplay(text, DEFAULT_DISPLAY_ID)?.let { return it }
+            }
+            return parseForegroundFromActivitySection(text)
+        }
+
+        internal fun parseForegroundFromActivityDumpForDisplay(text: String, displayId: Int): String? {
+            var inTargetSection = false
+            val sectionLines = mutableListOf<String>()
+            for (line in text.lineSequence()) {
+                val trimmed = line.trimStart()
+                val headerMatch = ACTIVITY_DISPLAY_HEADER_REGEX.find(trimmed)
+                if (headerMatch != null) {
+                    val matchedId = headerMatch.groupValues[1].toIntOrNull()
+                    inTargetSection = matchedId == displayId
+                }
+                if (inTargetSection) {
+                    sectionLines.add(line)
+                }
+            }
+            if (sectionLines.isEmpty()) return null
+            return parseForegroundFromActivitySection(sectionLines.joinToString("\n"))
+        }
+
+        private fun parseForegroundFromActivitySection(text: String): String? {
+            for (marker in ACTIVITY_FOCUS_MARKERS) {
+                text.lineSequence()
+                    .filter { it.contains(marker) }
+                    .firstNotNullOfOrNull { parseComponentFromLine(it) }
+                    ?.let { return it }
+            }
+            return null
+        }
+
+        private fun parseComponentFromLine(line: String): String? {
+            return COMPONENT_IN_LINE_REGEX.find(line)?.value
+        }
 
         /**
          * In Shizuku's shell-uid (2000) process, DisplayManagerService enforces that the calling
@@ -755,7 +884,6 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         )
         private const val EXIT_START_FAILED = -1
         private const val EXIT_TIMEOUT = -2
-        private const val COMMAND_TIMEOUT_MS = 15_000L
         private const val SCREENSHOT_TIMEOUT_MS = 15_000L
         private const val UI_DUMP_TIMEOUT_MS = 20_000L
         private const val INPUT_TIMEOUT_MS = 10_000L
@@ -765,13 +893,22 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
         private const val FOREGROUND_TIMEOUT_MS = 8_000L
         private const val WAIT_AFTER_DESTROY_MS = 500L
         private const val STREAM_JOIN_TIMEOUT_MS = 1_500L
+        private const val MAX_TEXT_OUTPUT_BYTES = 4 * 1024 * 1024
+        private const val MAX_BINARY_OUTPUT_BYTES = 24 * 1024 * 1024
+        private const val MAX_STDERR_OUTPUT_BYTES = 512 * 1024
         private const val ASCII_PRINTABLE_MIN = 0x20
         private const val ASCII_PRINTABLE_MAX = 0x7E
+        private const val WINDOW_FLAG_SECURE_BIT = 0x00002000L
         private val ACTIVITY_FOCUS_MARKERS = listOf(
             "mResumedActivity",
             "ResumedActivity",
             "mFocusedActivity",
         )
+        private val PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+$")
+        private val WINDOW_DISPLAY_ID_REGEX = Regex("""\bmDisplayId=(\d+)\b""")
+        private val ACTIVITY_DISPLAY_HEADER_REGEX = Regex("""^Display #(\d+)\b""", RegexOption.MULTILINE)
+        private val WINDOW_FLAGS_HEX_REGEX = Regex("""\bfl=0x([0-9a-fA-F]+)\b""")
+        private val FLAG_SECURE_TOKEN_REGEX = Regex("""\b(?:FLAG_)?SECURE\b""")
         private val COMPONENT_REGEX = Regex("^[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+/[A-Za-z0-9_.$]+$")
         private val COMPONENT_IN_LINE_REGEX = Regex("[A-Za-z0-9_]+(?:\\.[A-Za-z0-9_]+)+/[A-Za-z0-9_.$]+")
 

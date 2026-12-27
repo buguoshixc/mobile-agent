@@ -167,4 +167,20 @@ class UiAutomatorXmlParserTest {
         assertTrue(UiAutomatorXmlParser.parse("not xml at all").isEmpty())
         assertTrue(UiAutomatorXmlParser.parse("<hierarchy><node bounds=\"[0,0][10,10]\"></hierarchy>").isEmpty())
     }
+
+    @Test
+    fun `detects autocomplete inputs as editable and respects visible-to-user attribute`() {
+        val xml = """
+            <hierarchy rotation="0">
+              <node text="地址" class="android.widget.AutoCompleteTextView" visible-to-user="true" bounds="[0,0][400,80]" />
+              <node text="隐藏项" class="android.widget.TextView" visible-to-user="false" bounds="[0,80][400,160]" />
+            </hierarchy>
+        """.trimIndent()
+
+        val nodes = UiAutomatorXmlParser.parse(xml)
+        assertEquals(2, nodes.size)
+        assertTrue(nodes[0].isEditable)
+        assertTrue(nodes[0].isVisibleToUser)
+        assertFalse(nodes[1].isVisibleToUser)
+    }
 }

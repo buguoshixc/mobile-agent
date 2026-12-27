@@ -6,8 +6,12 @@ import com.mobileagent.automation.ScreenshotResult
 import com.mobileagent.core.model.ScreenState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.max
 
 /**
  * Hybrid screen perception pipeline:
@@ -24,6 +28,9 @@ class HybridScreenPerceptor(
     private val somRenderer: SomScreenshotRenderer = SomScreenshotRenderer(),
     private val traceCacheDir: File? = null,
 ) {
+    private val _lastVisualCaptureError = MutableStateFlow<String?>(null)
+    val lastVisualCaptureError: StateFlow<String?> = _lastVisualCaptureError.asStateFlow()
+
     suspend fun captureScreen(
         includeVisual: Boolean = false,
         forceVisual: Boolean = false,
@@ -65,7 +72,10 @@ class HybridScreenPerceptor(
         val autoVisualAllowed = pruned.visualRecommended &&
             (includeOwnApp || foregroundApp?.packageName != ownPackageName)
         val shouldCaptureVisual = includeVisual || forceVisual || autoVisualAllowed
-        if (!shouldCaptureVisual) return baseState
+        if (!shouldCaptureVisual) {
+            _lastVisualCaptureError.value = null
+            return baseState
+        }
 
         val screenshot = attemptOr<ScreenshotResult>(
             defaultValue = ScreenshotResult.Error("获取屏幕截图失败"),
@@ -73,8 +83,14 @@ class HybridScreenPerceptor(
             deviceController.takeScreenshot()
         }
         return when (screenshot) {
-            is ScreenshotResult.SecureScreenBlocked -> baseState.copy(isSecureScreen = true)
-            is ScreenshotResult.Error -> baseState
+            is ScreenshotResult.SecureScreenBlocked -> {
+                _lastVisualCaptureError.value = "FLAG_SECURE"
+                baseState.copy(isSecureScreen = true)
+            }
+            is ScreenshotResult.Error -> {
+                _lastVisualCaptureError.value = screenshot.reason
+                baseState
+            }
             is ScreenshotResult.Success -> {
                 val rendered = withContext(Dispatchers.Default) {
                     renderSomOverlay(
@@ -87,8 +103,10 @@ class HybridScreenPerceptor(
                     )
                 }
                 if (rendered == null) {
+                    _lastVisualCaptureError.value = "SoM 图像解码或渲染失败"
                     baseState
                 } else {
+                    _lastVisualCaptureError.value = null
                     baseState.copy(
                         somImageBase64 = rendered.imageBase64,
                         somImageMimeType = SOM_IMAGE_MIME_TYPE,
@@ -108,6 +126,21 @@ class HybridScreenPerceptor(
         stepIndex: Int?,
     ): SomRenderResult? {
         val bytes = screenshot.imageBytes
+        if (screenshot.mimeType == SOM_IMAGE_MIME_TYPE &&
+            pruned.compactNodes.none { it.isInteractive } &&
+            screenshot.width > 0 &&
+            screenshot.height > 0 &&
+            max(screenshot.width, screenshot.height) <= somRenderer.targetMaxLongEdgePx
+        ) {
+            somRenderer.passThroughUnmarkedJpeg(
+                jpegBytes = bytes,
+                width = screenshot.width,
+                height = screenshot.height,
+                traceCacheDir = traceCacheDir,
+                runId = runId,
+                stepIndex = stepIndex,
+            )?.let { return it }
+        }
         val bitmap = try {
             val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)

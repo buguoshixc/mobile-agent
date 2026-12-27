@@ -62,15 +62,17 @@ internal object CompactTreeSnapshotParser {
         val lines = snapshotText.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
         if (lines.isEmpty()) return null
 
-        val header = lines.first()
-        val pkg = HEADER_PKG_REGEX.find(header)?.groupValues?.getOrNull(1)
-        val screenMatch = HEADER_SCREEN_REGEX.find(header)
+        val firstLine = lines.first()
+        val hasHeader = !NODE_LINE_REGEX.matches(firstLine)
+        val pkg = if (hasHeader) HEADER_PKG_REGEX.find(firstLine)?.groupValues?.getOrNull(1) else null
+        val screenMatch = if (hasHeader) HEADER_SCREEN_REGEX.find(firstLine) else null
         val width = screenMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1080
         val height = screenMatch?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 2400
 
         val nodes = LinkedHashMap<Int, ParsedCompactNode>()
         val anchors = mutableListOf<String>()
-        for (line in lines.drop(1)) {
+        val nodeLines = if (hasHeader) lines.drop(1) else lines
+        for (line in nodeLines) {
             val m = NODE_LINE_REGEX.matchEntire(line) ?: continue
             val nodeId = m.groupValues[1].toIntOrNull() ?: continue
             val role = m.groupValues[2]

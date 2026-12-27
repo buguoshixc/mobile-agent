@@ -195,6 +195,7 @@ class AgentOrchestrator(
 
         val emitEvent: suspend (AgentRunEvent) -> Unit = { event -> emit(event) }
         var lastAppendedSomKey: String? = null
+        var hasNewImageForNextTurn = userMessage.hasImages
 
         fun appendSomObservation(
             screen: ScreenState?,
@@ -207,6 +208,7 @@ class AgentOrchestrator(
             val imageKey = "${screen.screenSignature}|${base64.length}|${base64.hashCode()}"
             if (!force && imageKey == lastAppendedSomKey) return
             lastAppendedSomKey = imageKey
+            hasNewImageForNextTurn = true
             val text = textOverride
                 ?: "[SoM 视觉截图观测] 当前应用: ${screen.foregroundApp?.packageName ?: "unknown"}。编号角标与 UI 树 node_id 一致，坐标空间为归一化 [0, 1000]。"
             sink.add(
@@ -450,9 +452,25 @@ class AgentOrchestrator(
                 val availableTools = toolRegistry.listDefinitions(config.activeMcpServerIds)
                 emit(AgentRunEvent.StateChanged(runId, AgentState.PLANNING, "第 ${stepIndex + 1} 步：模型思考与规划中..."))
 
+                val visionConfig = routing.vision
+                val hasDedicatedVision = visionConfig != null && visionConfig.profile.supportsVision
+                val preferVisionTurn = hasNewImageForNextTurn
+                hasNewImageForNextTurn = false
+                val targetSupportsVision = if (preferVisionTurn && hasDedicatedVision) {
+                    true
+                } else {
+                    routing.planner.profile.supportsVision
+                }
+                // Prevent dual-model routing from staying permanently pinned to the vision model on
+                // subsequent non-visual turns, and strip images whenever the resolved model is text-only.
+                val effectiveImageBudget = if (!targetSupportsVision || (hasDedicatedVision && !preferVisionTurn)) {
+                    0
+                } else {
+                    config.maxRetainedImageSteps
+                }
                 val trimmedMessages = ContextImageTrimmer.trimImages(
                     messages = workingMessages.toList(),
-                    maxRetainedImageMessages = config.maxRetainedImageSteps,
+                    maxRetainedImageMessages = effectiveImageBudget,
                 )
                 val llmStart = System.currentTimeMillis()
                 var completedResponse: LlmResponse? = null
@@ -462,7 +480,7 @@ class AgentOrchestrator(
                     request = LlmRequest(
                         messages = trimmedMessages,
                         tools = availableTools,
-                        preferVision = trimmedMessages.any { it.hasImages },
+                        preferVision = preferVisionTurn && trimmedMessages.any { it.hasImages },
                     ),
                 ).collect { streamEvent ->
                     currentCoroutineContext().ensureActive()

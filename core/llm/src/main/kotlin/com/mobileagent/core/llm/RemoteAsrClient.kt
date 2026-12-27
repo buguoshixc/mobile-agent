@@ -1,5 +1,6 @@
 package com.mobileagent.core.llm
 
+import com.mobileagent.core.model.EndpointSecurityPolicy
 import com.mobileagent.core.model.TraceSanitizer
 import com.mobileagent.core.model.VoiceEngineType
 import io.ktor.client.HttpClient
@@ -16,9 +17,8 @@ import io.ktor.http.contentType
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -61,7 +61,7 @@ class RemoteAsrClient(
         }
         return try {
             val text = withContext(Dispatchers.IO) {
-                withTimeout(requestTimeoutMs.coerceAtLeast(100L)) {
+                withTimeoutOrNull(requestTimeoutMs.coerceAtLeast(100L)) {
                     when (request.engineType) {
                         VoiceEngineType.REMOTE_OPENAI_WHISPER -> transcribeWithOpenAiWhisper(request)
                         VoiceEngineType.REMOTE_GEMINI_AUDIO -> transcribeWithGeminiAudio(request)
@@ -69,11 +69,13 @@ class RemoteAsrClient(
                     }
                 }
             }
-            Result.success(text)
-        } catch (timeout: TimeoutCancellationException) {
-            Result.failure(
-                IllegalStateException("远程语音转写请求超时（弱网或服务无响应），请检查网络后重试", timeout),
-            )
+            if (text == null) {
+                Result.failure(
+                    IllegalStateException("远程语音转写请求超时（弱网或服务无响应），请检查网络后重试"),
+                )
+            } else {
+                Result.success(text)
+            }
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
@@ -82,7 +84,9 @@ class RemoteAsrClient(
     }
 
     private suspend fun transcribeWithOpenAiWhisper(request: RemoteAsrRequest): String {
-        val endpoint = "${request.baseUrl.trim().trimEnd('/')}/audio/transcriptions"
+        val rawEndpoint = "${request.baseUrl.trim().trimEnd('/')}/audio/transcriptions"
+        val endpoint = EndpointSecurityPolicy.validateEndpointUrl(rawEndpoint).getOrThrow()
+        val safeFileName = sanitizeMultipartFileName(request.fileName)
         val languageCode = request.languageTag
             .trim()
             .substringBefore('-')
@@ -102,7 +106,7 @@ class RemoteAsrClient(
                                 append(HttpHeaders.ContentType, request.mimeType)
                                 append(
                                     HttpHeaders.ContentDisposition,
-                                    "filename=\"${request.fileName}\"",
+                                    "filename=\"$safeFileName\"",
                                 )
                             },
                         )
@@ -143,7 +147,9 @@ class RemoteAsrClient(
     private suspend fun transcribeWithGeminiAudio(request: RemoteAsrRequest): String {
         val baseUrl = request.baseUrl.trim().trimEnd('/')
         val cleanModelId = request.modelId.trim().removePrefix("models/")
-        val endpoint = "$baseUrl/models/$cleanModelId:generateContent"
+        val endpoint = EndpointSecurityPolicy.validateEndpointUrl(
+            "$baseUrl/models/$cleanModelId:generateContent",
+        ).getOrThrow()
         val promptText = request.prompt.trim().ifBlank { DEFAULT_GEMINI_TRANSCRIPTION_PROMPT }
         val encodedAudio = Base64.getEncoder().encodeToString(request.audioBytes)
         val payload = buildJsonObject {
@@ -207,6 +213,11 @@ class RemoteAsrClient(
             }
             .joinToString("")
             .trim()
+    }
+
+    private fun sanitizeMultipartFileName(raw: String): String {
+        val cleaned = raw.replace(Regex("""[\r\n"\\/]"""), "_").trim()
+        return cleaned.ifEmpty { "voice_input.wav" }
     }
 
     companion object {

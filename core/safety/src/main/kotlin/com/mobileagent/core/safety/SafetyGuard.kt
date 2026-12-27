@@ -171,6 +171,7 @@ class SafetyGuard(
             "device.click_point",
             "device.long_press",
             "device.input_text",
+            "device.swipe",
         )
     }
 }

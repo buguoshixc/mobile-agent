@@ -95,19 +95,17 @@ class LlmRouter(
         val provider = requireProvider(target.profile.providerType)
         var attempt = 0
         while (true) {
-            var emittedAnyDelta = false
+            var emittedAnyEvent = false
             try {
                 provider.stream(target, request).collect { event ->
-                    if (event is LlmStreamEvent.TextDelta) {
-                        emittedAnyDelta = true
-                    }
+                    emittedAnyEvent = true
                     emit(event)
                 }
                 return@flow
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                if (emittedAnyDelta || !shouldRetry(t, attempt)) throw t
+                if (emittedAnyEvent || !shouldRetry(t, attempt)) throw t
                 delayFn(retryDelayForAttempt(attempt))
                 attempt++
             }

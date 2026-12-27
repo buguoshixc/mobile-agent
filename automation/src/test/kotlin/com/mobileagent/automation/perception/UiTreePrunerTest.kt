@@ -658,4 +658,55 @@ class UiTreePrunerTest {
         assertFalse(settingsRes.visualRecommended)
         assertNull(settingsRes.visualRecommendationReason)
     }
+
+    @Test
+    fun `ignores excluded package and off-screen password fields and preserves wrapper flags`() {
+        val pruner = UiTreePruner()
+        val ownPassword = node(
+            "w1:0.0",
+            bounds = UiBounds(40, 500, 1000, 580),
+            editable = true,
+            password = true,
+            packageName = "com.mobileagent.app",
+            className = "android.widget.EditText",
+        )
+        val offscreenPassword = node(
+            "w1:0.1",
+            bounds = UiBounds(1200, 500, 1600, 580),
+            editable = true,
+            password = true,
+            packageName = "com.example.shop",
+            className = "android.widget.EditText",
+        )
+        val filtered = pruner.prune(
+            rawNodes = listOf(ownPassword, offscreenPassword),
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            foregroundApp = shopApp,
+            excludedPackages = setOf("com.mobileagent.app"),
+        )
+        assertFalse(filtered.hasPasswordField)
+
+        val checkableWrapper = listOf(
+            node(
+                "w1:0.0",
+                bounds = UiBounds(100, 200, 500, 300),
+                clickable = true,
+                checkable = true,
+                checked = true,
+            ),
+            node(
+                "w1:0.0.0",
+                parent = "w1:0.0",
+                bounds = UiBounds(100, 200, 500, 300),
+                clickable = true,
+                text = "同意协议",
+            ),
+        )
+        val collapsed = pruner.prune(checkableWrapper, screenWidth, screenHeight, shopApp)
+        val item = collapsed.compactNodes.single()
+        assertEquals("同意协议", item.label)
+        assertTrue(item.isCheckable)
+        assertTrue(item.isChecked)
+    }
 }

@@ -1,6 +1,8 @@
 # ==============================================================================
 # ProGuard / R8 Rules for Mobile Agent (:app)
 # ==============================================================================
+# Note: Library-specific keep rules are supplied via consumerProguardFiles in
+# :core:data (Room) and :automation (Shizuku AIDL / UserService / Accessibility).
 
 # Preserve annotations, generics signatures, inner classes, and stack trace info
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod, SourceFile, LineNumberTable
@@ -54,14 +56,17 @@
 # ------------------------------------------------------------------------------
 # Ktor Client & Embedded Ktor Server (CIO), OkHttp, Okio & Coroutines
 # ------------------------------------------------------------------------------
--keep class io.ktor.client.engine.okhttp.** { *; }
+-keep class io.ktor.client.engine.okhttp.OkHttpEngineContainer { *; }
 -keep class * implements io.ktor.client.HttpClientEngineContainer { *; }
 -keep class * implements io.ktor.client.HttpClientEngineFactory { *; }
--keep class io.ktor.server.cio.** { *; }
--keep class io.ktor.server.engine.** { *; }
--keep class io.ktor.server.application.** { *; }
--keep class io.ktor.server.routing.** { *; }
--keep class io.ktor.network.** { *; }
+-keep class io.ktor.server.cio.CIO { *; }
+-keep class io.ktor.server.cio.CIOApplicationEngine** { *; }
+-keep class * implements io.ktor.server.config.ConfigLoader {
+    <init>();
+}
+-keep class io.ktor.server.config.HoconConfigLoader {
+    <init>();
+}
 -keep class * implements kotlinx.coroutines.CoroutineExceptionHandler { *; }
 -keep class * implements kotlinx.coroutines.internal.MainDispatcherFactory { *; }
 
@@ -78,54 +83,18 @@
 -dontwarn sun.misc.**
 
 # ------------------------------------------------------------------------------
-# Room Database & Entities / DAOs
+# Room & Koin ViewModels
 # ------------------------------------------------------------------------------
--keep class * extends androidx.room.RoomDatabase { *; }
--keep @androidx.room.Entity class * { *; }
--keep @androidx.room.Dao interface * { *; }
--keep class com.mobileagent.core.data.local.** { *; }
 -dontwarn androidx.room.paging.**
-
-# ------------------------------------------------------------------------------
-# Koin DI & ViewModels
-# ------------------------------------------------------------------------------
--keep class org.koin.** { *; }
--keepclassmembers class com.mobileagent.app.di.** { *; }
 -keep class * extends androidx.lifecycle.ViewModel {
     <init>(...);
 }
 -dontwarn org.koin.**
 
 # ------------------------------------------------------------------------------
-# Shizuku AIDL, Remote Shell-UID UserService & VirtualDisplay Reflection
+# Android Components & Reflective Types
 # ------------------------------------------------------------------------------
-# Shizuku instantiates ShizukuAutomationUserService by exact class name in a
-# separate shell-uid process using reflection on its constructors.
--keep class com.mobileagent.automation.shizuku.ShizukuAutomationUserService {
-    <init>();
-    <init>(android.content.Context);
-    *;
-}
--keep interface com.mobileagent.automation.shizuku.IShizukuAutomationService { *; }
--keep class com.mobileagent.automation.shizuku.IShizukuAutomationService$** { *; }
--keep class * extends com.mobileagent.automation.shizuku.IShizukuAutomationService$Stub { *; }
--keep class com.mobileagent.automation.VirtualDisplayCapableController { *; }
--keep class com.mobileagent.automation.VirtualDisplayAllocation { *; }
--keep class com.mobileagent.automation.VirtualDisplayCreateResult** { *; }
--keep class rikka.shizuku.** { *; }
--keep class moe.shizuku.** { *; }
--dontwarn rikka.shizuku.**
--dontwarn moe.shizuku.**
--dontwarn android.app.ActivityThread
-
-# ------------------------------------------------------------------------------
-# Jetpack Compose, Android Components & Reflective Types
-# ------------------------------------------------------------------------------
--keep class androidx.compose.runtime.** { *; }
--keepclassmembers class * {
-    @androidx.compose.runtime.Composable *;
-}
--keep class com.mobileagent.automation.accessibility.MobileAgentAccessibilityService { *; }
+# Jetpack Compose ships its own consumer ProGuard rules; avoid blanket keeps.
 -keep class com.mobileagent.app.service.AgentForegroundService { *; }
 
 -keepclassmembers class * implements android.os.Parcelable {

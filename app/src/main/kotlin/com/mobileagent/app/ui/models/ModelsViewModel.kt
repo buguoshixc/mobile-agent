@@ -6,9 +6,14 @@ import com.mobileagent.core.data.repository.ModelProfileRepository
 import com.mobileagent.core.data.repository.VoiceSettingsRepository
 import com.mobileagent.core.llm.LlmGateway
 import com.mobileagent.core.model.ConnectionTestResult
+import com.mobileagent.core.model.EndpointSecurityPolicy
 import com.mobileagent.core.model.ModelProfile
 import com.mobileagent.core.model.ProviderType
+import com.mobileagent.core.model.TraceSanitizer
+import com.mobileagent.core.model.VoiceEngineType
 import com.mobileagent.core.model.VoiceSettings
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -40,6 +45,9 @@ class ModelsViewModel(
     private val _uiState = MutableStateFlow(ModelsUiState())
     val uiState: StateFlow<ModelsUiState> = _uiState.asStateFlow()
 
+    private var draftTestJob: Job? = null
+    private var draftTestGeneration = 0L
+
     fun saveProfile(
         existingId: String?,
         name: String,
@@ -52,36 +60,56 @@ class ModelsViewModel(
         customHeaders: Map<String, String>,
         setAsDefaultPlanner: Boolean? = null,
         setAsDefaultVision: Boolean? = null,
-    ) {
-        viewModelScope.launch {
-            val existing = existingId?.let { id -> profiles.value.firstOrNull { it.id == id } }
-            val resolvedPlanner = setAsDefaultPlanner ?: existing?.isDefaultPlanner ?: false
-            val resolvedVision = (setAsDefaultVision ?: existing?.isDefaultVision ?: false) && supportsVision
-            val profile = ModelProfile(
-                id = existing?.id ?: UUID.randomUUID().toString(),
-                name = name.trim().ifBlank { modelId.trim() },
-                providerType = providerType,
-                baseUrl = baseUrl.trim().ifBlank { providerType.defaultBaseUrl() },
-                modelId = modelId.trim(),
-                supportsVision = supportsVision,
-                maxContextTokens = maxContextTokens.coerceAtLeast(1024),
-                isDefaultPlanner = resolvedPlanner,
-                isDefaultVision = resolvedVision,
-                createdAt = existing?.createdAt ?: System.currentTimeMillis(),
-                updatedAt = System.currentTimeMillis(),
-            )
-            repository.saveProfile(
-                profile = profile,
-                apiKey = apiKey,
-                customHeaders = customHeaders,
-            )
+    ): Boolean {
+        val resolvedBaseUrl = baseUrl.trim().ifBlank { providerType.defaultBaseUrl() }
+        val urlValidation = EndpointSecurityPolicy.validateEndpointUrl(resolvedBaseUrl)
+        if (urlValidation.isFailure) {
             _uiState.update {
                 it.copy(
-                    draftTestResult = null,
-                    message = "已保存模型配置：${profile.name}",
+                    message = urlValidation.exceptionOrNull()?.message
+                        ?: "Base URL 不合法：外部地址必须使用 https://",
                 )
             }
+            return false
         }
+        val validatedBaseUrl = urlValidation.getOrThrow()
+        viewModelScope.launch {
+            try {
+                val existing = existingId?.let { id -> profiles.value.firstOrNull { it.id == id } }
+                val resolvedPlanner = setAsDefaultPlanner ?: existing?.isDefaultPlanner ?: false
+                val resolvedVision = (setAsDefaultVision ?: existing?.isDefaultVision ?: false) && supportsVision
+                val profile = ModelProfile(
+                    id = existing?.id ?: UUID.randomUUID().toString(),
+                    name = name.trim().ifBlank { modelId.trim() },
+                    providerType = providerType,
+                    baseUrl = validatedBaseUrl,
+                    modelId = modelId.trim(),
+                    supportsVision = supportsVision,
+                    maxContextTokens = maxContextTokens.coerceAtLeast(1024),
+                    isDefaultPlanner = resolvedPlanner,
+                    isDefaultVision = resolvedVision,
+                    createdAt = existing?.createdAt ?: System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis(),
+                )
+                repository.saveProfile(
+                    profile = profile,
+                    apiKey = apiKey,
+                    customHeaders = customHeaders,
+                )
+                _uiState.update {
+                    it.copy(
+                        draftTestResult = null,
+                        message = "已保存模型配置：${profile.name}",
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(message = "保存模型配置失败：$msg") }
+            }
+        }
+        return true
     }
 
     fun testDraftConnection(
@@ -108,32 +136,78 @@ class ModelsViewModel(
             }
             return
         }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isTestingDraft = true, draftTestResult = null) }
-            val draft = ModelProfile(
-                id = "draft-test-${UUID.randomUUID()}",
-                name = name.trim().ifBlank { trimmedModel },
-                providerType = providerType,
-                baseUrl = trimmedBaseUrl,
-                modelId = trimmedModel,
-                supportsVision = supportsVision,
-                maxContextTokens = maxContextTokens.coerceAtLeast(1024),
-            )
-            val result = llmGateway.testConnection(
-                profile = draft,
-                apiKey = apiKey.trim(),
-                customHeaders = customHeaders,
-            )
+        val urlValidation = EndpointSecurityPolicy.validateEndpointUrl(trimmedBaseUrl)
+        if (urlValidation.isFailure) {
             _uiState.update {
                 it.copy(
-                    isTestingDraft = false,
-                    draftTestResult = result,
+                    draftTestResult = ConnectionTestResult(
+                        success = false,
+                        latencyMs = 0L,
+                        message = urlValidation.exceptionOrNull()?.message
+                            ?: "Base URL 不合法：外部地址必须使用 https://",
+                    ),
                 )
+            }
+            return
+        }
+        val validatedBaseUrl = urlValidation.getOrThrow()
+
+        draftTestJob?.cancel()
+        val generation = ++draftTestGeneration
+        draftTestJob = viewModelScope.launch {
+            _uiState.update { it.copy(isTestingDraft = true, draftTestResult = null) }
+            try {
+                val draft = ModelProfile(
+                    id = "draft-test-${UUID.randomUUID()}",
+                    name = name.trim().ifBlank { trimmedModel },
+                    providerType = providerType,
+                    baseUrl = validatedBaseUrl,
+                    modelId = trimmedModel,
+                    supportsVision = supportsVision,
+                    maxContextTokens = maxContextTokens.coerceAtLeast(1024),
+                )
+                val result = llmGateway.testConnection(
+                    profile = draft,
+                    apiKey = apiKey.trim(),
+                    customHeaders = customHeaders,
+                )
+                if (draftTestGeneration == generation) {
+                    _uiState.update {
+                        it.copy(
+                            isTestingDraft = false,
+                            draftTestResult = result,
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                if (draftTestGeneration == generation) {
+                    val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                    _uiState.update {
+                        it.copy(
+                            isTestingDraft = false,
+                            draftTestResult = ConnectionTestResult(
+                                success = false,
+                                latencyMs = 0L,
+                                message = msg,
+                            ),
+                        )
+                    }
+                }
+            } finally {
+                if (draftTestGeneration == generation) {
+                    _uiState.update { it.copy(isTestingDraft = false) }
+                    draftTestJob = null
+                }
             }
         }
     }
 
     fun clearDraftTestResult() {
+        draftTestGeneration++
+        draftTestJob?.cancel()
+        draftTestJob = null
         _uiState.update { it.copy(isTestingDraft = false, draftTestResult = null) }
     }
 
@@ -145,44 +219,86 @@ class ModelsViewModel(
 
     suspend fun loadVoiceApiKey(): String = voiceSettingsRepository.getApiKey()
 
-    fun saveVoiceSettings(settings: VoiceSettings, apiKey: String?) {
-        viewModelScope.launch {
-            voiceSettingsRepository.saveSettings(settings, apiKey = apiKey)
-            _uiState.update {
-                it.copy(message = "已保存语音识别设置：${settings.engineType.displayName()}")
+    fun saveVoiceSettings(settings: VoiceSettings, apiKey: String?): Boolean {
+        if (settings.engineType != VoiceEngineType.SYSTEM_SPEECH_RECOGNIZER) {
+            val resolvedUrl = settings.remoteBaseUrl.trim().ifBlank { settings.engineType.defaultBaseUrl() }
+            val urlValidation = EndpointSecurityPolicy.validateEndpointUrl(resolvedUrl)
+            if (urlValidation.isFailure) {
+                _uiState.update {
+                    it.copy(
+                        message = urlValidation.exceptionOrNull()?.message
+                            ?: "远程 ASR Base URL 不合法：外部地址必须使用 https://",
+                    )
+                }
+                return false
             }
         }
+        viewModelScope.launch {
+            try {
+                voiceSettingsRepository.saveSettings(settings, apiKey = apiKey)
+                _uiState.update {
+                    it.copy(message = "已保存语音识别设置：${settings.engineType.displayName()}")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(message = "保存语音识别设置失败：$msg") }
+            }
+        }
+        return true
     }
 
     fun setDefaultPlanner(profileId: String) {
         viewModelScope.launch {
-            repository.setDefaultPlanner(profileId)
-            _uiState.update { it.copy(message = "已切换默认规划模型") }
+            try {
+                repository.setDefaultPlanner(profileId)
+                _uiState.update { it.copy(message = "已切换默认规划模型") }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(message = "切换规划模型失败：$msg") }
+            }
         }
     }
 
     fun toggleDefaultVision(profile: ModelProfile) {
         viewModelScope.launch {
-            if (profile.isDefaultVision) {
-                repository.setDefaultVision(null)
-                _uiState.update { it.copy(message = "已取消独立视觉模型（恢复单模型模式）") }
-            } else if (!profile.supportsVision) {
-                _uiState.update { it.copy(message = "该模型未开启视觉能力，请先编辑开启 supportsVision") }
-            } else {
-                repository.setDefaultVision(profile.id)
-                _uiState.update { it.copy(message = "已设「${profile.name}」为视觉模型") }
+            try {
+                if (profile.isDefaultVision) {
+                    repository.setDefaultVision(null)
+                    _uiState.update { it.copy(message = "已取消独立视觉模型（恢复单模型模式）") }
+                } else if (!profile.supportsVision) {
+                    _uiState.update { it.copy(message = "该模型未开启视觉能力，请先编辑开启 supportsVision") }
+                } else {
+                    repository.setDefaultVision(profile.id)
+                    _uiState.update { it.copy(message = "已设「${profile.name}」为视觉模型") }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(message = "切换视觉模型失败：$msg") }
             }
         }
     }
 
     fun deleteProfile(profileId: String) {
         viewModelScope.launch {
-            repository.deleteProfile(profileId)
-            _uiState.update {
-                it.copy(
-                    testResults = it.testResults - profileId,
-                    message = "已删除模型配置",
-                )
+            try {
+                repository.deleteProfile(profileId)
+                _uiState.update {
+                    it.copy(
+                        testResults = it.testResults - profileId,
+                        message = "已删除模型配置",
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(message = "删除模型配置失败：$msg") }
             }
         }
     }
@@ -190,14 +306,32 @@ class ModelsViewModel(
     fun testProfile(profile: ModelProfile) {
         viewModelScope.launch {
             _uiState.update { it.copy(testingProfileIds = it.testingProfileIds + profile.id) }
-            val apiKey = repository.getApiKey(profile.id)
-            val headers = repository.getCustomHeaders(profile.id)
-            val result = llmGateway.testConnection(profile, apiKey, headers)
-            _uiState.update {
-                it.copy(
-                    testingProfileIds = it.testingProfileIds - profile.id,
-                    testResults = it.testResults + (profile.id to result),
-                )
+            try {
+                val apiKey = repository.getApiKey(profile.id)
+                val headers = repository.getCustomHeaders(profile.id)
+                val result = llmGateway.testConnection(profile, apiKey, headers)
+                _uiState.update {
+                    it.copy(
+                        testResults = it.testResults + (profile.id to result),
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update {
+                    it.copy(
+                        testResults = it.testResults + (
+                            profile.id to ConnectionTestResult(
+                                success = false,
+                                latencyMs = 0L,
+                                message = msg,
+                            )
+                        ),
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(testingProfileIds = it.testingProfileIds - profile.id) }
             }
         }
     }

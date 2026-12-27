@@ -124,13 +124,17 @@ fun MemoryScreen(
         mutableStateOf(globalEntry?.enabled ?: true)
     }
 
-    var editingHint by remember { mutableStateOf<MemoryEntry?>(null) }
-    var editorPreset by remember { mutableStateOf<AppHintPreset?>(null) }
-    var showHintEditor by remember { mutableStateOf(false) }
+    var editingHintId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editorPresetPackage by rememberSaveable { mutableStateOf<String?>(null) }
+    var showHintEditor by rememberSaveable { mutableStateOf(false) }
 
-    var editingSkill by remember { mutableStateOf<SkillDefinition?>(null) }
-    var showSkillEditor by remember { mutableStateOf(false) }
-    var showSkillImportDialog by remember { mutableStateOf(false) }
+    var editingSkillId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showSkillEditor by rememberSaveable { mutableStateOf(false) }
+    var showSkillImportDialog by rememberSaveable { mutableStateOf(false) }
+
+    val editingHint = editingHintId?.let { id -> appHints.firstOrNull { it.id == id } }
+    val editorPreset = editorPresetPackage?.let { pkg -> APP_HINT_PRESETS.firstOrNull { it.packageName == pkg } }
+    val editingSkill = editingSkillId?.let { id -> skills.firstOrNull { it.id == id } }
 
     val openSkillFileLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -174,11 +178,11 @@ fun MemoryScreen(
             FloatingActionButton(
                 onClick = {
                     if (selectedTab == MemoryTab.SKILLS) {
-                        editingSkill = null
+                        editingSkillId = null
                         showSkillEditor = true
                     } else {
-                        editingHint = null
-                        editorPreset = null
+                        editingHintId = null
+                        editorPresetPackage = null
                         showHintEditor = true
                     }
                 },
@@ -250,7 +254,7 @@ fun MemoryScreen(
                             description = "可手动创建结构化技能，或在「轨迹回放」页将成功任务一键固化为确定性快捷宏（支持 JSON / Markdown 导入导出）。",
                             actionLabel = "新建 Skill",
                             onAction = {
-                                editingSkill = null
+                                editingSkillId = null
                                 showSkillEditor = true
                             },
                         )
@@ -271,7 +275,7 @@ fun MemoryScreen(
                             viewModel.notifyMessage("已复制技能「${skill.name}」的 Markdown 文本")
                         },
                         onEdit = {
-                            editingSkill = skill
+                            editingSkillId = skill.id
                             showSkillEditor = true
                         },
                         onDelete = { viewModel.deleteSkill(skill) },
@@ -327,8 +331,8 @@ fun MemoryScreen(
                             APP_HINT_PRESETS.forEach { preset ->
                                 AssistChip(
                                     onClick = {
-                                        editingHint = null
-                                        editorPreset = preset
+                                        editingHintId = null
+                                        editorPresetPackage = preset.packageName
                                         showHintEditor = true
                                     },
                                     label = { Text(preset.chipLabel) },
@@ -355,8 +359,8 @@ fun MemoryScreen(
                             viewModel.toggleMemoryEnabled(hint, enabled)
                         },
                         onEdit = {
-                            editingHint = hint
-                            editorPreset = null
+                            editingHintId = hint.id
+                            editorPresetPackage = null
                             showHintEditor = true
                         },
                         onDelete = { viewModel.deleteMemory(hint.id) },
@@ -673,13 +677,13 @@ private fun SkillEditorDialog(
         enabled: Boolean,
     ) -> Unit,
 ) {
-    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
-    var description by remember { mutableStateOf(initial?.description.orEmpty()) }
-    var triggers by remember { mutableStateOf(initial?.triggerKeywords?.joinToString(", ").orEmpty()) }
-    var packages by remember { mutableStateOf(initial?.packageNames?.joinToString(", ").orEmpty()) }
-    var mcpTools by remember { mutableStateOf(initial?.mcpTools?.joinToString(", ").orEmpty()) }
-    var instructions by remember { mutableStateOf(initial?.instructionsMarkdown.orEmpty()) }
-    var enabled by remember { mutableStateOf(initial?.enabled ?: true) }
+    var name by rememberSaveable(initial?.id) { mutableStateOf(initial?.name.orEmpty()) }
+    var description by rememberSaveable(initial?.id) { mutableStateOf(initial?.description.orEmpty()) }
+    var triggers by rememberSaveable(initial?.id) { mutableStateOf(initial?.triggerKeywords?.joinToString(", ").orEmpty()) }
+    var packages by rememberSaveable(initial?.id) { mutableStateOf(initial?.packageNames?.joinToString(", ").orEmpty()) }
+    var mcpTools by rememberSaveable(initial?.id) { mutableStateOf(initial?.mcpTools?.joinToString(", ").orEmpty()) }
+    var instructions by rememberSaveable(initial?.id) { mutableStateOf(initial?.instructionsMarkdown.orEmpty()) }
+    var enabled by rememberSaveable(initial?.id) { mutableStateOf(initial?.enabled ?: true) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -779,7 +783,7 @@ private fun SkillImportDialog(
     onDismiss: () -> Unit,
     onImport: (String) -> Unit,
 ) {
-    var rawText by remember { mutableStateOf("") }
+    var rawText by rememberSaveable { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("导入 Skill（自动识别 JSON / Markdown）") },
@@ -1063,10 +1067,10 @@ private fun AppHintEditorDialog(
     onDismiss: () -> Unit,
     onSave: (title: String, packageName: String, content: String, enabled: Boolean) -> Unit,
 ) {
-    var title by remember { mutableStateOf(initialTitle) }
-    var packageName by remember { mutableStateOf(initialPackageName) }
-    var content by remember { mutableStateOf(initialContent) }
-    var enabled by remember { mutableStateOf(initialEnabled) }
+    var title by rememberSaveable(initialEntry?.id, initialPackageName) { mutableStateOf(initialTitle) }
+    var packageName by rememberSaveable(initialEntry?.id, initialPackageName) { mutableStateOf(initialPackageName) }
+    var content by rememberSaveable(initialEntry?.id, initialPackageName) { mutableStateOf(initialContent) }
+    var enabled by rememberSaveable(initialEntry?.id, initialPackageName) { mutableStateOf(initialEnabled) }
     var showAppPicker by remember { mutableStateOf(false) }
 
     val trimmedPackageName = packageName.trim()

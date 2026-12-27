@@ -53,15 +53,16 @@ sealed interface InlineMarkdownSpan {
     data class Plain(val text: String) : InlineMarkdownSpan
     data class Bold(val text: String) : InlineMarkdownSpan
     data class Italic(val text: String) : InlineMarkdownSpan
+    data class BoldItalic(val text: String) : InlineMarkdownSpan
     data class InlineCode(val text: String) : InlineMarkdownSpan
 }
 
 object ChatMarkdownParser {
-    private val HEADING_REGEX = Regex("""^(#{1,3})\s+(.+)$""")
+    private val HEADING_REGEX = Regex("""^(#{1,6})\s+(.+)$""")
     private val UNORDERED_LIST_REGEX = Regex("""^\s*[-*•]\s+(.+)$""")
     private val ORDERED_LIST_REGEX = Regex("""^\s*(\d+[.)])\s+(.+)$""")
     private val BLOCKQUOTE_REGEX = Regex("""^>\s?(.*)$""")
-    private val DIVIDER_REGEX = Regex("""^([-*_])\1{2,}$""")
+    private val DIVIDER_REGEX = Regex("""^([-*_])(?:\s*\1){2,}$""")
 
     fun parseBlocks(raw: String): List<MarkdownBlock> {
         if (raw.isEmpty()) return emptyList()
@@ -198,6 +199,18 @@ object ChatMarkdownParser {
                     }
                 }
 
+                text.startsWith("***", idx) -> {
+                    val end = text.indexOf("***", idx + 3)
+                    if (end > idx + 3 && !text.substring(idx + 3, end).contains('\n')) {
+                        flushPlain()
+                        spans.add(InlineMarkdownSpan.BoldItalic(text.substring(idx + 3, end)))
+                        idx = end + 3
+                    } else {
+                        plain.append("***")
+                        idx += 3
+                    }
+                }
+
                 text.startsWith("**", idx) -> {
                     val end = text.indexOf("**", idx + 2)
                     if (end > idx + 2) {
@@ -265,8 +278,11 @@ fun ChatMarkdownText(
                         2 -> MaterialTheme.typography.titleSmall
                         else -> MaterialTheme.typography.labelLarge
                     }
+                    val inlineText = remember(block.text, colors.surfaceContainerHighest) {
+                        buildInlineAnnotatedString(block.text, colors.surfaceContainerHighest)
+                    }
                     Text(
-                        text = buildInlineAnnotatedString(block.text, colors.surfaceContainerHighest),
+                        text = inlineText,
                         color = textColor,
                         style = style,
                         fontWeight = FontWeight.Bold,
@@ -274,14 +290,20 @@ fun ChatMarkdownText(
                 }
 
                 is MarkdownBlock.Paragraph -> {
+                    val inlineText = remember(block.text, colors.surfaceContainerHighest) {
+                        buildInlineAnnotatedString(block.text, colors.surfaceContainerHighest)
+                    }
                     Text(
-                        text = buildInlineAnnotatedString(block.text, colors.surfaceContainerHighest),
+                        text = inlineText,
                         color = textColor,
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
 
                 is MarkdownBlock.BulletItem -> {
+                    val inlineText = remember(block.text, colors.surfaceContainerHighest) {
+                        buildInlineAnnotatedString(block.text, colors.surfaceContainerHighest)
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.Top,
@@ -294,7 +316,7 @@ fun ChatMarkdownText(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = buildInlineAnnotatedString(block.text, colors.surfaceContainerHighest),
+                            text = inlineText,
                             color = textColor,
                             style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.weight(1f),
@@ -303,6 +325,9 @@ fun ChatMarkdownText(
                 }
 
                 is MarkdownBlock.Blockquote -> {
+                    val inlineText = remember(block.text, colors.surfaceContainerHighest) {
+                        buildInlineAnnotatedString(block.text, colors.surfaceContainerHighest)
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -318,7 +343,7 @@ fun ChatMarkdownText(
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Text(
-                            text = buildInlineAnnotatedString(block.text, colors.surfaceContainerHighest),
+                            text = inlineText,
                             color = textColor.copy(alpha = 0.85f),
                             style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.weight(1f),
@@ -396,6 +421,12 @@ private fun buildInlineAnnotatedString(
 
             is InlineMarkdownSpan.Italic -> {
                 pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
+                append(span.text)
+                pop()
+            }
+
+            is InlineMarkdownSpan.BoldItalic -> {
+                pushStyle(SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic))
                 append(span.text)
                 pop()
             }

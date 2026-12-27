@@ -6,6 +6,8 @@ import com.mobileagent.core.mcp.JsonRpcResponse
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolRiskHint
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -34,14 +36,20 @@ class PhoneMcpJsonRpcHandler(
     private val serverVersion: String = "0.2.2",
     private val protocolVersion: String = "2025-03-26",
     private val json: Json = DefaultMcpJson,
+    private val sessionTtlMs: Long = DEFAULT_SESSION_TTL_MS,
+    private val maxActiveSessions: Int = DEFAULT_MAX_ACTIVE_SESSIONS,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
-    private val activeSessions = ConcurrentHashMap.newKeySet<String>()
+    private val activeSessions = ConcurrentHashMap<String, Long>()
 
-    fun activeSessionCount(): Int = activeSessions.size
+    fun activeSessionCount(): Int {
+        pruneExpiredSessions(clock())
+        return activeSessions.size
+    }
 
     fun closeSession(sessionId: String?): Boolean {
         val clean = sessionId?.trim()?.takeIf { it.isNotEmpty() } ?: return false
-        return activeSessions.remove(clean)
+        return activeSessions.remove(clean) != null
     }
 
     fun clearAllSessions() {
@@ -74,31 +82,64 @@ class PhoneMcpJsonRpcHandler(
         }
         val params = root["params"] as? JsonObject ?: JsonObject(emptyMap())
 
-        // Notifications (no id) return 202 Accepted per MCP Streamable HTTP spec.
+        // Notifications (no id) return 202 Accepted per MCP Streamable HTTP spec,
+        // but still reject closed/unknown Mcp-Session-Id values with 404.
         if (idElement == null) {
+            val sessionCheck = validateSession(incomingSessionId, requireSession = false)
+            if (sessionCheck is SessionCheck.Invalid) {
+                return PhoneMcpHttpOutcome(
+                    statusCode = 404,
+                    bodyJson = encodeError(null, SESSION_NOT_FOUND, "Invalid or expired MCP session"),
+                    sessionId = null,
+                )
+            }
+            val verifiedSessionId = (sessionCheck as? SessionCheck.Valid)?.sessionId
             return when (method) {
                 "notifications/initialized",
                 "notifications/cancelled",
-                -> PhoneMcpHttpOutcome(statusCode = 202, bodyJson = null, sessionId = incomingSessionId)
+                -> PhoneMcpHttpOutcome(statusCode = 202, bodyJson = null, sessionId = verifiedSessionId)
 
-                else -> PhoneMcpHttpOutcome(statusCode = 202, bodyJson = null, sessionId = incomingSessionId)
+                else -> PhoneMcpHttpOutcome(statusCode = 202, bodyJson = null, sessionId = verifiedSessionId)
             }
         }
 
+        if (method == "initialize") {
+            return handleInitialize(idElement, params)
+        }
+
+        val requireSession = method == "tools/list" || method == "tools/call"
+        val verifiedSessionId = when (val check = validateSession(incomingSessionId, requireSession = requireSession)) {
+            is SessionCheck.Valid -> check.sessionId
+            SessionCheck.Missing -> return PhoneMcpHttpOutcome(
+                statusCode = 400,
+                bodyJson = encodeError(
+                    idElement,
+                    INVALID_REQUEST,
+                    "Missing Mcp-Session-Id header; initialize a session first",
+                ),
+                sessionId = null,
+            )
+
+            SessionCheck.Invalid -> return PhoneMcpHttpOutcome(
+                statusCode = 404,
+                bodyJson = encodeError(idElement, SESSION_NOT_FOUND, "Invalid or expired MCP session"),
+                sessionId = null,
+            )
+        }
+
         return when (method) {
-            "initialize" -> handleInitialize(idElement, params)
             "ping" -> PhoneMcpHttpOutcome(
                 statusCode = 200,
                 bodyJson = encodeResult(idElement, buildJsonObject {}),
-                sessionId = incomingSessionId,
+                sessionId = verifiedSessionId,
             )
 
-            "tools/list" -> handleToolsList(idElement, incomingSessionId)
-            "tools/call" -> handleToolsCall(idElement, params, incomingSessionId)
+            "tools/list" -> handleToolsList(idElement, verifiedSessionId)
+            "tools/call" -> handleToolsCall(idElement, params, verifiedSessionId)
             else -> PhoneMcpHttpOutcome(
                 statusCode = 200,
                 bodyJson = encodeError(idElement, METHOD_NOT_FOUND, "Unsupported MCP method: $method"),
-                sessionId = incomingSessionId,
+                sessionId = verifiedSessionId,
             )
         }
     }
@@ -113,8 +154,18 @@ class PhoneMcpJsonRpcHandler(
             "2024-11-05", "2025-03-26", "2025-06-18" -> requestedVersion
             else -> protocolVersion
         }
+        val now = clock()
+        pruneExpiredSessions(now)
+        val cap = maxActiveSessions.coerceAtLeast(1)
+        if (activeSessions.size >= cap) {
+            val overflow = activeSessions.size - cap + 1
+            activeSessions.entries
+                .sortedBy { it.value }
+                .take(overflow)
+                .forEach { entry -> activeSessions.remove(entry.key, entry.value) }
+        }
         val sessionId = UUID.randomUUID().toString()
-        activeSessions.add(sessionId)
+        activeSessions[sessionId] = now
 
         val result = buildJsonObject {
             put("protocolVersion", negotiatedVersion)
@@ -203,6 +254,7 @@ class PhoneMcpJsonRpcHandler(
         val callResult = try {
             toolHandler.callTool(toolName, arguments, sessionId)
         } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
             return PhoneMcpHttpOutcome(
                 statusCode = 200,
                 bodyJson = encodeError(
@@ -278,11 +330,42 @@ class PhoneMcpJsonRpcHandler(
             JsonRpcResponse(id = id, error = JsonRpcError(code = code, message = message)),
         )
 
+    private fun pruneExpiredSessions(nowMs: Long) {
+        val ttl = sessionTtlMs.coerceAtLeast(1L)
+        activeSessions.entries.removeIf { (_, lastSeen) -> nowMs - lastSeen > ttl }
+    }
+
+    private fun validateSession(
+        incomingSessionId: String?,
+        requireSession: Boolean,
+    ): SessionCheck {
+        val now = clock()
+        pruneExpiredSessions(now)
+        val clean = incomingSessionId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return if (requireSession) SessionCheck.Missing else SessionCheck.Valid(null)
+        val existing = activeSessions[clean] ?: return SessionCheck.Invalid
+        if (now - existing > sessionTtlMs.coerceAtLeast(1L)) {
+            activeSessions.remove(clean, existing)
+            return SessionCheck.Invalid
+        }
+        activeSessions[clean] = now
+        return SessionCheck.Valid(clean)
+    }
+
+    private sealed interface SessionCheck {
+        data class Valid(val sessionId: String?) : SessionCheck
+        data object Missing : SessionCheck
+        data object Invalid : SessionCheck
+    }
+
     companion object {
         const val PARSE_ERROR = -32700
         const val INVALID_REQUEST = -32600
         const val METHOD_NOT_FOUND = -32601
         const val INVALID_PARAMS = -32602
+        const val SESSION_NOT_FOUND = -32000
         const val SERVER_CANCELLED_ERROR = -32001
+        const val DEFAULT_SESSION_TTL_MS = 2L * 60L * 60L * 1000L
+        const val DEFAULT_MAX_ACTIVE_SESSIONS = 64
     }
 }

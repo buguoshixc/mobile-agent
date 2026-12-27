@@ -65,6 +65,8 @@ class ChatMarkdownParserTest {
             > 第一行引用
             > 第二行引用
             ---
+            - - -
+            * * *
             正文内容
         """.trimIndent()
 
@@ -73,9 +75,41 @@ class ChatMarkdownParserTest {
             listOf(
                 MarkdownBlock.Blockquote("第一行引用\n第二行引用"),
                 MarkdownBlock.Divider,
+                MarkdownBlock.Divider,
+                MarkdownBlock.Divider,
                 MarkdownBlock.Paragraph("正文内容"),
             ),
             blocks,
+        )
+    }
+
+    @Test
+    fun parsesHeadingsUpToLevel6AndBoldItalicSpans() {
+        val blocks = ChatMarkdownParser.parseBlocks(
+            """
+            #### 四级标题
+            ###### 六级标题
+            """.trimIndent(),
+        )
+        assertEquals(
+            listOf(
+                MarkdownBlock.Heading(4, "四级标题"),
+                MarkdownBlock.Heading(6, "六级标题"),
+            ),
+            blocks,
+        )
+
+        val spans = ChatMarkdownParser.parseInline("这是 ***加粗斜体*** 和 **加粗** 以及 *斜体*")
+        assertEquals(
+            listOf(
+                InlineMarkdownSpan.Plain("这是 "),
+                InlineMarkdownSpan.BoldItalic("加粗斜体"),
+                InlineMarkdownSpan.Plain(" 和 "),
+                InlineMarkdownSpan.Bold("加粗"),
+                InlineMarkdownSpan.Plain(" 以及 "),
+                InlineMarkdownSpan.Italic("斜体"),
+            ),
+            spans,
         )
     }
 }

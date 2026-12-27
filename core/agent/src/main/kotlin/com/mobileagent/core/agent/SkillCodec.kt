@@ -50,19 +50,19 @@ object SkillCodec {
 
     fun encodeSkillToMarkdown(skill: SkillDefinition): String = buildString {
         appendLine("---")
-        appendLine("id: ${skill.id}")
-        appendLine("name: ${skill.name.trim()}")
+        appendLine("id: ${sanitizeFrontmatterScalar(skill.id)}")
+        appendLine("name: ${sanitizeFrontmatterScalar(skill.name)}")
         if (skill.description.isNotBlank()) {
-            appendLine("description: ${skill.description.trim()}")
+            appendLine("description: ${sanitizeFrontmatterScalar(skill.description)}")
         }
         if (skill.triggerKeywords.isNotEmpty()) {
-            appendLine("triggers: ${skill.triggerKeywords.joinToString(", ")}")
+            appendLine("triggers: ${skill.triggerKeywords.joinToString(", ") { sanitizeFrontmatterScalar(it) }}")
         }
         if (skill.packageNames.isNotEmpty()) {
-            appendLine("packages: ${skill.packageNames.joinToString(", ")}")
+            appendLine("packages: ${skill.packageNames.joinToString(", ") { sanitizeFrontmatterScalar(it) }}")
         }
         if (skill.mcpTools.isNotEmpty()) {
-            appendLine("mcp_tools: ${skill.mcpTools.joinToString(", ")}")
+            appendLine("mcp_tools: ${skill.mcpTools.joinToString(", ") { sanitizeFrontmatterScalar(it) }}")
         }
         appendLine("enabled: ${skill.enabled}")
         appendLine("---")
@@ -172,16 +172,26 @@ object SkillCodec {
         if (startIdx < 0) return body
         val contentStart = body.indexOf('\n', startIdx)
         if (contentStart < 0) return body
-        val endIdx = body.indexOf(FENCE_END, contentStart + 1)
-        if (endIdx < 0) return body
+        // Locate the first standalone closing ``` fence line so triple backticks embedded inside
+        // JSON string values (where newlines are escaped as \n) never truncate the macro payload,
+        // and any subsequent Markdown code fences remain untouched.
+        val afterStart = body.substring(contentStart + 1)
+        val closingMatch = CLOSING_FENCE_LINE_REGEX.find(afterStart) ?: return body
+        val endIdx = contentStart + 1 + closingMatch.range.first
+        val endAfterFence = contentStart + 1 + closingMatch.range.last + 1
         val macroJson = body.substring(contentStart + 1, endIdx).trim()
         if (macroJson.isNotEmpty()) {
             onMacroJson(macroJson)
         }
         val before = body.substring(0, startIdx).trimEnd()
-        val after = body.substring(endIdx + FENCE_END.length).trimStart()
+        val after = body.substring(endAfterFence).trimStart()
         return listOf(before, after).filter { it.isNotEmpty() }.joinToString("\n\n")
     }
+
+    private fun sanitizeFrontmatterScalar(value: String): String =
+        value.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ').trim()
+
+    private val CLOSING_FENCE_LINE_REGEX = Regex("""(?m)^```[ \t]*$""")
 
     private fun parseCsvList(raw: String?): List<String> {
         if (raw.isNullOrBlank()) return emptyList()

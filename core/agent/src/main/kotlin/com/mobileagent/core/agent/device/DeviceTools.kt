@@ -366,6 +366,12 @@ private class LongPressTool(gateway: DeviceAutomationGateway) : DeviceAgentTool(
         val nodeId = arguments.intOrNull("node_id")
         val x = arguments.intOrNull("x")
         val y = arguments.intOrNull("y")
+        if ((x == null) != (y == null)) {
+            return invalidArgs(callId, "参数 x 和 y 必须同时提供")
+        }
+        if (nodeId == null && (x == null || y == null)) {
+            return invalidArgs(callId, "必须提供 node_id 或成对的归一化坐标 (x, y)")
+        }
         if ((x != null && x !in 0..1000) || (y != null && y !in 0..1000)) {
             return invalidArgs(callId, "坐标 x/y 必须在 [0, 1000] 范围内")
         }
@@ -459,6 +465,13 @@ private class SwipeTool(gateway: DeviceAutomationGateway) : DeviceAgentTool(
         val startY = arguments.intOrNull("start_y")
         val endX = arguments.intOrNull("end_x")
         val endY = arguments.intOrNull("end_y")
+        val coordCount = listOfNotNull(startX, startY, endX, endY).size
+        if (coordCount in 1..3) {
+            return invalidArgs(callId, "坐标滑动必须同时提供 start_x, start_y, end_x, end_y")
+        }
+        if (direction == null && coordCount != 4) {
+            return invalidArgs(callId, "必须提供 direction 或完整的起止坐标 (start_x, start_y, end_x, end_y)")
+        }
         if (listOfNotNull(startX, startY, endX, endY).any { it !in 0..1000 }) {
             return invalidArgs(callId, "滑动坐标必须在 [0, 1000] 范围内")
         }
@@ -548,7 +561,7 @@ private class WaitTool(gateway: DeviceAutomationGateway) : DeviceAgentTool(
     ): ToolExecutionResult {
         val seconds = arguments.doubleOrNull("seconds")
             ?: return invalidArgs(callId, "缺少必填数字参数 seconds")
-        if (seconds < 1.0 || seconds > 10.0) {
+        if (!seconds.isFinite() || seconds !in 1.0..10.0) {
             return invalidArgs(callId, "seconds 必须在 1~10 范围内")
         }
         val outcome = gateway.waitSeconds(seconds)

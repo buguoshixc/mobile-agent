@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
@@ -25,10 +26,88 @@ import com.mobileagent.app.runtime.AgentExecutionCoordinator
 import com.mobileagent.app.runtime.AgentRuntimeState
 import com.mobileagent.automation.shizuku.ShizukuDeviceController
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
+import com.mobileagent.core.model.AgentState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.koin.android.ext.android.inject
 import org.koin.core.context.GlobalContext
+
+/**
+ * Pure projection of [AgentRuntimeState] fields that actually affect the foreground notification,
+ * used with `distinctUntilChanged` + throttling so high-frequency non-notification updates never
+ * hit Android's notification rate limit.
+ */
+internal data class NotificationSnapshot(
+    val isRunning: Boolean,
+    val isPaused: Boolean,
+    val agentState: AgentState,
+    val stepCount: Int,
+    val statusMessage: String,
+    val pendingApprovalId: String?,
+    val pendingApprovalToolName: String?,
+    val pendingTakeoverId: String?,
+    val pendingTakeoverReason: String?,
+    val isVirtualDisplayActive: Boolean,
+    val displayId: Int,
+    val phoneMcpRunning: Boolean,
+    val phoneMcpActiveToolCall: String?,
+    val phoneMcpEndpointUrl: String?,
+    val phoneMcpPort: Int,
+) {
+    fun isUrgentTransitionFrom(previous: NotificationSnapshot?): Boolean {
+        if (previous == null) return true
+        return isRunning != previous.isRunning ||
+            isPaused != previous.isPaused ||
+            agentState != previous.agentState ||
+            pendingApprovalId != previous.pendingApprovalId ||
+            pendingTakeoverId != previous.pendingTakeoverId ||
+            isVirtualDisplayActive != previous.isVirtualDisplayActive ||
+            phoneMcpRunning != previous.phoneMcpRunning ||
+            phoneMcpActiveToolCall != previous.phoneMcpActiveToolCall
+    }
+}
+
+internal fun AgentRuntimeState.toNotificationSnapshot(): NotificationSnapshot = NotificationSnapshot(
+    isRunning = isRunning,
+    isPaused = isPaused,
+    agentState = agentState,
+    stepCount = stepCount,
+    statusMessage = statusMessage,
+    pendingApprovalId = pendingApproval?.id,
+    pendingApprovalToolName = pendingApproval?.toolName,
+    pendingTakeoverId = pendingTakeover?.id,
+    pendingTakeoverReason = pendingTakeover?.reason,
+    isVirtualDisplayActive = displaySession.isVirtualDisplayActive,
+    displayId = displaySession.displayId,
+    phoneMcpRunning = phoneMcpStatus.isRunning,
+    phoneMcpActiveToolCall = phoneMcpStatus.activeToolCall,
+    phoneMcpEndpointUrl = phoneMcpStatus.endpointUrl,
+    phoneMcpPort = phoneMcpStatus.port,
+)
+
+internal class NotificationUpdateGate(
+    private val minIntervalMs: Long = 250L,
+) {
+    private var lastSnapshot: NotificationSnapshot? = null
+    private var lastNotifyMs: Long = Long.MIN_VALUE
+
+    fun shouldNotify(snapshot: NotificationSnapshot, nowMs: Long): Boolean {
+        val prev = lastSnapshot
+        if (snapshot == prev) return false
+        val urgent = snapshot.isUrgentTransitionFrom(prev)
+        if (!urgent && lastNotifyMs != Long.MIN_VALUE && (nowMs - lastNotifyMs) < minIntervalMs) {
+            return false
+        }
+        lastSnapshot = snapshot
+        lastNotifyMs = nowMs
+        return true
+    }
+
+    fun reset() {
+        lastSnapshot = null
+        lastNotifyMs = Long.MIN_VALUE
+    }
+}
 
 /**
  * Keeps an agent run alive while the main Activity is backgrounded, mirrors live progress into an
@@ -45,9 +124,11 @@ class AgentForegroundService : LifecycleService() {
 
     private var stateObserverJob: Job? = null
     private var foregroundStarted = false
+    private val notificationUpdateGate = NotificationUpdateGate()
 
     override fun onCreate() {
         super.onCreate()
+        isServiceAlive = true
         createNotificationChannel()
     }
 
@@ -65,6 +146,17 @@ class AgentForegroundService : LifecycleService() {
             ACTION_ENABLE_FLOATING_BALL -> handleEnableFloatingBallAction()
             ACTION_DISABLE_FLOATING_BALL -> handleDisableFloatingBallAction()
             ACTION_RUN_FINISHED -> handleRunFinishedAction()
+            ACTION_REFRESH_FGS_TYPE -> {
+                if (foregroundStarted) {
+                    val state = coordinator.runtimeState.value
+                    val notification = if (state.hasActiveOverlayWork) {
+                        buildNotification(state)
+                    } else {
+                        buildStandbyNotification()
+                    }
+                    startForegroundWithNotification(notification)
+                }
+            }
             ACTION_TOGGLE_PAUSE -> {
                 ensureForegroundIfNeeded()
                 coordinator.togglePause()
@@ -75,11 +167,15 @@ class AgentForegroundService : LifecycleService() {
                 handleEmergencyStop()
             }
 
-            ACTION_STOP -> stopCleanly()
+            ACTION_STOP -> {
+                ensureForegroundIfNeeded()
+                stopCleanly()
+            }
             null -> {
                 if (!coordinator.runtimeState.value.hasActiveOverlayWork &&
                     !overlayPreferencesRepository.floatingBallEnabled.value
                 ) {
+                    ensureForegroundIfNeeded()
                     stopCleanly()
                 }
             }
@@ -88,8 +184,10 @@ class AgentForegroundService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        isServiceAlive = false
         stateObserverJob?.cancel()
         stateObserverJob = null
+        notificationUpdateGate.reset()
         overlayManager.hide()
         if (!coordinator.runtimeState.value.isRunning) {
             runCatching { shizukuController.unbind() }
@@ -103,7 +201,14 @@ class AgentForegroundService : LifecycleService() {
     }
 
     private fun handleStartAction() {
-        startForegroundWithNotification(buildNotification(coordinator.runtimeState.value))
+        val state = coordinator.runtimeState.value
+        startForegroundWithNotification(buildNotification(state))
+        if (!state.hasActiveOverlayWork) {
+            // Run finished/failed before ACTION_START was delivered: avoid stranding a zombie
+            // service and stuck RUNNING overlay.
+            handleRunEnded()
+            return
+        }
         showOverlay(OverlayMode.RUNNING)
         startObservingRuntimeState()
     }
@@ -155,11 +260,14 @@ class AgentForegroundService : LifecycleService() {
         if (overlayPreferencesRepository.floatingBallEnabled.value) {
             enterFloatingBallStandby()
         } else {
+            // Satisfy Android 12+ startForegroundService() contract even if stopping immediately.
+            ensureForegroundIfNeeded()
             stopCleanly()
         }
     }
 
     private fun enterFloatingBallStandby() {
+        notificationUpdateGate.reset()
         val standbyNotification = buildStandbyNotification()
         if (!foregroundStarted) {
             startForegroundWithNotification(standbyNotification)
@@ -175,6 +283,7 @@ class AgentForegroundService : LifecycleService() {
     private fun showOverlay(mode: OverlayMode) {
         overlayManager.show(
             stateFlow = coordinator.runtimeState,
+            previewBytesFlow = coordinator.virtualDisplayPreviewBytes,
             onSubmitCommand = { text, selectedMcpIds ->
                 coordinator.startRun(
                     sessionId = null,
@@ -198,6 +307,7 @@ class AgentForegroundService : LifecycleService() {
             onBringToMainScreen = { coordinator.bringTargetAppToMainScreen() },
             onRefreshVirtualPreview = { coordinator.refreshVirtualDisplayPreview() },
             onDisconnectPhoneMcp = { coordinator.disconnectPhoneMcpServer() },
+            onDismissError = { coordinator.dismissError() },
             mode = mode,
         )
     }
@@ -205,25 +315,54 @@ class AgentForegroundService : LifecycleService() {
     private fun ensureForegroundIfNeeded() {
         if (foregroundStarted) return
         val state = coordinator.runtimeState.value
-        val notification = if (state.isRunning) buildNotification(state) else buildStandbyNotification()
+        val notification = if (state.hasActiveOverlayWork) buildNotification(state) else buildStandbyNotification()
         startForegroundWithNotification(notification)
     }
 
     private fun startForegroundWithNotification(notification: Notification): Boolean {
-        val foregroundType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val hasMicPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+        val baseType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         } else {
             0
+        }
+        val preferredType = if (hasMicPermission) {
+            baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        } else {
+            baseType
         }
         return try {
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
                 notification,
-                foregroundType,
+                preferredType,
             )
             foregroundStarted = true
             true
+        } catch (_: SecurityException) {
+            // Some OEMs/Android 14+ background policies reject adding FOREGROUND_SERVICE_TYPE_MICROPHONE
+            // from background start states; fall back to specialUse-only FGS before degrading.
+            if (preferredType != baseType) {
+                try {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        baseType,
+                    )
+                    foregroundStarted = true
+                    return true
+                } catch (_: Throwable) {
+                    // Fall through to best-effort notification.
+                }
+            }
+            foregroundStarted = false
+            notifyNotification(notification)
+            false
         } catch (_: Throwable) {
             // Android 12-15 may reject FGS starts from restricted background states or ROM policies.
             // Never crash: degrade to best-effort notification while keeping in-process execution alive.
@@ -235,6 +374,7 @@ class AgentForegroundService : LifecycleService() {
 
     private fun startObservingRuntimeState() {
         stateObserverJob?.cancel()
+        notificationUpdateGate.reset()
         stateObserverJob = lifecycleScope.launch {
             var observedActive = coordinator.runtimeState.value.hasActiveOverlayWork
             if (observedActive) {
@@ -243,7 +383,10 @@ class AgentForegroundService : LifecycleService() {
             coordinator.runtimeState.collect { state ->
                 if (state.hasActiveOverlayWork) {
                     observedActive = true
-                    updateNotification(state)
+                    val snapshot = state.toNotificationSnapshot()
+                    if (notificationUpdateGate.shouldNotify(snapshot, SystemClock.elapsedRealtime())) {
+                        updateNotification(state)
+                    }
                     val desired = OverlayModeReducer.resolveForRuntime(
                         current = overlayManager.overlayMode.value,
                         isRunning = true,
@@ -431,13 +574,25 @@ class AgentForegroundService : LifecycleService() {
         const val ACTION_PHONE_MCP_STARTED = "com.mobileagent.app.action.PHONE_MCP_STARTED"
         const val ACTION_PHONE_MCP_STOPPED = "com.mobileagent.app.action.PHONE_MCP_STOPPED"
         const val ACTION_DISCONNECT_PHONE_MCP = "com.mobileagent.app.action.DISCONNECT_PHONE_MCP"
+        const val ACTION_REFRESH_FGS_TYPE = "com.mobileagent.app.action.REFRESH_FGS_TYPE"
         const val CHANNEL_ID = "mobile_agent_execution"
         const val NOTIFICATION_ID = 2001
+
+        @Volatile
+        private var isServiceAlive: Boolean = false
 
         private const val REQUEST_CONTENT = 2001
         private const val REQUEST_TOGGLE_PAUSE = 2002
         private const val REQUEST_EMERGENCY_STOP = 2003
         private const val REQUEST_DISABLE_BALL = 2004
+
+        fun refreshForegroundServiceTypeIfRunning(context: Context) {
+            if (!isServiceAlive) return
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, AgentForegroundService::class.java)
+                .setAction(ACTION_REFRESH_FGS_TYPE)
+            runCatching { appContext.startService(intent) }
+        }
 
         fun start(context: Context): Boolean {
             val appContext = context.applicationContext
@@ -467,6 +622,9 @@ class AgentForegroundService : LifecycleService() {
         fun disableFloatingBall(context: Context) {
             val appContext = context.applicationContext
             updateFloatingBallPreference(appContext, false)
+            if (!isServiceAlive) {
+                return
+            }
             val intent = Intent(appContext, AgentForegroundService::class.java)
                 .setAction(ACTION_DISABLE_FLOATING_BALL)
             if (!startForegroundServiceSafely(appContext, intent)) {
@@ -499,6 +657,9 @@ class AgentForegroundService : LifecycleService() {
             }.getOrDefault(false)
             if (!floatingBallEnabled && !keepForMcp) {
                 stop(appContext)
+                return
+            }
+            if (!isServiceAlive) {
                 return
             }
             val intent = Intent(appContext, AgentForegroundService::class.java)

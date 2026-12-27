@@ -95,7 +95,7 @@ object UiAutomatorXmlParser {
                 bounds = parseBounds(element.attrOrNull("bounds")),
                 isClickable = element.boolAttr("clickable"),
                 isLongClickable = element.boolAttr("long-clickable"),
-                isEditable = className?.contains("EditText") == true,
+                isEditable = isEditableClassName(className),
                 isCheckable = element.boolAttr("checkable"),
                 isChecked = element.boolAttr("checked"),
                 isScrollable = element.boolAttr("scrollable"),
@@ -103,7 +103,7 @@ object UiAutomatorXmlParser {
                 isFocused = element.boolAttr("focused"),
                 isPassword = element.boolAttr("password"),
                 isEnabled = element.boolAttr("enabled", defaultValue = true),
-                isVisibleToUser = true,
+                isVisibleToUser = element.boolAttr("visible-to-user", defaultValue = true),
                 windowId = windowId,
             ),
         )
@@ -159,5 +159,12 @@ object UiAutomatorXmlParser {
             "false", "0" -> false
             else -> defaultValue
         }
+    }
+
+    private fun isEditableClassName(className: String?): Boolean {
+        if (className.isNullOrBlank()) return false
+        return className.contains("EditText") ||
+            className.contains("AutoCompleteTextView") ||
+            className.contains("SearchAutoComplete")
     }
 }

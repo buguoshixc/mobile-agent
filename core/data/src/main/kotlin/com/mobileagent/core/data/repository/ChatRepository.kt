@@ -50,8 +50,7 @@ class ChatRepository(
     }
 
     suspend fun addMessage(message: ChatMessage) {
-        messageDao.upsert(message.toEntity())
-        sessionDao.touch(message.sessionId, message.timestamp)
+        messageDao.upsertMessageAndTouchSession(message.toEntity())
     }
 
     fun observeRun(runId: String): Flow<ExecutionRun?> =

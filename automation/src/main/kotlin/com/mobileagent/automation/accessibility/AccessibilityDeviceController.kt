@@ -11,6 +11,8 @@ import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Bundle
 import android.view.Display
 import android.view.WindowManager
@@ -30,16 +32,21 @@ import com.mobileagent.core.model.InstalledAppInfo
 import com.mobileagent.core.model.RawUiNode
 import com.mobileagent.core.model.SomCoordinateMapper
 import com.mobileagent.core.model.UiBounds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.resume
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
@@ -56,17 +63,37 @@ class AccessibilityDeviceController(
 ) : DeviceController {
     override val backendType: ControllerBackend = ControllerBackend.ACCESSIBILITY
     private val lastScreenshotAttemptMs = AtomicLong(0L)
+    private val screenshotMutex = Mutex()
 
     override suspend fun isAvailable(): Boolean = AccessibilityServiceHolder.getService() != null
 
     override suspend fun getDisplaySize(): Pair<Int, Int> {
+        val wm = try {
+            context.getSystemService(WindowManager::class.java)
+        } catch (t: Throwable) {
+            null
+        }
         val bounds = try {
-            context.getSystemService(WindowManager::class.java)?.currentWindowMetrics?.bounds
+            wm?.currentWindowMetrics?.bounds
+        } catch (t: Throwable) {
+            null
+        } ?: try {
+            wm?.maximumWindowMetrics?.bounds
         } catch (t: Throwable) {
             null
         }
         if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
             return bounds.width() to bounds.height()
+        }
+        val displayMode = try {
+            context.getSystemService(DisplayManager::class.java)
+                ?.getDisplay(Display.DEFAULT_DISPLAY)
+                ?.mode
+        } catch (t: Throwable) {
+            null
+        }
+        if (displayMode != null && displayMode.physicalWidth > 0 && displayMode.physicalHeight > 0) {
+            return displayMode.physicalWidth to displayMode.physicalHeight
         }
         val metrics = Resources.getSystem().displayMetrics
         return metrics.widthPixels to metrics.heightPixels
@@ -84,8 +111,13 @@ class AccessibilityDeviceController(
             null
         }
         val rootPackage = try {
-            service.rootInActiveWindow?.packageName?.toString()
-                ?.takeIf { it.isNotBlank() && (includeOwnApp || it != ownPackage) }
+            val activeRoot = service.rootInActiveWindow
+            try {
+                activeRoot?.packageName?.toString()
+                    ?.takeIf { it.isNotBlank() && (includeOwnApp || it != ownPackage) }
+            } finally {
+                activeRoot.recycleCompat()
+            }
         } catch (t: Throwable) {
             null
         }
@@ -100,6 +132,7 @@ class AccessibilityDeviceController(
             )
         }
         val cached = AccessibilityServiceHolder.lastForegroundApp.value ?: return null
+        if (!includeOwnApp && cached.packageName == ownPackage) return null
         return if (cached.appName.isNullOrBlank()) {
             cached.copy(appName = resolveAppLabel(cached.packageName))
         } else {
@@ -166,13 +199,17 @@ class AccessibilityDeviceController(
         )
         for (window in ordered) {
             val root = runCatching { window.root }.getOrNull() ?: continue
-            val pkg = root.packageName?.toString()?.takeIf { it.isNotBlank() } ?: continue
-            if (!includeOwnApp && pkg == ownPackage) continue
-            if (!shouldIncludeWindow(window, root, ownPackage)) continue
-            return ForegroundAppInfo(
-                packageName = pkg,
-                appName = resolveAppLabel(pkg),
-            )
+            try {
+                val pkg = root.packageName?.toString()?.takeIf { it.isNotBlank() } ?: continue
+                if (!includeOwnApp && pkg == ownPackage) continue
+                if (!shouldIncludeWindow(window, root, ownPackage)) continue
+                return ForegroundAppInfo(
+                    packageName = pkg,
+                    appName = resolveAppLabel(pkg),
+                )
+            } finally {
+                root.recycleCompat()
+            }
         }
         return null
     }
@@ -184,12 +221,16 @@ class AccessibilityDeviceController(
         val service = AccessibilityServiceHolder.getService() ?: return emptyList()
         val ownPackage = context.packageName
         val excludedPackage = if (includeOwnApp) null else ownPackage
-        return try {
-            val roots = if (displayId > Display.DEFAULT_DISPLAY) {
+        val roots = try {
+            if (displayId > Display.DEFAULT_DISPLAY) {
                 collectWindowRootsForDisplay(service, displayId, ownPackage, includeOwnApp)
             } else {
                 collectWindowRoots(service, ownPackage, includeOwnApp)
             }
+        } catch (t: Throwable) {
+            return emptyList()
+        }
+        return try {
             val result = ArrayList<RawUiNode>()
             for ((windowId, root) in roots) {
                 if (result.size >= MAX_TREE_NODES) break
@@ -206,49 +247,49 @@ class AccessibilityDeviceController(
             result
         } catch (t: Throwable) {
             emptyList()
+        } finally {
+            for ((_, root) in roots) {
+                root.recycleCompat()
+            }
         }
     }
 
-    override suspend fun takeScreenshot(): ScreenshotResult = overlayAvoidance.withHiddenForAction {
-        val service = AccessibilityServiceHolder.getService()
-            ?: return@withHiddenForAction ScreenshotResult.Error("无障碍服务未连接")
-        takeScreenshotInternal(service)
+    override suspend fun takeScreenshot(): ScreenshotResult = screenshotMutex.withLock {
+        overlayAvoidance.withHiddenForAction {
+            val service = AccessibilityServiceHolder.getService()
+                ?: return@withHiddenForAction ScreenshotResult.Error("无障碍服务未连接")
+            takeScreenshotInternal(service)
+        }
     }
 
-    override suspend fun click(x: Int, y: Int): ActionResult = performGesture {
+    override suspend fun click(x: Int, y: Int): ActionResult = performGesture(CLICK_DURATION_MS) {
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
         GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0L, CLICK_DURATION_MS))
             .build()
     }
 
-    override suspend fun longPress(x: Int, y: Int, durationMs: Long): ActionResult = performGesture {
-        val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-        GestureDescription.Builder()
-            .addStroke(
-                GestureDescription.StrokeDescription(
-                    path,
-                    0L,
-                    durationMs.coerceIn(1L, MAX_GESTURE_DURATION_MS),
-                ),
-            )
-            .build()
+    override suspend fun longPress(x: Int, y: Int, durationMs: Long): ActionResult {
+        val duration = durationMs.coerceIn(1L, MAX_GESTURE_DURATION_MS)
+        return performGesture(duration) {
+            val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
+            GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, duration))
+                .build()
+        }
     }
 
-    override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): ActionResult = performGesture {
-        val path = Path().apply {
-            moveTo(x1.toFloat(), y1.toFloat())
-            lineTo(x2.toFloat(), y2.toFloat())
+    override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): ActionResult {
+        val duration = durationMs.coerceIn(1L, MAX_GESTURE_DURATION_MS)
+        return performGesture(duration) {
+            val path = Path().apply {
+                moveTo(x1.toFloat(), y1.toFloat())
+                lineTo(x2.toFloat(), y2.toFloat())
+            }
+            GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(path, 0L, duration))
+                .build()
         }
-        GestureDescription.Builder()
-            .addStroke(
-                GestureDescription.StrokeDescription(
-                    path,
-                    0L,
-                    durationMs.coerceIn(1L, MAX_GESTURE_DURATION_MS),
-                ),
-            )
-            .build()
     }
 
     override suspend fun inputText(text: String, targetNodeKey: String?, submit: Boolean): ActionResult {
@@ -260,62 +301,73 @@ class AccessibilityDeviceController(
             null
         } ?: return ActionResult.Failure("未找到可输入文本的目标节点")
 
-        val wasFocused = runCatching { target.isFocused }.getOrDefault(false)
-        val wasEditable = runCatching { target.isEditable }.getOrDefault(false)
-        focusNode(target)
         var activeTarget = target
-        if (!wasEditable) {
-            // Non-editable search containers (e.g. OEM Settings/browser fake search bars) often
-            // launch or expand a real EditText asynchronously after being clicked.
-            activeTarget = awaitEditableInputNode(service, target) ?: target
-        } else if (!wasFocused) {
-            delay(FOCUS_SETTLE_DELAY_MS)
-            runCatching { activeTarget.refresh() }
-            if (!runCatching { activeTarget.isFocused }.getOrDefault(false)) {
-                val newlyFocused = runCatching {
-                    service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                }.getOrNull()
-                if (newlyFocused != null && runCatching { newlyFocused.isEditable }.getOrDefault(false)) {
-                    activeTarget = newlyFocused
+        try {
+            val wasFocused = runCatching { target.isFocused }.getOrDefault(false)
+            val wasEditable = runCatching { target.isEditable }.getOrDefault(false)
+            focusNode(target)
+            if (!wasEditable) {
+                // Non-editable search containers (e.g. OEM Settings/browser fake search bars) often
+                // launch or expand a real EditText asynchronously after being clicked.
+                activeTarget = awaitEditableInputNode(service, target) ?: target
+            } else if (!wasFocused) {
+                delay(FOCUS_SETTLE_DELAY_MS)
+                runCatching { activeTarget.refresh() }
+                if (!runCatching { activeTarget.isFocused }.getOrDefault(false)) {
+                    val newlyFocused = runCatching {
+                        service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    }.getOrNull()
+                    if (newlyFocused != null) {
+                        if (runCatching { newlyFocused.isEditable }.getOrDefault(false)) {
+                            activeTarget = newlyFocused
+                        } else {
+                            newlyFocused.recycleCompat()
+                        }
+                    }
                 }
             }
-        }
 
-        val setTextArgs = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        }
-        val setTextOk = try {
-            activeTarget.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArgs)
-        } catch (t: Throwable) {
-            false
-        }
-        val inputOk = if (setTextOk) {
-            true
-        } else {
-            pasteFromClipboard(service, activeTarget, text)
-        }
-        if (!inputOk) {
-            return ActionResult.Failure("设置文本失败：ACTION_SET_TEXT 与剪贴板粘贴均未生效")
-        }
-
-        if (submit) {
-            // Best effort: the node may be refreshed by the app after the text change.
-            try {
-                activeTarget.refresh()
-            } catch (_: Throwable) {
-                // Ignore stale-node refresh failures and still try to submit.
+            val setTextArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
-            val imeEnterOk = try {
-                activeTarget.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
-            } catch (_: Throwable) {
+            val setTextOk = try {
+                activeTarget.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, setTextArgs)
+            } catch (t: Throwable) {
                 false
             }
-            if (!imeEnterOk) {
-                // Fallback for Chinese IMEs / custom search screens that ignore ACTION_IME_ENTER:
-                // look for an explicit search/submit button in the same window.
-                delay(SUBMIT_FALLBACK_DELAY_MS)
-                tryClickSubmitButtonFallback(service, activeTarget)
+            val inputOk = if (setTextOk) {
+                true
+            } else {
+                pasteFromClipboard(service, activeTarget, text)
             }
+            if (!inputOk) {
+                return ActionResult.Failure("设置文本失败：ACTION_SET_TEXT 与剪贴板粘贴均未生效")
+            }
+
+            if (submit) {
+                // Best effort: the node may be refreshed by the app after the text change.
+                try {
+                    activeTarget.refresh()
+                } catch (_: Throwable) {
+                    // Ignore stale-node refresh failures and still try to submit.
+                }
+                val imeEnterOk = try {
+                    activeTarget.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                } catch (_: Throwable) {
+                    false
+                }
+                if (!imeEnterOk) {
+                    // Fallback for Chinese IMEs / custom search screens that ignore ACTION_IME_ENTER:
+                    // look for an explicit search/submit button in the same window.
+                    delay(SUBMIT_FALLBACK_DELAY_MS)
+                    tryClickSubmitButtonFallback(service, activeTarget)
+                }
+            }
+        } finally {
+            if (activeTarget !== target) {
+                activeTarget.recycleCompat()
+            }
+            target.recycleCompat()
         }
 
         waitForUiStable()
@@ -353,6 +405,8 @@ class AccessibilityDeviceController(
             awaitPackageForeground(packageName)
             waitForUiStable(minDelayMs = OPEN_APP_SETTLE_DELAY_MS)
             ActionResult.Success
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (t: Throwable) {
             ActionResult.Failure("启动应用失败: ${t.message ?: t.javaClass.simpleName}")
         }
@@ -412,39 +466,46 @@ class AccessibilityDeviceController(
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private suspend fun captureOnce(service: AccessibilityService): ScreenshotCapture =
-        suspendCancellableCoroutine { continuation ->
-            val callback = object : AccessibilityService.TakeScreenshotCallback {
-                override fun onSuccess(screenshot: AndroidScreenshotResult) {
-                    if (continuation.isActive) {
-                        continuation.resume(ScreenshotCapture.Success(screenshot)) { _, _, _ ->
-                            // Coroutine cancelled concurrently with resume: prevent HardwareBuffer FD leak.
+    private suspend fun captureOnce(service: AccessibilityService): ScreenshotCapture {
+        val result = withTimeoutOrNull(SCREENSHOT_CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine<ScreenshotCapture> { continuation ->
+                val callback = object : AccessibilityService.TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: AndroidScreenshotResult) {
+                        if (continuation.isActive) {
+                            continuation.resume(ScreenshotCapture.Success(screenshot)) { _, _, _ ->
+                                // Coroutine cancelled concurrently with resume: prevent HardwareBuffer FD leak.
+                                runCatching { screenshot.hardwareBuffer.close() }
+                            }
+                        } else {
                             runCatching { screenshot.hardwareBuffer.close() }
                         }
-                    } else {
-                        runCatching { screenshot.hardwareBuffer.close() }
                     }
-                }
 
-                override fun onFailure(errorCode: Int) {
-                    if (continuation.isActive) {
-                        continuation.resume(ScreenshotCapture.Failure(errorCode))
+                    override fun onFailure(errorCode: Int) {
+                        if (continuation.isActive) {
+                            continuation.resume(ScreenshotCapture.Failure(errorCode))
+                        }
                     }
                 }
-            }
-            try {
-                service.takeScreenshot(Display.DEFAULT_DISPLAY, context.mainExecutor, callback)
-            } catch (t: Throwable) {
-                if (continuation.isActive) {
-                    continuation.resume(
-                        ScreenshotCapture.Failure(
-                            errorCode = ERROR_CODE_LOCAL_FAILURE,
-                            errorReason = t.message ?: t.javaClass.simpleName,
-                        ),
-                    )
+                try {
+                    service.takeScreenshot(Display.DEFAULT_DISPLAY, context.mainExecutor, callback)
+                } catch (t: Throwable) {
+                    if (continuation.isActive) {
+                        continuation.resume(
+                            ScreenshotCapture.Failure(
+                                errorCode = ERROR_CODE_LOCAL_FAILURE,
+                                errorReason = t.message ?: t.javaClass.simpleName,
+                            ),
+                        )
+                    }
                 }
             }
         }
+        return result ?: ScreenshotCapture.Failure(
+            errorCode = ERROR_CODE_LOCAL_FAILURE,
+            errorReason = "takeScreenshot callback timed out after ${SCREENSHOT_CALLBACK_TIMEOUT_MS}ms",
+        )
+    }
 
     private fun encodeScreenshot(result: AndroidScreenshotResult): ScreenshotResult {
         val hardwareBuffer = result.hardwareBuffer
@@ -513,7 +574,10 @@ class AccessibilityDeviceController(
 
     // region Gestures
 
-    private suspend fun performGesture(buildGesture: () -> GestureDescription): ActionResult {
+    private suspend fun performGesture(
+        gestureDurationMs: Long,
+        buildGesture: () -> GestureDescription,
+    ): ActionResult {
         val service = AccessibilityServiceHolder.getService()
             ?: return ActionResult.Failure("无障碍服务未连接")
         val gesture = try {
@@ -521,8 +585,9 @@ class AccessibilityDeviceController(
         } catch (t: Throwable) {
             return ActionResult.Failure("无效的手势参数: ${t.message ?: t.javaClass.simpleName}")
         }
+        val callbackTimeoutMs = GESTURE_CALLBACK_BASE_TIMEOUT_MS + gestureDurationMs.coerceAtLeast(0L)
         val dispatchResult = overlayAvoidance.withHiddenForAction {
-            dispatchGestureAndAwait(service, gesture)
+            dispatchGestureAndAwait(service, gesture, callbackTimeoutMs)
         }
         if (dispatchResult !is ActionResult.Success) return dispatchResult
         waitForUiStable()
@@ -532,33 +597,39 @@ class AccessibilityDeviceController(
     private suspend fun dispatchGestureAndAwait(
         service: AccessibilityService,
         gesture: GestureDescription,
-    ): ActionResult = suspendCancellableCoroutine { continuation ->
-        val callback = object : AccessibilityService.GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                if (continuation.isActive) {
-                    continuation.resume(ActionResult.Success)
-                }
-            }
+        timeoutMs: Long,
+    ): ActionResult {
+        val result = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<ActionResult> { continuation ->
+                val callback = object : AccessibilityService.GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        if (continuation.isActive) {
+                            continuation.resume(ActionResult.Success)
+                        }
+                    }
 
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                if (continuation.isActive) {
-                    continuation.resume(ActionResult.Failure("手势执行被系统取消"))
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        if (continuation.isActive) {
+                            continuation.resume(ActionResult.Failure("手势执行被系统取消"))
+                        }
+                    }
+                }
+                val accepted = try {
+                    service.dispatchGesture(gesture, callback, null)
+                } catch (t: Throwable) {
+                    if (continuation.isActive) {
+                        continuation.resume(
+                            ActionResult.Failure("手势分发异常: ${t.message ?: t.javaClass.simpleName}"),
+                        )
+                    }
+                    return@suspendCancellableCoroutine
+                }
+                if (!accepted && continuation.isActive) {
+                    continuation.resume(ActionResult.Failure("系统拒绝分发手势"))
                 }
             }
         }
-        val accepted = try {
-            service.dispatchGesture(gesture, callback, null)
-        } catch (t: Throwable) {
-            if (continuation.isActive) {
-                continuation.resume(
-                    ActionResult.Failure("手势分发异常: ${t.message ?: t.javaClass.simpleName}"),
-                )
-            }
-            return@suspendCancellableCoroutine
-        }
-        if (!accepted && continuation.isActive) {
-            continuation.resume(ActionResult.Failure("系统拒绝分发手势"))
-        }
+        return result ?: ActionResult.Failure("手势回调超时（${timeoutMs}ms）")
     }
 
     // endregion
@@ -567,37 +638,34 @@ class AccessibilityDeviceController(
 
     private fun resolveInputTarget(service: AccessibilityService, targetNodeKey: String?): AccessibilityNodeInfo? {
         val direct = targetNodeKey?.let { findNodeByKey(service, it, context.packageName) }
-        val focused = try {
+        val base = direct ?: try {
             service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         } catch (t: Throwable) {
             null
-        }
-        val base = direct ?: focused ?: return null
+        } ?: return null
         if (base.isEditable) return base
-        return findEditableDescendant(base) ?: base
+        val descendant = findEditableDescendant(base)
+        if (descendant != null && descendant !== base) {
+            base.recycleCompat()
+            return descendant
+        }
+        return base
     }
 
     /**
      * Resolves a node key of the form `w<windowId>:0.1.2` produced by [dumpUiNodes].
-     * Returns null when the key is malformed, stale or points into a different window.
+     * Searches windows across all displays (Display 0 + VirtualDisplays) and returns null when
+     * the key is malformed, stale, or points into an excluded window.
      */
     private fun findNodeByKey(
         service: AccessibilityService,
         nodeKey: String,
         ownPackage: String,
+        includeOwnApp: Boolean = false,
     ): AccessibilityNodeInfo? {
-        val separator = nodeKey.indexOf(':')
-        if (!nodeKey.startsWith("w") || separator <= 1) return null
-        val windowId = nodeKey.substring(1, separator).toIntOrNull() ?: return null
-        val segments = nodeKey.substring(separator + 1).split('.')
-        if (segments.isEmpty() || segments.any { it.toIntOrNull() == null }) return null
-
-        val windows = try {
-            service.windows
-        } catch (t: Throwable) {
-            null
-        }.orEmpty()
-        val matchingWindow = windows.firstOrNull { it.id == windowId }
+        val (windowId, childIndices) = parseNodeKey(nodeKey) ?: return null
+        val allWindows = collectAllDisplayWindows(service)
+        val matchingWindow = allWindows.firstOrNull { it.id == windowId }
         val root = when {
             matchingWindow != null -> try {
                 matchingWindow.root
@@ -605,7 +673,7 @@ class AccessibilityDeviceController(
                 null
             }
 
-            windows.isEmpty() -> try {
+            allWindows.isEmpty() -> try {
                 service.rootInActiveWindow
             } catch (t: Throwable) {
                 null
@@ -613,46 +681,83 @@ class AccessibilityDeviceController(
 
             else -> null
         } ?: return null
-        if (root.packageName?.toString() == ownPackage) return null
+        if (!includeOwnApp && root.packageName?.toString() == ownPackage) {
+            root.recycleCompat()
+            return null
+        }
 
         var current: AccessibilityNodeInfo = root
-        // The first path segment is the window root ("0"); the rest are child indices.
-        val childIndices = if (segments.first().toIntOrNull() == 0) segments.drop(1) else segments
-        for (segment in childIndices) {
-            val index = segment.toIntOrNull() ?: return null
-            if (index < 0) return null
+        for (index in childIndices) {
             val child = try {
                 current.getChild(index)
             } catch (t: Throwable) {
                 null
-            } ?: return null
+            }
+            if (child == null) {
+                current.recycleCompat()
+                return null
+            }
+            current.recycleCompat()
             current = child
         }
         return current
     }
 
+    private fun collectAllDisplayWindows(service: AccessibilityService): List<AccessibilityWindowInfo> {
+        val collected = ArrayList<AccessibilityWindowInfo>()
+        val byDisplay = runCatching { service.windowsOnAllDisplays }.getOrNull()
+        if (byDisplay != null && byDisplay.size() > 0) {
+            for (i in 0 until byDisplay.size()) {
+                val list = byDisplay.valueAt(i) ?: continue
+                collected.addAll(list)
+            }
+        }
+        if (collected.isEmpty()) {
+            val defaultWindows = runCatching { service.windows }.getOrNull().orEmpty()
+            collected.addAll(defaultWindows)
+        }
+        return collected
+    }
+
     private fun findEditableDescendant(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
         queue.add(root to 0)
-        while (queue.isNotEmpty()) {
-            val (node, depth) = queue.removeFirst()
-            if (node.isEditable) return node
-            if (depth >= MAX_EDITABLE_SEARCH_DEPTH) continue
-            val childCount = try {
-                node.childCount
-            } catch (t: Throwable) {
-                0
+        var found: AccessibilityNodeInfo? = null
+        try {
+            while (queue.isNotEmpty()) {
+                val (node, depth) = queue.removeFirst()
+                if (node.isEditable) {
+                    found = node
+                    return node
+                }
+                if (depth < MAX_EDITABLE_SEARCH_DEPTH) {
+                    val childCount = try {
+                        node.childCount
+                    } catch (t: Throwable) {
+                        0
+                    }
+                    for (i in 0 until childCount) {
+                        val child = try {
+                            node.getChild(i)
+                        } catch (t: Throwable) {
+                            null
+                        } ?: continue
+                        queue.add(child to depth + 1)
+                    }
+                }
+                if (node !== root) {
+                    node.recycleCompat()
+                }
             }
-            for (i in 0 until childCount) {
-                val child = try {
-                    node.getChild(i)
-                } catch (t: Throwable) {
-                    null
-                } ?: continue
-                queue.add(child to depth + 1)
+            return null
+        } finally {
+            while (queue.isNotEmpty()) {
+                val (remaining, _) = queue.removeFirst()
+                if (remaining !== root && remaining !== found) {
+                    remaining.recycleCompat()
+                }
             }
         }
-        return null
     }
 
     private fun focusNode(node: AccessibilityNodeInfo): Boolean {
@@ -711,11 +816,15 @@ class AccessibilityDeviceController(
                     service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                 }.getOrNull()
                 if (focused != null) {
-                    selectAllIfPopulated(focused)
-                    pasted = try {
-                        focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-                    } catch (t: Throwable) {
-                        false
+                    try {
+                        selectAllIfPopulated(focused)
+                        pasted = try {
+                            focused.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                        } catch (t: Throwable) {
+                            false
+                        }
+                    } finally {
+                        focused.recycleCompat()
                     }
                 }
             }
@@ -741,7 +850,13 @@ class AccessibilityDeviceController(
     private suspend fun awaitPackageForeground(packageName: String) {
         val deadline = System.currentTimeMillis() + OPEN_APP_FOREGROUND_TIMEOUT_MS
         while (System.currentTimeMillis() < deadline) {
-            val currentPkg = runCatching { getForegroundApp(includeOwnApp = false)?.packageName }.getOrNull()
+            val currentPkg = try {
+                getForegroundApp(includeOwnApp = false)?.packageName
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
             if (currentPkg == packageName) return
             delay(OPEN_APP_POLL_INTERVAL_MS)
         }
@@ -755,12 +870,22 @@ class AccessibilityDeviceController(
         while (System.currentTimeMillis() < deadline) {
             delay(EDITABLE_EXPAND_POLL_MS)
             val focused = runCatching { service.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
-            if (focused != null && runCatching { focused.isEditable }.getOrDefault(false)) {
-                return focused
+            if (focused != null) {
+                if (runCatching { focused.isEditable }.getOrDefault(false)) {
+                    return focused
+                }
+                focused.recycleCompat()
             }
             val activeRoot = runCatching { service.rootInActiveWindow }.getOrNull()
-            if (activeRoot != null && activeRoot.packageName?.toString() != context.packageName) {
-                val editable = findEditableDescendant(activeRoot)
+            if (activeRoot != null) {
+                val editable = if (activeRoot.packageName?.toString() != context.packageName) {
+                    findEditableDescendant(activeRoot)
+                } else {
+                    null
+                }
+                if (editable !== activeRoot) {
+                    activeRoot.recycleCompat()
+                }
                 if (editable != null) {
                     focusNode(editable)
                     return editable
@@ -792,38 +917,50 @@ class AccessibilityDeviceController(
         inputNode: AccessibilityNodeInfo,
     ): Boolean {
         val root = runCatching { service.rootInActiveWindow }.getOrNull() ?: return false
-        if (root.packageName?.toString() == context.packageName) return false
+        if (root.packageName?.toString() == context.packageName) {
+            root.recycleCompat()
+            return false
+        }
         val inputRect = Rect().also { runCatching { inputNode.getBoundsInScreen(it) } }
+        val inputBounds = UiBounds(inputRect.left, inputRect.top, inputRect.right, inputRect.bottom)
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
         queue.add(root to 0)
         var visited = 0
-        while (queue.isNotEmpty() && visited < SUBMIT_BUTTON_SCAN_BUDGET) {
-            val (node, depth) = queue.removeFirst()
-            visited++
-            if (node.isClickable && !node.isEditable && node.isVisibleToUser) {
-                val label = listOfNotNull(
-                    node.text?.toString()?.trim(),
-                    node.contentDescription?.toString()?.trim(),
-                ).firstOrNull { it.isNotEmpty() }.orEmpty().lowercase(Locale.ROOT)
-                if (label in SUBMIT_BUTTON_LABELS) {
-                    val btnRect = Rect().also { runCatching { node.getBoundsInScreen(it) } }
-                    // Avoid clicking unrelated buttons far below when input bar is at top; prefer
-                    // same-screen submit controls that don't overlap the input field itself.
-                    if (btnRect != inputRect) {
-                        val clicked = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
-                            .getOrDefault(false)
-                        if (clicked) return true
+        try {
+            while (queue.isNotEmpty() && visited < SUBMIT_BUTTON_SCAN_BUDGET) {
+                val (node, depth) = queue.removeFirst()
+                visited++
+                try {
+                    if (node.isClickable && !node.isEditable && node.isVisibleToUser) {
+                        val label = listOfNotNull(
+                            node.text?.toString()?.trim(),
+                            node.contentDescription?.toString()?.trim(),
+                        ).firstOrNull { it.isNotEmpty() }.orEmpty()
+                        val btnRect = Rect().also { runCatching { node.getBoundsInScreen(it) } }
+                        val btnBounds = UiBounds(btnRect.left, btnRect.top, btnRect.right, btnRect.bottom)
+                        if (isSubmitButtonCandidate(inputBounds, btnBounds, label)) {
+                            val clicked = runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }
+                                .getOrDefault(false)
+                            if (clicked) return true
+                        }
                     }
+                    if (depth < MAX_SUBMIT_SCAN_DEPTH) {
+                        val childCount = runCatching { node.childCount }.getOrDefault(0)
+                        for (i in 0 until childCount) {
+                            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                            queue.add(child to depth + 1)
+                        }
+                    }
+                } finally {
+                    node.recycleCompat()
                 }
             }
-            if (depth >= MAX_SUBMIT_SCAN_DEPTH) continue
-            val childCount = runCatching { node.childCount }.getOrDefault(0)
-            for (i in 0 until childCount) {
-                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-                queue.add(child to depth + 1)
+            return false
+        } finally {
+            while (queue.isNotEmpty()) {
+                queue.removeFirst().first.recycleCompat()
             }
         }
-        return false
     }
 
     // endregion
@@ -848,9 +985,15 @@ class AccessibilityDeviceController(
             val root = runCatching { window.root }.getOrNull() ?: continue
             val rootPackage = root.packageName?.toString()
             if (rootPackage == ownPackage) {
-                if (!includeOwnApp || window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                if (!includeOwnApp || window.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    root.recycleCompat()
+                    continue
+                }
             }
-            if (!shouldIncludeWindow(window, root, ownPackage)) continue
+            if (!shouldIncludeWindow(window, root, ownPackage)) {
+                root.recycleCompat()
+                continue
+            }
             roots.add(window.id to root)
         }
         return roots
@@ -882,9 +1025,15 @@ class AccessibilityDeviceController(
                 } ?: continue
                 val rootPackage = root.packageName?.toString()
                 if (rootPackage == ownPackage) {
-                    if (!includeOwnApp || window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                    if (!includeOwnApp || window.type != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        root.recycleCompat()
+                        continue
+                    }
                 }
-                if (!shouldIncludeWindow(window, root, ownPackage)) continue
+                if (!shouldIncludeWindow(window, root, ownPackage)) {
+                    root.recycleCompat()
+                    continue
+                }
                 roots.add(window.id to root)
             }
         }
@@ -894,13 +1043,17 @@ class AccessibilityDeviceController(
             } catch (t: Throwable) {
                 null
             }
-            if (activeRoot != null && (includeOwnApp || activeRoot.packageName?.toString() != ownPackage)) {
-                val windowId = try {
-                    activeRoot.windowId
-                } catch (t: Throwable) {
-                    0
+            if (activeRoot != null) {
+                if (includeOwnApp || activeRoot.packageName?.toString() != ownPackage) {
+                    val windowId = try {
+                        activeRoot.windowId
+                    } catch (t: Throwable) {
+                        0
+                    }
+                    roots.add(windowId to activeRoot)
+                } else {
+                    activeRoot.recycleCompat()
                 }
-                roots.add(windowId to activeRoot)
             }
         }
         return roots
@@ -949,7 +1102,12 @@ class AccessibilityDeviceController(
                 } catch (t: Throwable) {
                     null
                 } ?: continue
-                if (visit(child, depth + 1)) return true
+                val found = try {
+                    visit(child, depth + 1)
+                } finally {
+                    child.recycleCompat()
+                }
+                if (found) return true
             }
             return false
         }
@@ -985,15 +1143,19 @@ class AccessibilityDeviceController(
             } catch (t: Throwable) {
                 null
             } ?: continue
-            collectNodes(
-                node = child,
-                windowId = windowId,
-                parentKey = nodeKey,
-                path = "$path.$i",
-                depth = depth + 1,
-                excludedPackage = excludedPackage,
-                output = output,
-            )
+            try {
+                collectNodes(
+                    node = child,
+                    windowId = windowId,
+                    parentKey = nodeKey,
+                    path = "$path.$i",
+                    depth = depth + 1,
+                    excludedPackage = excludedPackage,
+                    output = output,
+                )
+            } finally {
+                child.recycleCompat()
+            }
         }
     }
 
@@ -1045,32 +1207,43 @@ class AccessibilityDeviceController(
             } catch (t: Throwable) {
                 null
             } ?: return@mapNotNull null
-            val pkg = root.packageName?.toString()?.takeIf { it.isNotBlank() }
-                ?: return@mapNotNull null
-            val isApp = window.type == AccessibilityWindowInfo.TYPE_APPLICATION
-            val isExcludedType = when (window.type) {
-                AccessibilityWindowInfo.TYPE_INPUT_METHOD,
-                AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
-                AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER,
-                AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY,
-                -> true
-                else -> false
+            try {
+                val pkg = root.packageName?.toString()?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                val isApp = window.type == AccessibilityWindowInfo.TYPE_APPLICATION
+                val isExcludedType = when (window.type) {
+                    AccessibilityWindowInfo.TYPE_INPUT_METHOD,
+                    AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY,
+                    AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER,
+                    AccessibilityWindowInfo.TYPE_MAGNIFICATION_OVERLAY,
+                    -> true
+                    else -> false
+                }
+                if (isExcludedType) return@mapNotNull null
+                val isInteractive = if (isApp) {
+                    true
+                } else {
+                    (window.isActive || window.isFocused) && hasInteractiveNode(root, ownPackage)
+                }
+                AccessibilityWindowCandidate(
+                    packageName = pkg,
+                    isApplicationWindow = isApp,
+                    isActive = window.isActive,
+                    isFocused = window.isFocused,
+                    isInteractive = isInteractive,
+                )
+            } finally {
+                root.recycleCompat()
             }
-            if (isExcludedType) return@mapNotNull null
-            val isInteractive = if (isApp) {
-                true
-            } else {
-                (window.isActive || window.isFocused) && hasInteractiveNode(root, ownPackage)
-            }
-            AccessibilityWindowCandidate(
-                packageName = pkg,
-                isApplicationWindow = isApp,
-                isActive = window.isActive,
-                isFocused = window.isFocused,
-                isInteractive = isInteractive,
-            )
         }
         return WindowSelectionPolicy.selectForegroundPackage(candidates, ownPackage)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun AccessibilityNodeInfo?.recycleCompat() {
+        if (this != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            runCatching { recycle() }
+        }
     }
 
     private fun resolveAppLabel(pkg: String): String {
@@ -1100,6 +1273,8 @@ class AccessibilityDeviceController(
 
         private const val CLICK_DURATION_MS = 60L
         private const val MAX_GESTURE_DURATION_MS = 60_000L
+        private const val SCREENSHOT_CALLBACK_TIMEOUT_MS = 10_000L
+        private const val GESTURE_CALLBACK_BASE_TIMEOUT_MS = 5_000L
         private const val OPEN_APP_SETTLE_DELAY_MS = 400L
         private const val OPEN_APP_FOREGROUND_TIMEOUT_MS = 1_500L
         private const val OPEN_APP_POLL_INTERVAL_MS = 100L
@@ -1109,7 +1284,9 @@ class AccessibilityDeviceController(
         private const val SUBMIT_FALLBACK_DELAY_MS = 80L
         private const val MAX_SUBMIT_SCAN_DEPTH = 12
         private const val SUBMIT_BUTTON_SCAN_BUDGET = 120
-        private val SUBMIT_BUTTON_LABELS = setOf("搜索", "search", "前往", "go", "发送", "send", "确认", "done")
+        private const val MIN_SUBMIT_PROXIMITY_PX = 240
+        // Exclude high-risk generic confirmation labels like "确认" from blind fallback clicks.
+        private val SUBMIT_BUTTON_LABELS = setOf("搜索", "search", "前往", "go", "发送", "send", "done")
         private const val CLIPBOARD_SETTLE_DELAY_MS = 60L
         private const val CLIPBOARD_RESTORE_DELAY_MS = 150L
         private const val SCREENSHOT_JPEG_QUALITY = 85
@@ -1121,5 +1298,38 @@ class AccessibilityDeviceController(
         private const val ERROR_CODE_INTERVAL_TOO_SHORT = 3
         private const val ERROR_CODE_SECURE_WINDOW = 6
         private const val ERROR_CODE_LOCAL_FAILURE = -1
+
+        internal fun parseNodeKey(nodeKey: String): Pair<Int, List<Int>>? {
+            val separator = nodeKey.indexOf(':')
+            if (!nodeKey.startsWith("w") || separator <= 1) return null
+            val windowId = nodeKey.substring(1, separator).toIntOrNull() ?: return null
+            val rawSegments = nodeKey.substring(separator + 1).split('.')
+            if (rawSegments.isEmpty()) return null
+            val parsed = ArrayList<Int>(rawSegments.size)
+            for (seg in rawSegments) {
+                val value = seg.toIntOrNull() ?: return null
+                if (value < 0) return null
+                parsed.add(value)
+            }
+            val childIndices = if (parsed.first() == 0) parsed.drop(1) else parsed
+            return windowId to childIndices
+        }
+
+        internal fun isSubmitButtonCandidate(
+            inputBounds: UiBounds,
+            buttonBounds: UiBounds,
+            rawLabel: String,
+        ): Boolean {
+            val label = rawLabel.trim().lowercase(Locale.ROOT)
+            if (label !in SUBMIT_BUTTON_LABELS) return false
+            if (buttonBounds.width <= 0 || buttonBounds.height <= 0) return false
+            if (buttonBounds == inputBounds) return false
+            if (inputBounds.width > 0 && inputBounds.height > 0) {
+                val verticalDistance = abs(buttonBounds.centerY - inputBounds.centerY)
+                val maxVerticalDistance = max(inputBounds.height * 3, MIN_SUBMIT_PROXIMITY_PX)
+                if (verticalDistance > maxVerticalDistance) return false
+            }
+            return true
+        }
     }
 }

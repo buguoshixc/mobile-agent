@@ -116,16 +116,26 @@ class MemoryViewModel(
     fun toggleSkillEnabled(skill: SkillDefinition, enabled: Boolean) {
         if (skill.enabled == enabled) return
         viewModelScope.launch {
-            runCatching { skillRepository.upsert(skill.copy(enabled = enabled)) }
-                .onFailure { _statusMessage.value = "切换技能状态失败：${it.message}" }
+            try {
+                skillRepository.upsert(skill.copy(enabled = enabled))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _statusMessage.value = "切换技能状态失败：${e.message ?: e.javaClass.simpleName}"
+            }
         }
     }
 
     fun deleteSkill(skill: SkillDefinition) {
         viewModelScope.launch {
-            runCatching { skillRepository.delete(skill.id) }
-                .onSuccess { _statusMessage.value = "已删除技能「${skill.name}」" }
-                .onFailure { _statusMessage.value = "删除技能失败：${it.message}" }
+            try {
+                skillRepository.delete(skill.id)
+                _statusMessage.value = "已删除技能「${skill.name}」"
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                _statusMessage.value = "删除技能失败：${e.message ?: e.javaClass.simpleName}"
+            }
         }
     }
 

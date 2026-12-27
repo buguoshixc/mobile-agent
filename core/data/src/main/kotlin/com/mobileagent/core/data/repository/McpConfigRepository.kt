@@ -82,29 +82,16 @@ class McpConfigRepository(
     }
 
     /**
-     * 刷新工具列表时保留用户对单个工具设置的启停开关与风险覆盖标记。
+     * 刷新工具列表时在单个数据库事务内保留用户对单个工具设置的启停开关与风险覆盖标记。
      */
     suspend fun replaceServerToolsPreservingOverrides(
         serverId: String,
         freshTools: List<McpToolConfig>,
     ) {
-        val existingByName = toolDao.getByServer(serverId).associateBy { it.toolName }
-        val merged = freshTools.map { fresh ->
-            val old = existingByName[fresh.toolName]
-            if (old != null) {
-                fresh.copy(
-                    enabled = old.enabled,
-                    riskOverride = runCatching { ToolRiskOverride.valueOf(old.riskOverride) }
-                        .getOrDefault(ToolRiskOverride.AUTO),
-                )
-            } else {
-                fresh
-            }
-        }
-        toolDao.deleteByServer(serverId)
-        if (merged.isNotEmpty()) {
-            toolDao.upsertAll(merged.map { it.toEntity() })
-        }
+        toolDao.replaceServerToolsPreservingOverrides(
+            serverId = serverId,
+            freshTools = freshTools.map { it.toEntity() },
+        )
     }
 
     suspend fun setToolEnabled(serverId: String, toolName: String, enabled: Boolean) {

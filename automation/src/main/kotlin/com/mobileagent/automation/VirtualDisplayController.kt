@@ -32,6 +32,10 @@ interface VirtualDisplayCapableController : DeviceController {
 
     suspend fun setTargetDisplayId(displayId: Int)
 
+    fun resetTargetDisplayIdImmediate() = Unit
+
+    fun requestReleaseVirtualDisplayAsync() = Unit
+
     suspend fun bringAppToMainDisplay(packageName: String): ActionResult
 
     suspend fun captureDisplayPreviewJpeg(displayId: Int): ByteArray?

@@ -1,3 +1,5 @@
+import org.gradle.api.GradleException
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import java.io.File
 import java.util.Properties
 
@@ -5,7 +7,6 @@ plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
-    alias(libs.plugins.kotlin.serialization)
 }
 
 val localProps = Properties().apply {
@@ -24,10 +25,29 @@ val releaseStorePassword = resolveSigningProperty("RELEASE_STORE_PASSWORD", "rel
 val releaseKeyAlias = resolveSigningProperty("RELEASE_KEY_ALIAS", "release.keyAlias")
 val releaseKeyPassword = resolveSigningProperty("RELEASE_KEY_PASSWORD", "release.keyPassword")
 
+val signingProps = mapOf(
+    "RELEASE_STORE_FILE / release.storeFile" to releaseStoreFilePath,
+    "RELEASE_STORE_PASSWORD / release.storePassword" to releaseStorePassword,
+    "RELEASE_KEY_ALIAS / release.keyAlias" to releaseKeyAlias,
+    "RELEASE_KEY_PASSWORD / release.keyPassword" to releaseKeyPassword,
+)
+val configuredSigningProps = signingProps.filterValues { !it.isNullOrBlank() }
+val missingSigningProps = signingProps.filterValues { it.isNullOrBlank() }.keys
+
+if (configuredSigningProps.isNotEmpty() && missingSigningProps.isNotEmpty()) {
+    throw GradleException(
+        "Incomplete release signing configuration. Missing: ${missingSigningProps.joinToString(", ")}"
+    )
+}
+
 val releaseStoreFile: File? = releaseStoreFilePath?.let { path ->
     val candidate = File(path)
-    if (candidate.isAbsolute) candidate else rootProject.file(path)
-}?.takeIf { it.isFile }
+    val resolved = if (candidate.isAbsolute) candidate else rootProject.file(path)
+    if (!resolved.isFile) {
+        throw GradleException("Configured release keystore file does not exist: ${resolved.absolutePath}")
+    }
+    resolved
+}
 
 val hasReleaseSigning = releaseStoreFile != null &&
     !releaseStorePassword.isNullOrBlank() &&
@@ -75,12 +95,9 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions {
-        jvmTarget = "17"
-    }
     buildFeatures {
         compose = true
-        buildConfig = true
+        buildConfig = false
     }
     packaging {
         resources {
@@ -91,7 +108,14 @@ android {
     }
 }
 
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_17)
+    }
+}
+
 dependencies {
+    implementation(platform(libs.kotlin.bom))
     implementation(project(":core:model"))
     implementation(project(":core:llm"))
     implementation(project(":core:mcp"))
@@ -121,6 +145,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.ktor.client.core)
     implementation(libs.ktor.client.okhttp)
+    runtimeOnly(libs.slf4j.nop)
 
     implementation(libs.koin.core)
     implementation(libs.koin.android)

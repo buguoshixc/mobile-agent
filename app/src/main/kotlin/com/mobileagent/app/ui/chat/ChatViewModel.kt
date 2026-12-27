@@ -1,5 +1,6 @@
 package com.mobileagent.app.ui.chat
 
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.mobileagent.app.runtime.AgentExecutionCoordinator
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -52,6 +54,7 @@ data class ChatRunUiState(
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChatViewModel(
+    private val savedStateHandle: SavedStateHandle,
     private val chatRepository: ChatRepository,
     private val modelProfileRepository: ModelProfileRepository,
     private val coordinator: AgentExecutionCoordinator,
@@ -96,7 +99,7 @@ class ChatViewModel(
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    private val _activeSessionId = MutableStateFlow<String?>(null)
+    private val _activeSessionId = MutableStateFlow<String?>(savedStateHandle[KEY_ACTIVE_SESSION_ID])
     val activeSessionId: StateFlow<String?> = _activeSessionId.asStateFlow()
 
     val messages: StateFlow<List<ChatMessage>> = _activeSessionId
@@ -105,33 +108,41 @@ class ChatViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    val runUiState: StateFlow<ChatRunUiState> = coordinator.runtimeState
-        .map { runtime ->
-            ChatRunUiState(
-                isRunning = runtime.isRunning,
-                agentState = runtime.agentState,
-                statusMessage = runtime.statusMessage,
-                streamingText = runtime.streamingText,
-                liveSteps = runtime.liveSteps,
-                activeRunId = runtime.activeRunId,
-                errorBanner = runtime.errorBanner,
-                mcpWarnings = runtime.mcpWarnings,
-                isPaused = runtime.isPaused,
-                displaySession = runtime.displaySession,
-                phoneMcpStatus = runtime.phoneMcpStatus,
-                activeMacroName = runtime.activeMacroName,
-            )
-        }
+    val runUiState: StateFlow<ChatRunUiState> = combine(
+        coordinator.runtimeState,
+        coordinator.streamingText,
+    ) { runtime, streamingText ->
+        ChatRunUiState(
+            isRunning = runtime.isRunning,
+            agentState = runtime.agentState,
+            statusMessage = runtime.statusMessage,
+            streamingText = streamingText,
+            liveSteps = runtime.liveSteps,
+            activeRunId = runtime.activeRunId,
+            errorBanner = runtime.errorBanner,
+            mcpWarnings = runtime.mcpWarnings,
+            isPaused = runtime.isPaused,
+            displaySession = runtime.displaySession,
+            phoneMcpStatus = runtime.phoneMcpStatus,
+            activeMacroName = runtime.activeMacroName,
+        )
+    }
+        .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ChatRunUiState())
+
+    private fun updateActiveSessionId(sessionId: String?) {
+        _activeSessionId.value = sessionId
+        savedStateHandle[KEY_ACTIVE_SESSION_ID] = sessionId
+    }
 
     init {
         viewModelScope.launch {
             sessions.collect { list ->
                 val current = _activeSessionId.value
                 if (current == null && list.isNotEmpty()) {
-                    _activeSessionId.value = list.first().id
+                    updateActiveSessionId(list.first().id)
                 } else if (current != null && list.none { it.id == current }) {
-                    _activeSessionId.value = list.firstOrNull()?.id
+                    updateActiveSessionId(list.firstOrNull()?.id)
                 }
             }
         }
@@ -140,7 +151,7 @@ class ChatViewModel(
                 if (runtime.isRunning) {
                     val sid = runtime.activeSessionId
                     if (sid != null && _activeSessionId.value != sid) {
-                        _activeSessionId.value = sid
+                        updateActiveSessionId(sid)
                     }
                 }
             }
@@ -149,7 +160,7 @@ class ChatViewModel(
 
     fun selectSession(sessionId: String) {
         if (coordinator.runtimeState.value.isRunning) return
-        _activeSessionId.value = sessionId
+        updateActiveSessionId(sessionId)
         coordinator.clearLiveStepsForSessionSwitch()
         coordinator.dismissError()
     }
@@ -158,7 +169,7 @@ class ChatViewModel(
         if (coordinator.runtimeState.value.isRunning) return
         viewModelScope.launch {
             val created = chatRepository.createSession()
-            _activeSessionId.value = created.id
+            updateActiveSessionId(created.id)
             coordinator.clearLiveStepsForSessionSwitch()
             coordinator.dismissError()
         }
@@ -183,27 +194,27 @@ class ChatViewModel(
         coordinator.dismissError()
     }
 
-    fun sendMessage(rawText: String) {
+    fun sendMessage(rawText: String): Boolean {
         val text = rawText.trim()
-        if (text.isEmpty() || coordinator.runtimeState.value.isRunning) return
-        coordinator.startRun(
+        if (text.isEmpty() || coordinator.runtimeState.value.isRunning) return false
+        return coordinator.startRun(
             sessionId = _activeSessionId.value,
             rawText = text,
             activeMcpServerIds = selectedMcpServerIds.value,
             onSessionResolved = { resolvedSessionId ->
-                _activeSessionId.value = resolvedSessionId
+                updateActiveSessionId(resolvedSessionId)
             },
         )
     }
 
-    fun runMacroSkill(skill: SkillDefinition) {
-        if (coordinator.runtimeState.value.isRunning) return
-        coordinator.startSkillMacro(
+    fun runMacroSkill(skill: SkillDefinition): Boolean {
+        if (coordinator.runtimeState.value.isRunning) return false
+        return coordinator.startSkillMacro(
             skill = skill,
             sessionId = _activeSessionId.value,
             activeMcpServerIds = selectedMcpServerIds.value,
             onSessionResolved = { resolvedSessionId ->
-                _activeSessionId.value = resolvedSessionId
+                updateActiveSessionId(resolvedSessionId)
             },
         )
     }
@@ -284,6 +295,10 @@ class ChatViewModel(
 
     fun bringTargetAppToMainScreen() {
         coordinator.bringTargetAppToMainScreen()
+    }
+
+    private companion object {
+        const val KEY_ACTIVE_SESSION_ID = "active_session_id"
     }
 }
 

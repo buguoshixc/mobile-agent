@@ -2,6 +2,7 @@ package com.mobileagent.core.data.local
 
 import androidx.room.Dao
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
@@ -36,6 +37,15 @@ interface MessageDao {
 
     @Upsert
     suspend fun upsert(entity: MessageEntity)
+
+    @Query("UPDATE sessions SET updatedAt = :updatedAt WHERE id = :sessionId")
+    suspend fun touchSession(sessionId: String, updatedAt: Long)
+
+    @Transaction
+    suspend fun upsertMessageAndTouchSession(entity: MessageEntity) {
+        upsert(entity)
+        touchSession(entity.sessionId, entity.timestamp)
+    }
 
     @Query("DELETE FROM messages WHERE sessionId = :sessionId")
     suspend fun deleteBySession(sessionId: String)
@@ -114,6 +124,29 @@ interface McpToolDao {
 
     @Query("DELETE FROM mcp_tools WHERE serverId = :serverId")
     suspend fun deleteByServer(serverId: String)
+
+    @Transaction
+    suspend fun replaceServerToolsPreservingOverrides(
+        serverId: String,
+        freshTools: List<McpToolEntity>,
+    ) {
+        val existingByName = getByServer(serverId).associateBy { it.toolName }
+        val merged = freshTools.map { fresh ->
+            val old = existingByName[fresh.toolName]
+            if (old != null) {
+                fresh.copy(
+                    enabled = old.enabled,
+                    riskOverride = old.riskOverride,
+                )
+            } else {
+                fresh
+            }
+        }
+        deleteByServer(serverId)
+        if (merged.isNotEmpty()) {
+            upsertAll(merged)
+        }
+    }
 }
 
 @Dao
@@ -144,6 +177,63 @@ interface ModelProfileDao {
 
     @Query("DELETE FROM model_profiles WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Transaction
+    suspend fun saveProfileAtomic(
+        entity: ModelProfileEntity,
+        now: Long,
+    ) {
+        val existing = getAll()
+        val shouldBeDefaultPlanner = entity.isDefaultPlanner || existing.isEmpty()
+        val shouldBeDefaultVision = entity.isDefaultVision && entity.supportsVision
+        if (shouldBeDefaultPlanner) {
+            clearDefaultPlanner()
+        }
+        if (shouldBeDefaultVision) {
+            clearDefaultVision()
+        }
+        upsert(
+            entity.copy(
+                isDefaultPlanner = shouldBeDefaultPlanner,
+                isDefaultVision = shouldBeDefaultVision,
+                updatedAt = now,
+            ),
+        )
+    }
+
+    @Transaction
+    suspend fun setDefaultPlannerAtomic(id: String, updatedAt: Long): Boolean {
+        val target = getById(id) ?: return false
+        clearDefaultPlanner()
+        markDefaultPlanner(target.id, updatedAt)
+        return true
+    }
+
+    @Transaction
+    suspend fun setDefaultVisionAtomic(id: String?, updatedAt: Long): Boolean {
+        if (id == null) {
+            clearDefaultVision()
+            return true
+        }
+        val target = getById(id) ?: return false
+        if (!target.supportsVision) return false
+        clearDefaultVision()
+        markDefaultVision(target.id, updatedAt)
+        return true
+    }
+
+    @Transaction
+    suspend fun deleteProfileAndReassignDefault(id: String, updatedAt: Long): ModelProfileEntity? {
+        val target = getById(id)
+        deleteById(id)
+        if (target?.isDefaultPlanner == true) {
+            val remaining = getAll().firstOrNull()
+            if (remaining != null) {
+                markDefaultPlanner(remaining.id, updatedAt)
+            }
+        }
+        return target
+    }
 }
 
 @Dao

@@ -23,6 +23,7 @@ object HumanTakeoverDetector {
         "device.click_point",
         "device.long_press",
         "device.input_text",
+        "device.swipe",
     )
 
     private val passwordKeywords = listOf(

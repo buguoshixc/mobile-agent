@@ -30,6 +30,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -144,6 +145,11 @@ class PhoneMcpServerManager(
     suspend fun restoreDisplayModeAfterLocalRun(localRunStartedVirtualDisplay: Boolean) {
         lifecycleMutex.withLock {
             withContext(Dispatchers.IO) {
+                if (localRunActiveProvider()) {
+                    // A newer local agent run is already active and owns the display lifecycle;
+                    // never release or reconfigure its VirtualDisplay from a superseded run's cleanup.
+                    return@withContext
+                }
                 if (!_status.value.isRunning) {
                     if (localRunStartedVirtualDisplay) {
                         runCatching { deviceRouter.releaseVirtualDisplay() }
@@ -169,16 +175,20 @@ class PhoneMcpServerManager(
         mdnsEnabled: Boolean? = null,
         useVirtualDisplay: Boolean? = null,
         serviceName: String? = null,
-    ) {
-        val updated = repository.updateConfig { old ->
-            old.copy(
-                port = port ?: old.port,
-                mdnsEnabled = mdnsEnabled ?: old.mdnsEnabled,
-                useVirtualDisplay = useVirtualDisplay ?: old.useVirtualDisplay,
-                serviceName = serviceName ?: old.serviceName,
-            )
-        }
-        if (_status.value.isRunning) {
+    ): Result<Unit> = lifecycleMutex.withLock {
+        withContext(Dispatchers.IO) {
+            val updated = repository.updateConfig { old ->
+                old.copy(
+                    port = port ?: old.port,
+                    mdnsEnabled = mdnsEnabled ?: old.mdnsEnabled,
+                    useVirtualDisplay = useVirtualDisplay ?: old.useVirtualDisplay,
+                    serviceName = serviceName ?: old.serviceName,
+                )
+            }
+            if (!_status.value.isRunning) {
+                _status.update { it.copy(port = updated.port, lanIp = resolveLanIpv4Address()) }
+                return@withContext Result.success(Unit)
+            }
             if (localRunActiveProvider()) {
                 _status.update {
                     it.copy(
@@ -186,81 +196,135 @@ class PhoneMcpServerManager(
                         lastCallSummary = "配置已保存，待当前本地任务结束后生效",
                     )
                 }
-            } else {
-                // Restart cleanly to apply port / mDNS / virtual display changes.
-                stopServer(updatePreference = false)
-                startServer(updated)
+                return@withContext Result.success(Unit)
             }
-        } else {
-            _status.update { it.copy(port = updated.port, lanIp = resolveLanIpv4Address()) }
+            // Restart atomically inside lifecycleMutex without tearing down the foreground service
+            // mid-restart; only notify stop if restarting fails.
+            try {
+                startServerInternalLocked(updated)
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    stopInternalLocked()
+                    _status.update {
+                        it.copy(
+                            isRunning = false,
+                            mdnsRegistered = false,
+                            mdnsServiceName = null,
+                            activeToolCall = null,
+                        )
+                    }
+                    AgentForegroundService.onPhoneMcpServerStopped(appContext)
+                }
+                throw ce
+            } catch (err: Exception) {
+                withContext(NonCancellable) {
+                    stopInternalLocked()
+                    val msg = err.message ?: err.javaClass.simpleName
+                    _status.update {
+                        it.copy(
+                            isRunning = false,
+                            mdnsRegistered = false,
+                            mdnsServiceName = null,
+                            activeToolCall = null,
+                            lastError = msg,
+                        )
+                    }
+                    AgentForegroundService.onPhoneMcpServerStopped(appContext)
+                }
+                Result.failure(err)
+            }
         }
     }
 
     suspend fun startServer(explicitConfig: PhoneMcpServerConfig? = null): Result<PhoneMcpServerStatus> =
         lifecycleMutex.withLock {
             withContext(Dispatchers.IO) {
-                runCatching {
-                    stopInternalLocked()
+                try {
                     val cfg = explicitConfig ?: repository.config.value
-                    ensureTokenLoaded()
-
-                    val lanIp = resolveLanIpv4Address()
-                        ?: error("未检测到局域网 Wi-Fi/以太网 IPv4 地址，请先连接局域网后再开启手机 MCP Server")
-
-                    if (cfg.useVirtualDisplay && !localRunActiveProvider()) {
-                        val vdState = deviceRouter.prepareDisplayForRun(ExecutionDisplayMode.VIRTUAL_DISPLAY)
-                        ownsVirtualDisplay = vdState.isVirtualDisplayActive
-                    } else {
-                        ownsVirtualDisplay = false
+                    val running = startServerInternalLocked(cfg)
+                    Result.success(running)
+                } catch (ce: CancellationException) {
+                    withContext(NonCancellable) {
+                        stopInternalLocked()
+                        _status.update {
+                            it.copy(
+                                isRunning = false,
+                                mdnsRegistered = false,
+                                mdnsServiceName = null,
+                                activeToolCall = null,
+                            )
+                        }
                     }
-
-                    val rpcHandler = PhoneMcpJsonRpcHandler(
-                        toolHandler = createToolHandler(),
-                    )
-                    val ktorServer = KtorPhoneMcpServer(
-                        rpcHandler = rpcHandler,
-                        tokenProvider = { cachedBearerToken },
-                        host = lanIp,
-                        port = cfg.port,
-                    )
-                    val boundPort = ktorServer.start()
-                    server = ktorServer
-
-                    repository.updateConfig { it.copy(enabled = true, port = boundPort) }
-                    val endpoint = "http://$lanIp:$boundPort${KtorPhoneMcpServer.MCP_PATH}"
-                    val runningStatus = PhoneMcpServerStatus(
-                        isRunning = true,
-                        bindHost = lanIp,
-                        lanIp = lanIp,
-                        port = boundPort,
-                        endpointUrl = endpoint,
-                        mdnsRegistered = false,
-                        mdnsServiceName = null,
-                        activeToolCall = null,
-                        lastCallSummary = "等待局域网 MCP 客户端连接...",
-                        totalCalls = callCounter.get(),
-                        lastError = null,
-                    )
-                    _status.value = runningStatus
-
-                    if (cfg.mdnsEnabled) {
-                        registerMdnsService(cfg.serviceName, boundPort)
+                    throw ce
+                } catch (err: Exception) {
+                    withContext(NonCancellable) {
+                        stopInternalLocked()
+                        val msg = err.message ?: err.javaClass.simpleName
+                        _status.update {
+                            it.copy(
+                                isRunning = false,
+                                mdnsRegistered = false,
+                                mdnsServiceName = null,
+                                activeToolCall = null,
+                                lastError = msg,
+                            )
+                        }
                     }
-                    AgentForegroundService.onPhoneMcpServerStarted(appContext)
-                    _status.value
-                }.onFailure { err ->
-                    stopInternalLocked()
-                    val msg = err.message ?: err.javaClass.simpleName
-                    _status.update {
-                        it.copy(
-                            isRunning = false,
-                            activeToolCall = null,
-                            lastError = msg,
-                        )
-                    }
+                    Result.failure(err)
                 }
             }
         }
+
+    private suspend fun startServerInternalLocked(cfg: PhoneMcpServerConfig): PhoneMcpServerStatus {
+        stopInternalLocked()
+        ensureTokenLoaded()
+
+        val lanIp = resolveLanIpv4Address()
+            ?: error("未检测到局域网 Wi-Fi/以太网 IPv4 地址，请先连接局域网后再开启手机 MCP Server")
+
+        if (cfg.useVirtualDisplay && !localRunActiveProvider()) {
+            val vdState = deviceRouter.prepareDisplayForRun(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+            ownsVirtualDisplay = vdState.isVirtualDisplayActive
+        } else {
+            ownsVirtualDisplay = false
+        }
+
+        val rpcHandler = PhoneMcpJsonRpcHandler(
+            toolHandler = createToolHandler(),
+        )
+        val ktorServer = KtorPhoneMcpServer(
+            rpcHandler = rpcHandler,
+            tokenProvider = { cachedBearerToken },
+            host = lanIp,
+            port = cfg.port,
+        )
+        val boundPort = ktorServer.start()
+        server = ktorServer
+
+        repository.updateConfig { it.copy(enabled = true, port = boundPort) }
+        val endpoint = "http://$lanIp:$boundPort${KtorPhoneMcpServer.MCP_PATH}"
+        val runningStatus = PhoneMcpServerStatus(
+            isRunning = true,
+            bindHost = lanIp,
+            lanIp = lanIp,
+            port = boundPort,
+            endpointUrl = endpoint,
+            mdnsRegistered = false,
+            mdnsServiceName = null,
+            activeToolCall = null,
+            lastCallSummary = "等待局域网 MCP 客户端连接...",
+            totalCalls = callCounter.get(),
+            lastError = null,
+        )
+        _status.value = runningStatus
+
+        if (cfg.mdnsEnabled) {
+            registerMdnsService(cfg.serviceName, boundPort)
+        }
+        AgentForegroundService.onPhoneMcpServerStarted(appContext)
+        return _status.value
+    }
 
     suspend fun stopServer(updatePreference: Boolean = true) {
         lifecycleMutex.withLock {

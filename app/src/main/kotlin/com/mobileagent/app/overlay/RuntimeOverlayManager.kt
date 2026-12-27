@@ -1,7 +1,9 @@
 package com.mobileagent.app.overlay
 
+import android.content.ComponentCallbacks
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.PixelFormat
 import android.provider.Settings
 import android.view.Choreographer
@@ -30,6 +32,7 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import com.mobileagent.app.MainActivity
 import com.mobileagent.app.R
 import com.mobileagent.app.runtime.AgentRuntimeState
+import com.mobileagent.app.service.AgentForegroundService
 import com.mobileagent.app.voice.VoiceInputCoordinator
 import com.mobileagent.app.voice.VoicePermissionBridge
 import com.mobileagent.automation.OverlayAvoidanceController
@@ -69,12 +72,13 @@ data class OverlayUiSnapshot(
     val macroSkills: List<SkillDefinition> = emptyList(),
     val directVoiceActive: Boolean = false,
     val permissionNotice: String? = null,
+    val showPermissionSettingsAction: Boolean = false,
     val ballEdge: SnapEdge = SnapEdge.RIGHT,
 )
 
 private data class OverlayCallbacks(
-    val onSubmitCommand: (String, Set<String>?) -> Unit,
-    val onRunMacroSkill: (SkillDefinition, Set<String>?) -> Unit,
+    val onSubmitCommand: (String, Set<String>?) -> Boolean,
+    val onRunMacroSkill: (SkillDefinition, Set<String>?) -> Boolean,
     val onTogglePause: () -> Unit,
     val onEmergencyStop: () -> Unit,
     val onApprove: () -> Unit,
@@ -84,6 +88,7 @@ private data class OverlayCallbacks(
     val onBringToMainScreen: () -> Unit,
     val onRefreshVirtualPreview: () -> Unit,
     val onDisconnectPhoneMcp: () -> Unit,
+    val onDismissError: () -> Unit,
 )
 
 /**
@@ -113,6 +118,7 @@ class RuntimeOverlayManager(
     private var overlayView: OverlayRootView? = null
     private var composeView: ComposeView? = null
     private var layoutChangeListener: View.OnLayoutChangeListener? = null
+    private var configCallbacks: ComponentCallbacks? = null
     private var layoutParams: WindowManager.LayoutParams? = null
     private var viewTreeOwner: OverlayViewTreeOwner? = null
     private var callbacks: OverlayCallbacks? = null
@@ -137,6 +143,8 @@ class RuntimeOverlayManager(
 
     private val _permissionNotice = MutableStateFlow<String?>(null)
     val permissionNotice: StateFlow<String?> = _permissionNotice.asStateFlow()
+
+    private val _showPermissionSettingsAction = MutableStateFlow(false)
 
     val enabledMcpServers: StateFlow<List<McpServerConfig>> = mcpConfigRepository.observeServers()
         .map { servers -> servers.filter { it.enabled } }
@@ -169,14 +177,17 @@ class RuntimeOverlayManager(
         },
         combine(recentCommands, macroSkills) { recent, macros -> recent to macros },
         _directVoiceActive,
-        _permissionNotice,
+        combine(_permissionNotice, _showPermissionSettingsAction) { notice, showSettings ->
+            notice to showSettings
+        },
         _ballAnchor,
-    ) { snapshot, (recent, macros), direct, notice, anchor ->
+    ) { snapshot, (recent, macros), direct, (notice, showSettings), anchor ->
         snapshot.copy(
             recentCommands = recent,
             macroSkills = macros,
             directVoiceActive = direct,
             permissionNotice = notice,
+            showPermissionSettingsAction = showSettings,
             ballEdge = anchor.edge,
         )
     }.stateIn(mainScope, SharingStarted.Eagerly, OverlayUiSnapshot(overlayMode = _overlayMode.value))
@@ -193,12 +204,24 @@ class RuntimeOverlayManager(
     init {
         mainScope.launch {
             VoicePermissionBridge.results.collect { granted ->
-                if (granted && _overlayMode.value == OverlayMode.QUICK_INPUT) {
-                    val current = _voiceState.value
-                    if (current is VoiceState.Error && current.requiresPermission) {
-                        _voiceState.value = VoiceState.Idle
+                if (granted) {
+                    _showPermissionSettingsAction.value = false
+                    AgentForegroundService.refreshForegroundServiceTypeIfRunning(appContext)
+                    if (_overlayMode.value == OverlayMode.QUICK_INPUT) {
+                        val current = _voiceState.value
+                        if (current is VoiceState.Error && current.requiresPermission) {
+                            _voiceState.value = VoiceState.Idle
+                        }
+                        _permissionNotice.value = "麦克风权限已授予，按住麦克风按钮即可开始语音输入"
                     }
-                    _permissionNotice.value = "麦克风权限已授予，按住麦克风按钮即可开始语音输入"
+                } else {
+                    _showPermissionSettingsAction.value = true
+                    if (_overlayMode.value == OverlayMode.QUICK_INPUT) {
+                        _voiceState.value = VoiceState.Error(
+                            "未授予麦克风权限。若已被系统永久拒绝，请点击「应用设置」手动开启。",
+                            requiresPermission = true,
+                        )
+                    }
                 }
             }
         }
@@ -206,8 +229,9 @@ class RuntimeOverlayManager(
 
     fun show(
         stateFlow: StateFlow<AgentRuntimeState>,
-        onSubmitCommand: (String, Set<String>?) -> Unit,
-        onRunMacroSkill: (SkillDefinition, Set<String>?) -> Unit = { _, _ -> },
+        previewBytesFlow: StateFlow<ByteArray?> = MutableStateFlow(null),
+        onSubmitCommand: (String, Set<String>?) -> Boolean,
+        onRunMacroSkill: (SkillDefinition, Set<String>?) -> Boolean = { _, _ -> false },
         onTogglePause: () -> Unit,
         onEmergencyStop: () -> Unit,
         onApprove: () -> Unit,
@@ -217,6 +241,7 @@ class RuntimeOverlayManager(
         onBringToMainScreen: () -> Unit = {},
         onRefreshVirtualPreview: () -> Unit = {},
         onDisconnectPhoneMcp: () -> Unit = {},
+        onDismissError: () -> Unit = {},
         mode: OverlayMode,
     ) {
         mainScope.launch {
@@ -232,6 +257,7 @@ class RuntimeOverlayManager(
                 onBringToMainScreen = onBringToMainScreen,
                 onRefreshVirtualPreview = onRefreshVirtualPreview,
                 onDisconnectPhoneMcp = onDisconnectPhoneMcp,
+                onDismissError = onDismissError,
             )
             if (!Settings.canDrawOverlays(appContext)) {
                 updateOverlayModeInternal(OverlayMode.HIDDEN)
@@ -242,7 +268,7 @@ class RuntimeOverlayManager(
                 return@launch
             }
             if (overlayView == null) {
-                attachOverlayInternal(stateFlow, mode)
+                attachOverlayInternal(stateFlow, previewBytesFlow, mode)
             } else {
                 updateOverlayModeInternal(mode)
             }
@@ -264,7 +290,11 @@ class RuntimeOverlayManager(
     override suspend fun <T> withHiddenForAction(block: suspend () -> T): T =
         avoidanceGate.withHidden(block)
 
-    private fun attachOverlayInternal(stateFlow: StateFlow<AgentRuntimeState>, mode: OverlayMode) {
+    private fun attachOverlayInternal(
+        stateFlow: StateFlow<AgentRuntimeState>,
+        previewBytesFlow: StateFlow<ByteArray?>,
+        mode: OverlayMode,
+    ) {
         if (!Settings.canDrawOverlays(appContext)) return
         val wm = appContext.getSystemService(WindowManager::class.java) ?: return
 
@@ -279,6 +309,7 @@ class RuntimeOverlayManager(
                 RuntimeOverlayContent(
                     uiSnapshot = uiSnapshot,
                     stateFlow = stateFlow,
+                    previewBytesFlow = previewBytesFlow,
                     onBallTap = { handleBallTap() },
                     onBallLongPressStart = { handleBallLongPressStart() },
                     onBallLongPressEnd = { handleBallLongPressEnd() },
@@ -290,8 +321,10 @@ class RuntimeOverlayManager(
                     onStartVoiceInput = { startVoiceInput(VoiceSource.QUICK_INPUT) },
                     onStopVoiceInput = { stopVoiceInput() },
                     onCancelVoiceInput = { cancelVoiceInput() },
-                    onRequestVoicePermission = { voiceInputEngine.requestPermission() },
+                    onRequestVoicePermission = { requestVoicePermissionFromOverlay() },
+                    onOpenVoicePermissionSettings = { openVoicePermissionSettingsFromOverlay() },
                     onDismissVoiceError = { dismissVoiceError() },
+                    onDismissRuntimeError = { callbacks?.onDismissError?.invoke() },
                     onToggleMcpServer = { serverId -> toggleMcpServerSelection(serverId) },
                     onSelectAllMcpServers = {
                         overlayPreferencesRepository.setSelectedMcpServerIds(null)
@@ -375,21 +408,38 @@ class RuntimeOverlayManager(
         }
         layoutChangeListener = listener
         view.addOnLayoutChangeListener(listener)
+
+        val callbacksListener = object : ComponentCallbacks {
+            override fun onConfigurationChanged(newConfig: Configuration) {
+                mainScope.launch {
+                    reclampForDisplayBoundsChange()
+                }
+            }
+
+            override fun onLowMemory() = Unit
+        }
+        configCallbacks = callbacksListener
+        appContext.registerComponentCallbacks(callbacksListener)
     }
 
     private fun detachOverlayInternal() {
         val view = overlayView
         val content = composeView
         val listener = layoutChangeListener
+        val cfgCb = configCallbacks
         val wm = windowManager
         val owner = viewTreeOwner
         overlayView = null
         composeView = null
         layoutChangeListener = null
+        configCallbacks = null
         windowManager = null
         layoutParams = null
         viewTreeOwner = null
         callbacks = null
+        if (cfgCb != null) {
+            runCatching { appContext.unregisterComponentCallbacks(cfgCb) }
+        }
         if (view != null) {
             hideSoftInputFromOverlay(view)
             listener?.let { view.removeOnLayoutChangeListener(it) }
@@ -531,26 +581,87 @@ class RuntimeOverlayManager(
         }
     }
 
-    private fun ensureBallAnchor(): BallAnchor {
+    private fun currentScreenBounds(): Pair<Int, Int> {
+        val wm = windowManager ?: appContext.getSystemService(WindowManager::class.java)
+        val bounds = runCatching { wm?.currentWindowMetrics?.bounds }.getOrNull()
+        if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+            return bounds.width() to bounds.height()
+        }
         val metrics = appContext.resources.displayMetrics
+        return metrics.widthPixels to metrics.heightPixels
+    }
+
+    private fun reclampForDisplayBoundsChange() {
+        val view = overlayView ?: return
+        val params = layoutParams ?: return
+        val wm = windowManager ?: return
+        val (screenWidth, screenHeight) = currentScreenBounds()
+        when (_overlayMode.value) {
+            OverlayMode.FLOATING_BALL -> {
+                val viewWidth = view.width.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
+                val viewHeight = view.height.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
+                val edgeMargin = dpToPx(BALL_EDGE_MARGIN_DP)
+                val topMargin = dpToPx(BALL_TOP_MARGIN_DP)
+                val bottomMargin = dpToPx(BALL_BOTTOM_MARGIN_DP)
+                val anchor = _ballAnchor.value
+                val x = when (anchor.edge) {
+                    SnapEdge.LEFT -> edgeMargin.coerceAtLeast(0)
+                    SnapEdge.RIGHT -> (screenWidth - viewWidth - edgeMargin).coerceAtLeast(0)
+                }
+                val maxY = (screenHeight - viewHeight - bottomMargin).coerceAtLeast(topMargin)
+                val y = anchor.y.coerceIn(topMargin, maxY)
+                val updated = anchor.copy(x = x, y = y)
+                _ballAnchor.value = updated
+                params.x = x
+                params.y = y
+                runCatching { wm.updateViewLayout(view, params) }
+            }
+
+            OverlayMode.RUNNING -> {
+                val viewWidth = view.width.takeIf { it > 0 } ?: dpToPx(RUNNING_MIN_WIDTH_DP)
+                val viewHeight = view.height.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
+                val currentY = runningY ?: params.y
+                val (clampedX, clampedY) = OverlayEdgeSnapper.clampRunningPosition(
+                    x = runningX,
+                    y = currentY,
+                    screenWidth = screenWidth,
+                    screenHeight = screenHeight,
+                    viewWidth = viewWidth,
+                    viewHeight = viewHeight,
+                    topMargin = dpToPx(BALL_TOP_MARGIN_DP),
+                    bottomMargin = dpToPx(BALL_BOTTOM_MARGIN_DP),
+                )
+                runningX = clampedX
+                runningY = clampedY
+                params.x = clampedX
+                params.y = clampedY
+                runCatching { wm.updateViewLayout(view, params) }
+            }
+
+            else -> Unit
+        }
+    }
+
+    private fun ensureBallAnchor(): BallAnchor {
+        val (screenWidth, screenHeight) = currentScreenBounds()
         val edgeMargin = dpToPx(BALL_EDGE_MARGIN_DP)
         val topMargin = dpToPx(BALL_TOP_MARGIN_DP)
         val bottomMargin = dpToPx(BALL_BOTTOM_MARGIN_DP)
         val ballSize = dpToPx(BALL_SIZE_DP)
-        val maxY = (metrics.heightPixels - ballSize - bottomMargin).coerceAtLeast(topMargin)
+        val maxY = (screenHeight - ballSize - bottomMargin).coerceAtLeast(topMargin)
         val base = if (ballAnchorInitialized) {
             _ballAnchor.value
         } else {
             ballAnchorInitialized = true
             BallAnchor(
                 edge = SnapEdge.RIGHT,
-                x = (metrics.widthPixels - ballSize - edgeMargin).coerceAtLeast(0),
-                y = (metrics.heightPixels * 0.55f).roundToInt().coerceIn(topMargin, maxY),
+                x = (screenWidth - ballSize - edgeMargin).coerceAtLeast(0),
+                y = (screenHeight * 0.55f).roundToInt().coerceIn(topMargin, maxY),
             )
         }
         val x = when (base.edge) {
             SnapEdge.LEFT -> edgeMargin.coerceAtLeast(0)
-            SnapEdge.RIGHT -> (metrics.widthPixels - ballSize - edgeMargin).coerceAtLeast(0)
+            SnapEdge.RIGHT -> (screenWidth - ballSize - edgeMargin).coerceAtLeast(0)
         }
         val anchor = BallAnchor(
             edge = base.edge,
@@ -567,16 +678,16 @@ class RuntimeOverlayManager(
         val view = overlayView ?: return
         val params = layoutParams ?: return
         val wm = windowManager ?: return
-        val metrics = appContext.resources.displayMetrics
+        val (screenWidth, screenHeight) = currentScreenBounds()
         val edgeMargin = dpToPx(BALL_EDGE_MARGIN_DP)
         val topMargin = dpToPx(BALL_TOP_MARGIN_DP)
         val bottomMargin = dpToPx(BALL_BOTTOM_MARGIN_DP)
         val anchor = _ballAnchor.value
         val x = when (anchor.edge) {
             SnapEdge.LEFT -> edgeMargin.coerceAtLeast(0)
-            SnapEdge.RIGHT -> (metrics.widthPixels - width - edgeMargin).coerceAtLeast(0)
+            SnapEdge.RIGHT -> (screenWidth - width - edgeMargin).coerceAtLeast(0)
         }
-        val maxY = (metrics.heightPixels - height - bottomMargin).coerceAtLeast(topMargin)
+        val maxY = (screenHeight - height - bottomMargin).coerceAtLeast(topMargin)
         val y = anchor.y.coerceIn(topMargin, maxY)
         if (params.x != x || params.y != y) {
             params.x = x
@@ -605,14 +716,14 @@ class RuntimeOverlayManager(
         val view = overlayView ?: return
         val params = layoutParams ?: return
         val wm = windowManager ?: return
-        val metrics = appContext.resources.displayMetrics
+        val (screenWidth, screenHeight) = currentScreenBounds()
         val viewWidth = view.width.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
         val viewHeight = view.height.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
         val (newX, newY) = OverlayEdgeSnapper.clampPosition(
             x = params.x + dx.roundToInt(),
             y = params.y + dy.roundToInt(),
-            screenWidth = metrics.widthPixels,
-            screenHeight = metrics.heightPixels,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
             viewWidth = viewWidth,
             viewHeight = viewHeight,
             topMargin = dpToPx(BALL_TOP_MARGIN_DP),
@@ -632,14 +743,14 @@ class RuntimeOverlayManager(
         val view = overlayView ?: return
         val params = layoutParams ?: return
         val wm = windowManager ?: return
-        val metrics = appContext.resources.displayMetrics
+        val (screenWidth, screenHeight) = currentScreenBounds()
         val viewWidth = view.width.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
         val viewHeight = view.height.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
         val anchor = OverlayEdgeSnapper.snapToNearestEdge(
             currentX = params.x,
             currentY = params.y,
-            screenWidth = metrics.widthPixels,
-            screenHeight = metrics.heightPixels,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
             viewWidth = viewWidth,
             viewHeight = viewHeight,
             edgeMarginPx = dpToPx(BALL_EDGE_MARGIN_DP),
@@ -661,15 +772,15 @@ class RuntimeOverlayManager(
         val view = overlayView ?: return
         val params = layoutParams ?: return
         val wm = windowManager ?: return
-        val metrics = appContext.resources.displayMetrics
+        val (screenWidth, screenHeight) = currentScreenBounds()
         val viewWidth = view.width.takeIf { it > 0 } ?: dpToPx(RUNNING_MIN_WIDTH_DP)
         val viewHeight = view.height.takeIf { it > 0 } ?: dpToPx(BALL_SIZE_DP)
         val currentY = runningY ?: params.y
         val (clampedX, clampedY) = OverlayEdgeSnapper.clampRunningPosition(
             x = params.x + dx.roundToInt(),
             y = currentY + dy.roundToInt(),
-            screenWidth = metrics.widthPixels,
-            screenHeight = metrics.heightPixels,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
             viewWidth = viewWidth,
             viewHeight = viewHeight,
             topMargin = dpToPx(BALL_TOP_MARGIN_DP),
@@ -744,13 +855,32 @@ class RuntimeOverlayManager(
         return if (normalized == allIds) null else normalized
     }
 
+    private fun requestVoicePermissionFromOverlay() {
+        val launched = voiceInputEngine.requestPermission()
+        if (!launched) {
+            _showPermissionSettingsAction.value = true
+            _voiceState.value = VoiceState.Error(
+                "当前系统限制后台弹出授权窗，请打开主界面或点击「应用设置」手动开启麦克风权限。",
+                requiresPermission = true,
+            )
+        }
+    }
+
+    private fun openVoicePermissionSettingsFromOverlay() {
+        val opened = voiceInputEngine.openAppPermissionSettings()
+        if (!opened) {
+            openMainActivity()
+        }
+    }
+
     private fun runMacroFromQuickInput(skill: SkillDefinition) {
         if (_overlayMode.value != OverlayMode.QUICK_INPUT) return
         val selected = effectiveSelectedMcpServerIds()
+        val accepted = callbacks?.onRunMacroSkill?.invoke(skill, selected) == true
+        if (!accepted) return
         cancelVoiceInternal()
         _permissionNotice.value = null
         _quickInputText.value = ""
-        callbacks?.onRunMacroSkill?.invoke(skill, selected)
         if (_overlayMode.value == OverlayMode.QUICK_INPUT) {
             updateOverlayModeInternal(OverlayMode.RUNNING)
         }
@@ -761,10 +891,11 @@ class RuntimeOverlayManager(
         val text = rawText.trim()
         if (text.isEmpty()) return
         val selected = effectiveSelectedMcpServerIds()
+        val accepted = callbacks?.onSubmitCommand?.invoke(text, selected) == true
+        if (!accepted) return
         cancelVoiceInternal()
         _permissionNotice.value = null
         _quickInputText.value = ""
-        callbacks?.onSubmitCommand?.invoke(text, selected)
         if (_overlayMode.value == OverlayMode.QUICK_INPUT) {
             updateOverlayModeInternal(OverlayMode.RUNNING)
         }

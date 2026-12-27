@@ -14,6 +14,10 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -219,6 +223,16 @@ class PhoneMcpServerTest {
             assertEquals(HttpStatusCode.NoContent, deleteResp.status)
             assertEquals(0, rpcHandler.activeSessionCount())
 
+            // Closed session must be rejected with 404 and not echoed back
+            val closedSessionResp = client.post(endpoint) {
+                header(HttpHeaders.Authorization, "Bearer $secretToken")
+                header(KtorPhoneMcpServer.HEADER_MCP_SESSION_ID, sessionId)
+                contentType(ContentType.Application.Json)
+                setBody("""{"jsonrpc":"2.0","id":3,"method":"tools/list"}""")
+            }
+            assertEquals(HttpStatusCode.NotFound, closedSessionResp.status)
+            assertEquals(null, closedSessionResp.headers[KtorPhoneMcpServer.HEADER_MCP_SESSION_ID])
+
             // Verify config generator output
             val cfgJson = McpClientConfigGenerator.generateClientConfigJson("192.168.1.42", port, secretToken)
             assertTrue(cfgJson.contains("http://192.168.1.42:$port/mcp"))
@@ -227,5 +241,71 @@ class PhoneMcpServerTest {
             client.close()
             server.stop()
         }
+    }
+
+    @Test
+    fun jsonRpcHandlerValidatesSessionLifecycleTtlCapAndPropagatesCoroutineCancellation() = runTest {
+        var now = 1_000L
+        val started = CompletableDeferred<Unit>()
+        val cancellingHandler = object : PhoneMcpToolHandler {
+            override fun listTools(): List<ToolDefinition> = fakeToolHandler().listTools()
+            override suspend fun callTool(
+                name: String,
+                arguments: JsonObject,
+                sessionId: String?,
+            ): PhoneMcpToolCallResult {
+                started.complete(Unit)
+                delay(30_000L)
+                return PhoneMcpToolCallResult("never")
+            }
+        }
+        val handler = PhoneMcpJsonRpcHandler(
+            toolHandler = cancellingHandler,
+            sessionTtlMs = 5_000L,
+            maxActiveSessions = 2,
+            clock = { now },
+        )
+
+        // Missing session for tools/list -> 400
+        val missingSess = handler.handlePost("""{"jsonrpc":"2.0","id":1,"method":"tools/list"}""", null)
+        assertEquals(400, missingSess.statusCode)
+
+        // Unknown session -> 404 and no echo
+        val unknownSess = handler.handlePost("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""", "bogus")
+        assertEquals(404, unknownSess.statusCode)
+        assertEquals(null, unknownSess.sessionId)
+
+        // Session cap evicts oldest session
+        val s1 = handler.handlePost("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""", null).sessionId!!
+        now += 10
+        val s2 = handler.handlePost("""{"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}""", null).sessionId!!
+        now += 10
+        val s3 = handler.handlePost("""{"jsonrpc":"2.0","id":3,"method":"initialize","params":{}}""", null).sessionId!!
+        assertEquals(2, handler.activeSessionCount())
+        assertEquals(404, handler.handlePost("""{"jsonrpc":"2.0","id":4,"method":"tools/list"}""", s1).statusCode)
+        assertEquals(200, handler.handlePost("""{"jsonrpc":"2.0","id":5,"method":"tools/list"}""", s2).statusCode)
+
+        // Coroutine cancellation during tools/call must propagate instead of returning HTTP 200
+        var propagatedCancellation = false
+        val job = launch {
+            try {
+                handler.handlePost(
+                    """{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"device.get_screen","arguments":{}}}""",
+                    s3,
+                )
+            } catch (ce: CancellationException) {
+                propagatedCancellation = true
+                throw ce
+            }
+        }
+        started.await()
+        job.cancel()
+        job.join()
+        assertTrue("Coroutine cancellation must propagate from handleToolsCall", propagatedCancellation)
+
+        // TTL expiry invalidates sessions
+        now += 10_000L
+        assertEquals(0, handler.activeSessionCount())
+        assertEquals(404, handler.handlePost("""{"jsonrpc":"2.0","id":7,"method":"tools/list"}""", s3).statusCode)
     }
 }

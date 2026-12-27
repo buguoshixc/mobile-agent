@@ -166,42 +166,54 @@ class AutomationViewModel(
                 _uiState.update { it.copy(displaySession = session) }
             }
         }
-        refreshStatus()
     }
 
     fun refreshStatus() {
         viewModelScope.launch {
-            val overlayGranted = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
-            val notificationsEnabled = areNotificationsEnabled()
-            val ignoringBattery = isIgnoringBatteryOptimizations()
-            val recordAudioGranted = ContextCompat.checkSelfPermission(
-                appContext,
-                Manifest.permission.RECORD_AUDIO,
-            ) == PackageManager.PERMISSION_GRANTED
-            val binderAlive = runCatching { shizukuController.isShizukuBinderAlive() }.getOrDefault(false)
-            val shizukuPermission = runCatching { shizukuController.hasShizukuPermission() }.getOrDefault(false)
-            val preferred = deviceRouter.preferredBackend.value
-            val active = runCatching { deviceRouter.activeBackend() }.getOrNull()
-            val available = runCatching { deviceGateway.isAvailable() }.getOrDefault(false)
-            val tools = collectDeviceTools()
-            val cacheStats = withContext(Dispatchers.IO) {
-                runCatching { traceAttachmentCacheManager.getStats() }.getOrNull()
+            val snapshot = withContext(Dispatchers.IO) {
+                val overlayGranted = runCatching { Settings.canDrawOverlays(appContext) }.getOrDefault(false)
+                val notificationsEnabled = areNotificationsEnabled()
+                val ignoringBattery = isIgnoringBatteryOptimizations()
+                val recordAudioGranted = ContextCompat.checkSelfPermission(
+                    appContext,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                val binderAlive = runCatching { shizukuController.isShizukuBinderAlive() }.getOrDefault(false)
+                val shizukuPermission = runCatching { shizukuController.hasShizukuPermission() }.getOrDefault(false)
+                val preferred = deviceRouter.preferredBackend.value
+                val active = runCatching { deviceRouter.activeBackend() }.getOrNull()
+                val available = runCatching { deviceGateway.isAvailable() }.getOrDefault(false)
+                val tools = collectDeviceTools()
+                val cacheStats = runCatching { traceAttachmentCacheManager.getStats() }.getOrNull()
+                RefreshStatusSnapshot(
+                    overlayGranted = overlayGranted,
+                    notificationsEnabled = notificationsEnabled,
+                    ignoringBattery = ignoringBattery,
+                    recordAudioGranted = recordAudioGranted,
+                    binderAlive = binderAlive,
+                    shizukuPermission = shizukuPermission,
+                    preferred = preferred,
+                    active = active,
+                    available = available,
+                    tools = tools,
+                    cacheStats = cacheStats,
+                )
             }
             _uiState.update { state ->
                 state.copy(
                     accessibilityConnected = AccessibilityServiceHolder.isConnected.value,
-                    overlayPermissionGranted = overlayGranted,
+                    overlayPermissionGranted = snapshot.overlayGranted,
                     floatingBallEnabled = overlayPreferencesRepository.floatingBallEnabled.value,
-                    notificationsEnabled = notificationsEnabled,
-                    batteryOptimizationIgnored = ignoringBattery,
-                    recordAudioGranted = recordAudioGranted,
-                    shizukuBinderAlive = binderAlive,
-                    shizukuPermissionGranted = shizukuPermission,
-                    preferredBackend = preferred,
-                    activeBackend = active,
-                    deviceGatewayAvailable = available,
-                    traceCacheStats = cacheStats,
-                    deviceTools = tools,
+                    notificationsEnabled = snapshot.notificationsEnabled,
+                    batteryOptimizationIgnored = snapshot.ignoringBattery,
+                    recordAudioGranted = snapshot.recordAudioGranted,
+                    shizukuBinderAlive = snapshot.binderAlive,
+                    shizukuPermissionGranted = snapshot.shizukuPermission,
+                    preferredBackend = snapshot.preferred,
+                    activeBackend = snapshot.active,
+                    deviceGatewayAvailable = snapshot.available,
+                    traceCacheStats = snapshot.cacheStats,
+                    deviceTools = snapshot.tools,
                 )
             }
         }
@@ -325,10 +337,12 @@ class AutomationViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isCapturingScreen = true, diagnosticError = null) }
             try {
-                val startMs = SystemClock.elapsedRealtime()
-                val screen = deviceGateway.captureDiagnosticScreen()
-                val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
-                val diagnostic = buildDiagnostic(screen, elapsedMs)
+                val diagnostic = withContext(Dispatchers.IO) {
+                    val startMs = SystemClock.elapsedRealtime()
+                    val screen = deviceGateway.captureDiagnosticScreen()
+                    val elapsedMs = (SystemClock.elapsedRealtime() - startMs).coerceAtLeast(0L)
+                    buildDiagnostic(screen, elapsedMs)
+                }
                 _uiState.update {
                     it.copy(
                         isCapturingScreen = false,
@@ -420,6 +434,20 @@ class AutomationViewModel(
         } else {
             ControllerBackend.ACCESSIBILITY
         }
+
+    private data class RefreshStatusSnapshot(
+        val overlayGranted: Boolean,
+        val notificationsEnabled: Boolean,
+        val ignoringBattery: Boolean,
+        val recordAudioGranted: Boolean,
+        val binderAlive: Boolean,
+        val shizukuPermission: Boolean,
+        val preferred: ControllerBackend,
+        val active: ControllerBackend?,
+        val available: Boolean,
+        val tools: List<ToolDefinition>,
+        val cacheStats: TraceCacheStats?,
+    )
 
     private companion object {
         const val MAX_DIAGNOSTIC_TREE_CHARS = 4000

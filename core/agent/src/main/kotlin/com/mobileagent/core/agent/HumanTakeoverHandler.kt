@@ -16,31 +16,38 @@ interface HumanTakeoverHandler {
 
 class FlowHumanTakeoverHandler : HumanTakeoverHandler {
     private val mutex = Mutex()
+    private val stateLock = Any()
     private val _pendingRequest = MutableStateFlow<TakeoverRequest?>(null)
     val pendingRequest: StateFlow<TakeoverRequest?> = _pendingRequest.asStateFlow()
 
-    @Volatile
-    private var currentDeferred: CompletableDeferred<TakeoverResponse>? = null
+    private var activeEntry: PendingEntry? = null
 
     override suspend fun requestTakeover(request: TakeoverRequest): TakeoverResponse = mutex.withLock {
         val deferred = CompletableDeferred<TakeoverResponse>()
-        currentDeferred = deferred
-        _pendingRequest.value = request
+        val entry = PendingEntry(request, deferred)
+        synchronized(stateLock) {
+            activeEntry = entry
+            _pendingRequest.value = request
+        }
         try {
             deferred.await()
         } finally {
-            if (currentDeferred === deferred) {
-                currentDeferred = null
-                _pendingRequest.value = null
+            synchronized(stateLock) {
+                if (activeEntry === entry) {
+                    activeEntry = null
+                    _pendingRequest.value = null
+                } else if (_pendingRequest.value?.id == request.id) {
+                    _pendingRequest.value = null
+                }
             }
         }
     }
 
     fun submitResume(userNote: String? = null) {
-        val request = _pendingRequest.value ?: return
-        currentDeferred?.complete(
+        val entry = synchronized(stateLock) { activeEntry } ?: return
+        entry.deferred.complete(
             TakeoverResponse(
-                requestId = request.id,
+                requestId = entry.request.id,
                 resumed = true,
                 userNote = userNote,
             ),
@@ -48,20 +55,29 @@ class FlowHumanTakeoverHandler : HumanTakeoverHandler {
     }
 
     fun submitCancel() {
-        val request = _pendingRequest.value ?: return
-        currentDeferred?.complete(
+        val entry = synchronized(stateLock) { activeEntry } ?: return
+        entry.deferred.complete(
             TakeoverResponse(
-                requestId = request.id,
+                requestId = entry.request.id,
                 resumed = false,
             ),
         )
     }
 
     fun cancelPending() {
-        currentDeferred?.cancel()
-        currentDeferred = null
-        _pendingRequest.value = null
+        val entry = synchronized(stateLock) {
+            val current = activeEntry
+            activeEntry = null
+            _pendingRequest.value = null
+            current
+        }
+        entry?.deferred?.cancel()
     }
+
+    private class PendingEntry(
+        val request: TakeoverRequest,
+        val deferred: CompletableDeferred<TakeoverResponse>,
+    )
 }
 
 class RunPauseController {

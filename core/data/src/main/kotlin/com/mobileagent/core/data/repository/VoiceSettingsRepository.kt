@@ -4,30 +4,44 @@ import android.content.Context
 import com.mobileagent.core.model.SecretKeys
 import com.mobileagent.core.model.SecretStore
 import com.mobileagent.core.model.VoiceSettings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
 class VoiceSettingsRepository(
     context: Context,
     private val secretStore: SecretStore,
 ) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs by lazy {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    private val saveMutex = Mutex()
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
-    private val _settings = MutableStateFlow(loadSettings())
-    val settings: StateFlow<VoiceSettings> = _settings.asStateFlow()
+    private val _settings: MutableStateFlow<VoiceSettings> by lazy {
+        MutableStateFlow(loadSettings())
+    }
+    val settings: StateFlow<VoiceSettings>
+        get() = _settings.asStateFlow()
 
     fun getSettings(): VoiceSettings = _settings.value
 
-    suspend fun saveSettings(settings: VoiceSettings, apiKey: String? = null) {
-        prefs.edit()
-            .putString(KEY_SETTINGS, json.encodeToString(VoiceSettings.serializer(), settings))
-            .apply()
+    suspend fun saveSettings(settings: VoiceSettings, apiKey: String? = null) = saveMutex.withLock {
+        val encoded = json.encodeToString(VoiceSettings.serializer(), settings)
+        withContext(Dispatchers.IO) {
+            prefs.edit()
+                .putString(KEY_SETTINGS, encoded)
+                .commit()
+        }
         _settings.value = settings
         if (apiKey != null) {
             val trimmed = apiKey.trim()

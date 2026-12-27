@@ -26,20 +26,9 @@ class ModelProfileRepository(
         apiKey: String?,
         customHeaders: Map<String, String>? = null,
     ) {
-        val existing = dao.getAll()
-        val shouldBeDefaultPlanner = profile.isDefaultPlanner || existing.isEmpty()
-        val now = System.currentTimeMillis()
-        if (shouldBeDefaultPlanner) {
-            dao.clearDefaultPlanner()
-        }
-        if (profile.isDefaultVision) {
-            dao.clearDefaultVision()
-        }
-        dao.upsert(
-            profile.copy(
-                isDefaultPlanner = shouldBeDefaultPlanner,
-                updatedAt = now,
-            ).toEntity(),
+        dao.saveProfileAtomic(
+            entity = profile.toEntity(),
+            now = System.currentTimeMillis(),
         )
         if (apiKey != null) {
             secretStore.putSecret(SecretKeys.modelApiKey(profile.id), apiKey.trim())
@@ -56,28 +45,17 @@ class ModelProfileRepository(
         secretStore.getHeaders(SecretKeys.modelHeaders(profileId))
 
     suspend fun setDefaultPlanner(profileId: String) {
-        dao.clearDefaultPlanner()
-        dao.markDefaultPlanner(profileId, System.currentTimeMillis())
+        dao.setDefaultPlannerAtomic(profileId, System.currentTimeMillis())
     }
 
     suspend fun setDefaultVision(profileId: String?) {
-        dao.clearDefaultVision()
-        if (profileId != null) {
-            dao.markDefaultVision(profileId, System.currentTimeMillis())
-        }
+        dao.setDefaultVisionAtomic(profileId, System.currentTimeMillis())
     }
 
     suspend fun deleteProfile(profileId: String) {
-        val target = dao.getById(profileId)
-        dao.deleteById(profileId)
+        dao.deleteProfileAndReassignDefault(profileId, System.currentTimeMillis())
         secretStore.removeSecret(SecretKeys.modelApiKey(profileId))
         secretStore.removeHeaders(SecretKeys.modelHeaders(profileId))
-        if (target?.isDefaultPlanner == true) {
-            val remaining = dao.getAll().firstOrNull()
-            if (remaining != null) {
-                dao.markDefaultPlanner(remaining.id, System.currentTimeMillis())
-            }
-        }
     }
 
     suspend fun resolveRoutingConfig(): ModelRoutingConfig? {

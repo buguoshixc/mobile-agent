@@ -225,6 +225,7 @@ val appModule = module {
 
     viewModel {
         ChatViewModel(
+            savedStateHandle = get(),
             chatRepository = get<ChatRepository>(),
             modelProfileRepository = get<ModelProfileRepository>(),
             coordinator = get<AgentExecutionCoordinator>(),

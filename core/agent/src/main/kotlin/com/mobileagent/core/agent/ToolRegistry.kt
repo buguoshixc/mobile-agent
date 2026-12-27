@@ -6,22 +6,26 @@ import java.util.concurrent.ConcurrentHashMap
 
 class ToolRegistry {
     private val tools = ConcurrentHashMap<String, AgentTool>()
+    private val mutationLock = Any()
 
     fun register(tool: AgentTool) {
-        tools[tool.definition.name] = tool
-    }
-
-    fun registerAll(newTools: Collection<AgentTool>) {
-        for (tool in newTools) {
+        synchronized(mutationLock) {
             tools[tool.definition.name] = tool
         }
     }
 
+    fun registerAll(newTools: Collection<AgentTool>) {
+        synchronized(mutationLock) {
+            for (tool in newTools) {
+                tools[tool.definition.name] = tool
+            }
+        }
+    }
+
     fun replaceServerTools(serverId: String, newTools: Collection<AgentTool>) {
-        unregisterServer(serverId)
-        for (tool in newTools) {
-            val expectedPrefix = ToolNamespace.mcpToolName(serverId, "")
-            val normalizedTool = if (tool.definition.name.startsWith(expectedPrefix)) {
+        val expectedPrefix = ToolNamespace.mcpToolName(serverId, "")
+        val normalized = newTools.map { tool ->
+            if (tool.definition.name.startsWith(expectedPrefix) && tool.definition.serverId == serverId) {
                 tool
             } else {
                 val canonical = ToolNamespace.mcpToolName(serverId, tool.definition.originalName)
@@ -32,23 +36,39 @@ class ToolRegistry {
                     )
                 }
             }
-            tools[normalizedTool.definition.name] = normalizedTool
+        }
+        val newNames = normalized.mapTo(HashSet(normalized.size)) { it.definition.name }
+        synchronized(mutationLock) {
+            // Upsert replacements first so concurrent readers never observe a transient empty gap.
+            for (tool in normalized) {
+                tools[tool.definition.name] = tool
+            }
+            val obsoleteKeys = tools.values
+                .filter { it.definition.serverId == serverId && it.definition.name !in newNames }
+                .map { it.definition.name }
+            obsoleteKeys.forEach { tools.remove(it) }
         }
     }
 
     fun unregister(name: String) {
-        tools.remove(name)
+        synchronized(mutationLock) {
+            tools.remove(name)
+        }
     }
 
     fun unregisterServer(serverId: String) {
-        val keysToRemove = tools.values
-            .filter { it.definition.serverId == serverId }
-            .map { it.definition.name }
-        keysToRemove.forEach { tools.remove(it) }
+        synchronized(mutationLock) {
+            val keysToRemove = tools.values
+                .filter { it.definition.serverId == serverId }
+                .map { it.definition.name }
+            keysToRemove.forEach { tools.remove(it) }
+        }
     }
 
     fun clear() {
-        tools.clear()
+        synchronized(mutationLock) {
+            tools.clear()
+        }
     }
 
     fun getTool(name: String): AgentTool? = tools[name]

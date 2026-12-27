@@ -105,6 +105,7 @@ private val AmberStrong = Color(0xFFD97706)
 fun RuntimeOverlayContent(
     uiSnapshot: StateFlow<OverlayUiSnapshot>,
     stateFlow: StateFlow<AgentRuntimeState>,
+    previewBytesFlow: StateFlow<ByteArray?>,
     onBallTap: () -> Unit,
     onBallLongPressStart: () -> Unit,
     onBallLongPressEnd: () -> Unit,
@@ -117,7 +118,9 @@ fun RuntimeOverlayContent(
     onStopVoiceInput: () -> Unit,
     onCancelVoiceInput: () -> Unit,
     onRequestVoicePermission: () -> Unit,
+    onOpenVoicePermissionSettings: () -> Unit = {},
     onDismissVoiceError: () -> Unit,
+    onDismissRuntimeError: () -> Unit = {},
     onToggleMcpServer: (String) -> Unit,
     onSelectAllMcpServers: () -> Unit,
     onRecentCommandSelected: (String) -> Unit,
@@ -151,6 +154,7 @@ fun RuntimeOverlayContent(
 
             OverlayMode.QUICK_INPUT -> QuickInputOverlay(
                 snapshot = snapshot,
+                errorBanner = state.errorBanner,
                 onQuickInputTextChange = onQuickInputTextChange,
                 onCollapseQuickInput = onCollapseQuickInput,
                 onOpenApp = onOpenApp,
@@ -158,7 +162,9 @@ fun RuntimeOverlayContent(
                 onStopVoiceInput = onStopVoiceInput,
                 onCancelVoiceInput = onCancelVoiceInput,
                 onRequestVoicePermission = onRequestVoicePermission,
+                onOpenVoicePermissionSettings = onOpenVoicePermissionSettings,
                 onDismissVoiceError = onDismissVoiceError,
+                onDismissRuntimeError = onDismissRuntimeError,
                 onToggleMcpServer = onToggleMcpServer,
                 onSelectAllMcpServers = onSelectAllMcpServers,
                 onRecentCommandSelected = onRecentCommandSelected,
@@ -168,6 +174,7 @@ fun RuntimeOverlayContent(
 
             OverlayMode.RUNNING -> RunningOverlay(
                 state = state,
+                previewBytesFlow = previewBytesFlow,
                 onTogglePause = onTogglePause,
                 onEmergencyStop = onEmergencyStop,
                 onApprove = onApprove,
@@ -440,6 +447,7 @@ private fun DirectVoicePill(
 @Composable
 private fun QuickInputOverlay(
     snapshot: OverlayUiSnapshot,
+    errorBanner: String?,
     onQuickInputTextChange: (String) -> Unit,
     onCollapseQuickInput: () -> Unit,
     onOpenApp: () -> Unit,
@@ -447,7 +455,9 @@ private fun QuickInputOverlay(
     onStopVoiceInput: () -> Unit,
     onCancelVoiceInput: () -> Unit,
     onRequestVoicePermission: () -> Unit,
+    onOpenVoicePermissionSettings: () -> Unit,
     onDismissVoiceError: () -> Unit,
+    onDismissRuntimeError: () -> Unit,
     onToggleMcpServer: (String) -> Unit,
     onSelectAllMcpServers: () -> Unit,
     onRecentCommandSelected: (String) -> Unit,
@@ -602,11 +612,39 @@ private fun QuickInputOverlay(
                 }
             }
 
+            if (!errorBanner.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = errorBanner,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = onDismissRuntimeError,
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        ) {
+                            Text("关闭")
+                        }
+                    }
+                }
+            }
+
             val voice = snapshot.voiceState
             if (voice is VoiceState.Error || voice.isActiveCapture()) {
                 VoiceStatusBanner(
                     voiceState = voice,
+                    showPermissionSettingsAction = snapshot.showPermissionSettingsAction,
                     onRequestVoicePermission = onRequestVoicePermission,
+                    onOpenVoicePermissionSettings = onOpenVoicePermissionSettings,
                     onCancelVoiceInput = onCancelVoiceInput,
                     onDismissVoiceError = onDismissVoiceError,
                 )
@@ -761,7 +799,9 @@ private fun HoldToTalkMicButton(
 @Composable
 private fun VoiceStatusBanner(
     voiceState: VoiceState,
+    showPermissionSettingsAction: Boolean,
     onRequestVoicePermission: () -> Unit,
+    onOpenVoicePermissionSettings: () -> Unit,
     onCancelVoiceInput: () -> Unit,
     onDismissVoiceError: () -> Unit,
 ) {
@@ -909,11 +949,21 @@ private fun VoiceStatusBanner(
                         }
                     }
                     if (voiceState.requiresPermission) {
-                        Button(
-                            onClick = onRequestVoicePermission,
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text("授权麦克风")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = onRequestVoicePermission,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            ) {
+                                Text("授权麦克风")
+                            }
+                            if (showPermissionSettingsAction) {
+                                OutlinedButton(
+                                    onClick = onOpenVoicePermissionSettings,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("应用设置")
+                                }
+                            }
                         }
                     }
                 }
@@ -943,6 +993,7 @@ private fun PermissionReadyBanner(message: String) {
 @Composable
 private fun RunningOverlay(
     state: AgentRuntimeState,
+    previewBytesFlow: StateFlow<ByteArray?>,
     onTogglePause: () -> Unit,
     onEmergencyStop: () -> Unit,
     onApprove: () -> Unit,
@@ -1170,7 +1221,7 @@ private fun RunningOverlay(
         if (virtualDisplayActive && previewExpanded) {
             VirtualDisplayMiniPreviewCard(
                 displayId = state.displaySession.displayId,
-                previewBytes = state.virtualDisplayPreviewBytes,
+                previewBytesFlow = previewBytesFlow,
                 onRefresh = onRefreshVirtualPreview,
                 onClose = { previewExpanded = false },
             )
@@ -1365,16 +1416,18 @@ private fun formatArgsPreview(arguments: JsonObject): String {
 @Composable
 private fun VirtualDisplayMiniPreviewCard(
     displayId: Int,
-    previewBytes: ByteArray?,
+    previewBytesFlow: StateFlow<ByteArray?>,
     onRefresh: () -> Unit,
     onClose: () -> Unit,
 ) {
+    val previewBytes by previewBytesFlow.collectAsStateWithLifecycle()
     var bitmap by remember { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(previewBytes) {
-        if (previewBytes == null || previewBytes.isEmpty()) return@LaunchedEffect
+        val bytes = previewBytes
+        if (bytes == null || bytes.isEmpty()) return@LaunchedEffect
         bitmap = withContext(Dispatchers.Default) {
             runCatching {
-                BitmapFactory.decodeByteArray(previewBytes, 0, previewBytes.size)?.asImageBitmap()
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
             }.getOrNull()
         }
     }

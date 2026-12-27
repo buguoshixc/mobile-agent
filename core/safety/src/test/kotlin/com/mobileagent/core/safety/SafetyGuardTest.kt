@@ -383,10 +383,85 @@ class SafetyGuardTest {
     @Test
     fun highRiskKeywordDetectorRespectsEnglishWordBoundariesAndChineseSubstrings() {
         assertNull(HighRiskKeywordDetector.findMatchedKeyword("sender"))
+        assertNull(HighRiskKeywordDetector.findMatchedKeyword("displayName"))
         assertEquals("send", HighRiskKeywordDetector.findMatchedKeyword("send now"))
         assertEquals("send_email", HighRiskKeywordDetector.findMatchedKeyword("send_email"))
+        assertEquals("send_email", HighRiskKeywordDetector.findMatchedKeyword("sendEmail"))
+        assertEquals("delete", HighRiskKeywordDetector.findMatchedKeyword("deleteFile"))
+        assertEquals("place_order", HighRiskKeywordDetector.findMatchedKeyword("placeOrder"))
+        assertEquals("pay", HighRiskKeywordDetector.findMatchedKeyword("com.shop.app:id/btnPayNow"))
+        assertEquals("transfer", HighRiskKeywordDetector.findMatchedKeyword("HTTPTransferFunds"))
         assertEquals("支付", HighRiskKeywordDetector.findMatchedKeyword("立即支付"))
         assertEquals("支付", HighRiskKeywordDetector.findMatchedKeyword("支付100元"))
         assertNull(HumanTakeoverDetector.detectOnScreen(screen(compactTreeText = "[1] text \"验证码设置\"")))
+    }
+
+    @Test
+    fun deviceSwipeTriggersHumanTakeoverOnSliderCaptchaAndPasswordScreens() {
+        val sliderCaptchaScreen = screen(
+            compactTreeText = "[1] text \"请向右拖动滑块验证\"",
+            compactNodes = listOf(node(nodeId = 1, label = "请向右拖动滑块验证")),
+        )
+        val captchaResult = guard.evaluate(
+            tool = deviceTool("device.swipe"),
+            request = request(
+                "c-swipe-captcha",
+                "device.swipe",
+                buildJsonObject {
+                    put("start_x", 100)
+                    put("start_y", 500)
+                    put("end_x", 850)
+                    put("end_y", 500)
+                },
+            ),
+            guiContext = GuiSafetyContext(screenState = sliderCaptchaScreen),
+        )
+        assertEquals(SafetyDecision.HUMAN_TAKEOVER, captchaResult.decision)
+        assertEquals(TakeoverTriggerType.CAPTCHA_OR_OTP, captchaResult.takeoverTriggerType)
+
+        val passwordScreen = screen(hasPasswordField = true)
+        val passwordSwipeResult = guard.evaluate(
+            tool = deviceTool("device.swipe"),
+            request = request("c-swipe-pw", "device.swipe", buildJsonObject { put("direction", "right") }),
+            guiContext = GuiSafetyContext(screenState = passwordScreen),
+        )
+        assertEquals(SafetyDecision.HUMAN_TAKEOVER, passwordSwipeResult.decision)
+        assertEquals(TakeoverTriggerType.PASSWORD_INPUT, passwordSwipeResult.takeoverTriggerType)
+
+        val swipeToPayResult = guard.evaluate(
+            tool = deviceTool("device.swipe"),
+            request = request(
+                "c-swipe-pay",
+                "device.swipe",
+                buildJsonObject {
+                    put("direction", "right")
+                    put("hint", "滑动确认支付")
+                },
+            ),
+            guiContext = GuiSafetyContext(
+                screenState = screen(),
+                targetNode = node(nodeId = 9, label = "滑动确认支付"),
+            ),
+        )
+        assertEquals(SafetyDecision.CONFIRM_REQUIRED, swipeToPayResult.decision)
+    }
+
+    @Test
+    fun camelCaseMutatingMcpToolAndViewIdRequireConfirmation() {
+        val camelCaseTool = guard.evaluate(
+            tool = tool(name = "mcp.fs.deleteFile", originalName = "deleteFile", riskHint = ToolRiskHint.MUTATING),
+            request = request("c-cc1", "mcp.fs.deleteFile", buildJsonObject { put("path", "/tmp/a") }),
+        )
+        assertEquals(SafetyDecision.CONFIRM_REQUIRED, camelCaseTool.decision)
+
+        val camelCaseViewId = guard.evaluate(
+            tool = deviceTool("device.click_node"),
+            request = request("c-cc2", "device.click_node", buildJsonObject { put("node_id", 7) }),
+            guiContext = GuiSafetyContext(
+                screenState = screen(),
+                targetNode = node(nodeId = 7, label = "确认", viewId = "com.shop.app:id/btnPayNow"),
+            ),
+        )
+        assertEquals(SafetyDecision.CONFIRM_REQUIRED, camelCaseViewId.decision)
     }
 }

@@ -33,22 +33,31 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.mobileagent.app.overlay.InAppDialogHostTracker
+import com.mobileagent.app.runtime.AgentExecutionCoordinator
 import com.mobileagent.app.service.AgentForegroundService
 import com.mobileagent.app.ui.automation.AutomationScreen
 import com.mobileagent.app.ui.automation.AutomationViewModel
 import com.mobileagent.app.ui.chat.ChatScreen
 import com.mobileagent.app.ui.chat.ChatViewModel
+import com.mobileagent.app.ui.chat.HighRiskApprovalDialog
+import com.mobileagent.app.ui.chat.HumanTakeoverDialog
 import com.mobileagent.app.ui.mcp.McpScreen
 import com.mobileagent.app.ui.mcp.McpViewModel
 import com.mobileagent.app.ui.memory.MemoryScreen
@@ -61,6 +70,7 @@ import com.mobileagent.app.ui.trace.TraceInspectorViewModel
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
 import org.koin.android.ext.android.inject
 import org.koin.androidx.compose.koinViewModel
+import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 
 class MainActivity : ComponentActivity() {
@@ -68,7 +78,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (overlayPreferencesRepository.floatingBallEnabled.value && Settings.canDrawOverlays(this)) {
+        if (savedInstanceState == null &&
+            overlayPreferencesRepository.floatingBallEnabled.value &&
+            Settings.canDrawOverlays(this)
+        ) {
             AgentForegroundService.enableFloatingBall(this)
         }
         enableEdgeToEdge()
@@ -145,11 +158,29 @@ private fun MobileAgentAppRoot() {
     val currentRoute = backStackEntry?.destination?.route
     val showBottomBar = TopDestination.entries.any { it.route == currentRoute }
 
-    val chatViewModel: ChatViewModel = koinViewModel()
-    val modelsViewModel: ModelsViewModel = koinViewModel()
-    val mcpViewModel: McpViewModel = koinViewModel()
-    val memoryViewModel: MemoryViewModel = koinViewModel()
-    val automationViewModel: AutomationViewModel = koinViewModel()
+    val coordinator: AgentExecutionCoordinator = koinInject()
+    val runtimeState by coordinator.runtimeState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val isResumedNow = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        InAppDialogHostTracker.setChatDialogHostActive(isResumedNow)
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> InAppDialogHostTracker.setChatDialogHostActive(true)
+                Lifecycle.Event.ON_PAUSE,
+                Lifecycle.Event.ON_STOP,
+                Lifecycle.Event.ON_DESTROY,
+                -> InAppDialogHostTracker.setChatDialogHostActive(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            InAppDialogHostTracker.setChatDialogHostActive(false)
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -184,6 +215,7 @@ private fun MobileAgentAppRoot() {
             popExitTransition = { fadeOut(tween(150)) },
         ) {
             composable(TopDestination.CHAT.route) {
+                val chatViewModel: ChatViewModel = koinViewModel()
                 ChatScreen(
                     viewModel = chatViewModel,
                     onOpenTrace = { runId -> navController.navigate("trace/$runId") },
@@ -197,15 +229,19 @@ private fun MobileAgentAppRoot() {
                 )
             }
             composable(TopDestination.MCP.route) {
+                val mcpViewModel: McpViewModel = koinViewModel()
                 McpScreen(viewModel = mcpViewModel)
             }
             composable(TopDestination.MEMORY.route) {
+                val memoryViewModel: MemoryViewModel = koinViewModel()
                 MemoryScreen(viewModel = memoryViewModel)
             }
             composable(TopDestination.MODELS.route) {
+                val modelsViewModel: ModelsViewModel = koinViewModel()
                 ModelsScreen(viewModel = modelsViewModel)
             }
             composable(TopDestination.AUTOMATION.route) {
+                val automationViewModel: AutomationViewModel = koinViewModel()
                 AutomationScreen(viewModel = automationViewModel)
             }
             composable(
@@ -223,5 +259,23 @@ private fun MobileAgentAppRoot() {
                 )
             }
         }
+    }
+
+    runtimeState.pendingApproval?.let { req ->
+        HighRiskApprovalDialog(
+            request = req,
+            onApprove = { coordinator.respondApproval(approved = true) },
+            onDeny = { reason -> coordinator.respondApproval(approved = false, reason = reason) },
+        )
+    }
+
+    runtimeState.pendingTakeover?.let { req ->
+        HumanTakeoverDialog(
+            request = req,
+            isVirtualDisplayActive = runtimeState.displaySession.isVirtualDisplayActive,
+            onBringToMainScreen = { coordinator.bringTargetAppToMainScreen() },
+            onResume = { note -> coordinator.respondTakeover(resumed = true, userNote = note) },
+            onCancel = { coordinator.respondTakeover(resumed = false) },
+        )
     }
 }

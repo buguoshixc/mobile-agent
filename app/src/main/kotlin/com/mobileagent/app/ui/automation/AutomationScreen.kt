@@ -89,6 +89,7 @@ import com.mobileagent.app.ui.theme.appTopAppBarColors
 import com.mobileagent.app.rom.KeepAliveChecklistStep
 import com.mobileagent.app.rom.RomFamily
 import com.mobileagent.app.rom.RomIntentTarget
+import com.mobileagent.app.service.AgentForegroundService
 import com.mobileagent.app.ui.trace.formatByteSize
 import com.mobileagent.automation.ControllerBackend
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
@@ -115,6 +116,9 @@ fun AutomationScreen(
     val audioPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
+        if (granted) {
+            AgentForegroundService.refreshForegroundServiceTypeIfRunning(context)
+        }
         viewModel.notifyMessage(
             if (granted) "已授予麦克风权限，可使用悬浮窗与对话语音输入" else "未授予麦克风权限，仍可正常使用纯文字输入",
         )

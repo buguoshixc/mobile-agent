@@ -10,10 +10,12 @@ import android.content.pm.PackageManager
 import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.hardware.display.DisplayManager
 import android.os.DeadObjectException
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
+import android.view.Display
 import android.view.WindowManager
 import com.mobileagent.automation.ActionResult
 import com.mobileagent.automation.ControllerBackend
@@ -39,6 +41,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -48,7 +52,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import rikka.shizuku.Shizuku
 import java.io.ByteArrayOutputStream
+import java.io.Closeable
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.math.max
 
@@ -62,7 +68,7 @@ class ShizukuDeviceController(
     private val overlayAvoidance: OverlayAvoidanceController = NoOpOverlayAvoidanceController,
     private val accessibilityFallback: AccessibilityDeviceController? = null,
     private val stabilityWaiter: UiStabilityWaiter = UiStabilityWaiter(),
-) : VirtualDisplayCapableController {
+) : VirtualDisplayCapableController, Closeable {
     override val backendType: ControllerBackend = ControllerBackend.SHIZUKU
 
     private val userServiceArgs: Shizuku.UserServiceArgs = Shizuku.UserServiceArgs(
@@ -73,6 +79,8 @@ class ShizukuDeviceController(
     private val bindMutex = Mutex()
     private val virtualDisplayMutex = Mutex()
     private val connectionLock = Any()
+    private val binderDeadListenerRegistered = AtomicBoolean(false)
+    private val closed = AtomicBoolean(false)
 
     @Volatile
     private var userService: IShizukuAutomationService? = null
@@ -128,7 +136,26 @@ class ShizukuDeviceController(
     }
 
     init {
-        runCatching { Shizuku.addBinderDeadListener(binderDeadListener) }
+        registerBinderDeadListenerIfNeeded()
+    }
+
+    private fun registerBinderDeadListenerIfNeeded() {
+        if (closed.get()) return
+        if (binderDeadListenerRegistered.compareAndSet(false, true)) {
+            val added = runCatching {
+                Shizuku.addBinderDeadListener(binderDeadListener)
+                true
+            }.getOrDefault(false)
+            if (!added) {
+                binderDeadListenerRegistered.set(false)
+            }
+        }
+    }
+
+    private fun unregisterBinderDeadListener() {
+        if (binderDeadListenerRegistered.compareAndSet(true, false)) {
+            runCatching { Shizuku.removeBinderDeadListener(binderDeadListener) }
+        }
     }
 
     // region Shizuku availability & lifecycle
@@ -157,15 +184,31 @@ class ShizukuDeviceController(
     fun unbind() {
         val activeId = activeAllocation?.displayId
         val svc = currentLiveService()
+        invalidateDeadService()
+        unregisterBinderDeadListener()
+        ipcScope.coroutineContext.cancelChildren()
+        if (activeId != null && svc != null && !closed.get()) {
+            // Release on IO thread so unbind() called from Service.onDestroy() on Main never blocks.
+            ipcScope.launch {
+                runCatching { svc.releaseVirtualDisplay(activeId) }
+                runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
+            }
+        } else {
+            runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
+        }
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        val activeId = activeAllocation?.displayId
+        val svc = currentLiveService()
+        invalidateDeadService()
+        unregisterBinderDeadListener()
+        ipcScope.cancel()
         if (activeId != null && svc != null) {
             runCatching { svc.releaseVirtualDisplay(activeId) }
         }
-        invalidateDeadService()
-        try {
-            Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
-        } catch (_: Throwable) {
-            // Shizuku is not running or was already unbound.
-        }
+        runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
     }
 
     override suspend fun isAvailable(): Boolean = isShizukuBinderAlive() && hasShizukuPermission()
@@ -205,9 +248,12 @@ class ShizukuDeviceController(
     }
 
     private suspend fun obtainUserService(): IShizukuAutomationService? {
+        if (closed.get()) return null
         currentLiveService()?.let { return it }
         if (!isShizukuBinderAlive() || !hasShizukuPermission()) return null
+        registerBinderDeadListenerIfNeeded()
         return bindMutex.withLock {
+            if (closed.get()) return@withLock null
             currentLiveService()?.let { return@withLock it }
             if (!isShizukuBinderAlive() || !hasShizukuPermission()) return@withLock null
 
@@ -217,15 +263,18 @@ class ShizukuDeviceController(
                 Shizuku.bindUserService(userServiceArgs, serviceConnection)
                 val bound = withTimeoutOrNull(BIND_TIMEOUT_MS) { waiter.await() }
                 if (bound == null) {
+                    invalidateDeadService()
                     runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
                 }
                 bound
             } catch (e: CancellationException) {
                 withContext(NonCancellable) {
+                    invalidateDeadService()
                     runCatching { Shizuku.unbindUserService(userServiceArgs, serviceConnection, true) }
                 }
                 throw e
             } catch (t: Throwable) {
+                invalidateDeadService()
                 null
             } finally {
                 synchronized(connectionLock) {
@@ -237,27 +286,38 @@ class ShizukuDeviceController(
 
     private suspend fun <T> runCancellableIpc(
         fallback: T,
+        timeoutMs: Long = DEFAULT_IPC_TIMEOUT_MS,
+        onAbandonedResult: ((T) -> Unit)? = null,
         block: () -> T,
-    ): T = suspendCancellableCoroutine { continuation ->
-        val job = ipcScope.launch {
-            val outcome = try {
-                block()
-            } catch (e: DeadObjectException) {
-                invalidateDeadService()
-                fallback
-            } catch (e: RemoteException) {
-                invalidateDeadService()
-                fallback
-            } catch (t: Throwable) {
-                fallback
-            }
-            if (continuation.isActive) {
-                continuation.resume(outcome)
+    ): T {
+        if (closed.get()) return fallback
+        val timedResult = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<T> { continuation ->
+                val job = ipcScope.launch {
+                    val outcome = try {
+                        block()
+                    } catch (e: DeadObjectException) {
+                        invalidateDeadService()
+                        fallback
+                    } catch (e: RemoteException) {
+                        // Do NOT invalidate a healthy UserService on non-fatal RemoteExceptions
+                        // such as TransactionTooLargeException.
+                        fallback
+                    } catch (t: Throwable) {
+                        fallback
+                    }
+                    if (continuation.isActive) {
+                        continuation.resume(outcome)
+                    } else if (onAbandonedResult != null) {
+                        runCatching { onAbandonedResult(outcome) }
+                    }
+                }
+                continuation.invokeOnCancellation {
+                    job.cancel()
+                }
             }
         }
-        continuation.invokeOnCancellation {
-            job.cancel()
-        }
+        return timedResult ?: fallback
     }
 
     // endregion
@@ -284,8 +344,19 @@ class ShizukuDeviceController(
         val service = obtainUserService()
             ?: return@withLock VirtualDisplayCreateResult.Unavailable("Shizuku UserService 绑定超时或失败")
 
-        val displayId = runCancellableIpc(-1) {
-            service.createVirtualDisplay(name, width, height, densityDpi)
+        val (clampedWidth, clampedHeight, clampedDpi) =
+            ShizukuAutomationUserService.clampVirtualDisplaySpec(width, height, densityDpi)
+
+        val displayId = runCancellableIpc(
+            fallback = -1,
+            timeoutMs = CREATE_VD_TIMEOUT_MS,
+            onAbandonedResult = { orphanedDisplayId ->
+                if (orphanedDisplayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID) {
+                    runCatching { service.releaseVirtualDisplay(orphanedDisplayId) }
+                }
+            },
+        ) {
+            service.createVirtualDisplay(name, clampedWidth, clampedHeight, clampedDpi)
         }
         if (displayId <= VirtualDisplayCapableController.DEFAULT_DISPLAY_ID) {
             val detail = runCancellableIpc(null) { service.getLastVirtualDisplayError() }
@@ -298,28 +369,42 @@ class ShizukuDeviceController(
 
         val allocation = VirtualDisplayAllocation(
             displayId = displayId,
-            width = width,
-            height = height,
-            densityDpi = densityDpi,
+            width = clampedWidth,
+            height = clampedHeight,
+            densityDpi = clampedDpi,
         )
         activeAllocation = allocation
         targetDisplayId = displayId
         VirtualDisplayCreateResult.Created(allocation)
     }
 
-    override suspend fun releaseVirtualDisplay(): Boolean = virtualDisplayMutex.withLock {
-        val allocation = activeAllocation
-        activeAllocation = null
-        targetDisplayId = VirtualDisplayCapableController.DEFAULT_DISPLAY_ID
-        if (allocation == null) return@withLock false
-        val service = currentLiveService() ?: return@withLock false
-        runCancellableIpc(false) { service.releaseVirtualDisplay(allocation.displayId) }
+    override suspend fun releaseVirtualDisplay(): Boolean = withContext(NonCancellable) {
+        virtualDisplayMutex.withLock {
+            val allocation = activeAllocation
+            activeAllocation = null
+            targetDisplayId = VirtualDisplayCapableController.DEFAULT_DISPLAY_ID
+            if (allocation == null) return@withLock false
+            val service = currentLiveService() ?: return@withLock false
+            runCancellableIpc(false) { service.releaseVirtualDisplay(allocation.displayId) }
+        }
     }
 
     override fun activeVirtualDisplayId(): Int? = activeAllocation?.displayId
 
     override suspend fun setTargetDisplayId(displayId: Int) {
         targetDisplayId = displayId.coerceAtLeast(VirtualDisplayCapableController.DEFAULT_DISPLAY_ID)
+    }
+
+    override fun resetTargetDisplayIdImmediate() {
+        targetDisplayId = VirtualDisplayCapableController.DEFAULT_DISPLAY_ID
+    }
+
+    override fun requestReleaseVirtualDisplayAsync() {
+        targetDisplayId = VirtualDisplayCapableController.DEFAULT_DISPLAY_ID
+        if (activeAllocation == null || closed.get()) return
+        ipcScope.launch {
+            runCatching { releaseVirtualDisplay() }
+        }
     }
 
     override suspend fun bringAppToMainDisplay(packageName: String): ActionResult {
@@ -332,8 +417,19 @@ class ShizukuDeviceController(
             }
         }
         val fallback = accessibilityFallback
-        if (fallback != null && runCatching { fallback.isAvailable() }.getOrDefault(false)) {
-            return fallback.openApp(packageName)
+        val fallbackAvailable = if (fallback != null) {
+            try {
+                fallback.isAvailable()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            false
+        }
+        if (fallbackAvailable) {
+            return fallback!!.openApp(packageName)
         }
         return ActionResult.Failure("无法将应用 $packageName 切回主屏")
     }
@@ -368,13 +464,32 @@ class ShizukuDeviceController(
         ) {
             return alloc.width to alloc.height
         }
+        val wm = try {
+            context.getSystemService(WindowManager::class.java)
+        } catch (t: Throwable) {
+            null
+        }
         val bounds = try {
-            context.getSystemService(WindowManager::class.java)?.currentWindowMetrics?.bounds
+            wm?.currentWindowMetrics?.bounds
+        } catch (t: Throwable) {
+            null
+        } ?: try {
+            wm?.maximumWindowMetrics?.bounds
         } catch (t: Throwable) {
             null
         }
         if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
             return bounds.width() to bounds.height()
+        }
+        val displayMode = try {
+            context.getSystemService(DisplayManager::class.java)
+                ?.getDisplay(Display.DEFAULT_DISPLAY)
+                ?.mode
+        } catch (t: Throwable) {
+            null
+        }
+        if (displayMode != null && displayMode.physicalWidth > 0 && displayMode.physicalHeight > 0) {
+            return displayMode.physicalWidth to displayMode.physicalHeight
         }
         val metrics = Resources.getSystem().displayMetrics
         return metrics.widthPixels to metrics.heightPixels
@@ -424,7 +539,7 @@ class ShizukuDeviceController(
         }
         if (component != null) {
             val pkg = component.substringBefore('/').trim()
-            if (pkg.isNotEmpty()) {
+            if (pkg.isNotEmpty() && (includeOwnApp || pkg != context.packageName)) {
                 return ForegroundAppInfo(
                     packageName = pkg,
                     appName = resolveAppLabel(pkg),
@@ -438,7 +553,9 @@ class ShizukuDeviceController(
             return null
         }
 
+        if (!AccessibilityServiceHolder.isConnected.value) return null
         val cached = AccessibilityServiceHolder.lastForegroundApp.value ?: return null
+        if (!includeOwnApp && cached.packageName == context.packageName) return null
         return if (cached.appName.isNullOrBlank()) {
             cached.copy(appName = resolveAppLabel(cached.packageName))
         } else {
@@ -512,17 +629,15 @@ class ShizukuDeviceController(
         }
 
         val service = obtainUserService() ?: return emptyList()
-        val xml = runCancellableIpc(null) {
-            if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID) {
-                service.dumpUiHierarchyXmlForDisplay(displayId)
-            } else {
-                service.dumpUiHierarchyXml()
-            }
+        val xml = runCancellableIpc(null, timeoutMs = UI_DUMP_IPC_TIMEOUT_MS) {
+            readUiHierarchyXmlFromService(service, displayId)
         }
         if (xml.isNullOrBlank()) return emptyList()
+        val ownPackage = context.packageName
         return withContext(Dispatchers.Default) {
             try {
-                UiAutomatorXmlParser.parse(xml)
+                val parsed = UiAutomatorXmlParser.parse(xml)
+                if (includeOwnApp) parsed else parsed.filterNot { it.packageName == ownPackage }
             } catch (t: Throwable) {
                 emptyList()
             }
@@ -531,6 +646,11 @@ class ShizukuDeviceController(
 
     override suspend fun takeScreenshot(): ScreenshotResult {
         val displayId = targetDisplayId
+        if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID &&
+            activeAllocation?.displayId != displayId
+        ) {
+            return ScreenshotResult.Error("Shizuku 虚拟屏会话已失效")
+        }
         val captureBlock: suspend () -> ScreenshotResult = {
             val service = obtainUserService()
                 ?: ScreenshotResult.Error("Shizuku 用户服务未连接").let { return@let it }
@@ -538,12 +658,30 @@ class ShizukuDeviceController(
                 service
             } else {
                 val svc = service as IShizukuAutomationService
-                val pngBytes = runCancellableIpc(null) { readScreenshotBytesFromService(svc, displayId) }
+                val pngBytes = runCancellableIpc(null, timeoutMs = SCREENSHOT_IPC_TIMEOUT_MS) {
+                    readScreenshotBytesFromService(svc, displayId)
+                }
                 when {
                     pngBytes == null -> ScreenshotResult.Error("Shizuku 截屏失败：未返回数据")
                     pngBytes.isEmpty() -> ScreenshotResult.SecureScreenBlocked
-                    else -> withContext(Dispatchers.Default) {
-                        decodeAndCompressScreenshot(pngBytes)
+                    else -> {
+                        val decoded = withContext(Dispatchers.Default) {
+                            decodeAndCompressScreenshot(pngBytes)
+                        }
+                        if (decoded is ScreenshotResult.SecureScreenBlocked &&
+                            displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID
+                        ) {
+                            // A freshly created virtual display with no launched activity renders
+                            // all-black before first draw; avoid false FLAG_SECURE takeover.
+                            val fg = runCancellableIpc(null) { svc.getForegroundComponentForDisplay(displayId) }
+                            if (fg.isNullOrBlank()) {
+                                ScreenshotResult.Error("虚拟屏尚未渲染应用首帧")
+                            } else {
+                                decoded
+                            }
+                        } else {
+                            decoded
+                        }
                     }
                 }
             }
@@ -592,7 +730,13 @@ class ShizukuDeviceController(
     }
 
     override suspend fun inputText(text: String, targetNodeKey: String?, submit: Boolean): ActionResult {
+        if (text.isEmpty()) return ActionResult.Failure("输入文本不能为空")
         val displayId = targetDisplayId
+        if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID &&
+            activeAllocation?.displayId != displayId
+        ) {
+            return ActionResult.Failure("Shizuku 虚拟屏会话已失效")
+        }
         val fallback = accessibilityFallback
         if (displayId <= VirtualDisplayCapableController.DEFAULT_DISPLAY_ID &&
             fallback != null &&
@@ -629,14 +773,7 @@ class ShizukuDeviceController(
                     }
                 }
             } else {
-                val clipboardOk = setClipboardOnMain(text)
-                clipboardOk && runCancellableIpc(false) {
-                    if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID) {
-                        service.pressKeyCodeOnDisplay(displayId, KEYCODE_PASTE)
-                    } else {
-                        service.pressKeyCode(KEYCODE_PASTE)
-                    }
-                }
+                pasteViaClipboard(service, displayId, text)
             }
             if (!inputOk) return ActionResult.Failure("Shizuku 文本输入失败")
             if (submit) {
@@ -660,6 +797,11 @@ class ShizukuDeviceController(
 
     override suspend fun pressKey(key: SystemKey): ActionResult {
         val displayId = targetDisplayId
+        if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID &&
+            activeAllocation?.displayId != displayId
+        ) {
+            return ActionResult.Failure("Shizuku 虚拟屏会话已失效")
+        }
         val keyCode = when (key) {
             SystemKey.BACK -> KEYCODE_BACK
             SystemKey.HOME -> KEYCODE_HOME
@@ -692,6 +834,11 @@ class ShizukuDeviceController(
     override suspend fun openApp(packageName: String): ActionResult {
         if (packageName.isBlank()) return ActionResult.Failure("包名不能为空")
         val displayId = targetDisplayId
+        if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID &&
+            activeAllocation?.displayId != displayId
+        ) {
+            return ActionResult.Failure("Shizuku 虚拟屏会话已失效")
+        }
         val service = obtainUserService()
         if (service != null) {
             val started = runCancellableIpc(false) {
@@ -741,6 +888,28 @@ class ShizukuDeviceController(
 
     // region Helpers
 
+    private fun readUiHierarchyXmlFromService(
+        service: IShizukuAutomationService,
+        displayId: Int,
+    ): String? {
+        val pfd: ParcelFileDescriptor? = try {
+            service.dumpUiHierarchyPfdForDisplay(displayId)
+        } catch (e: DeadObjectException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        if (pfd != null) {
+            return ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                input.readBytes().toString(Charsets.UTF_8)
+            }
+        }
+        if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID) {
+            return null
+        }
+        return service.dumpUiHierarchyXml()
+    }
+
     private fun readScreenshotBytesFromService(
         service: IShizukuAutomationService,
         displayId: Int,
@@ -772,6 +941,11 @@ class ShizukuDeviceController(
         displayId: Int,
         action: (IShizukuAutomationService) -> Boolean,
     ): ActionResult {
+        if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID &&
+            activeAllocation?.displayId != displayId
+        ) {
+            return ActionResult.Failure("Shizuku 虚拟屏会话已失效")
+        }
         val service = obtainUserService()
             ?: return ActionResult.Failure("Shizuku 用户服务未连接")
         val executed = if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID) {
@@ -791,19 +965,56 @@ class ShizukuDeviceController(
         return text.all { it.code in ASCII_PRINTABLE_MIN..ASCII_PRINTABLE_MAX }
     }
 
-    private suspend fun setClipboardOnMain(text: String): Boolean = withContext(Dispatchers.Main.immediate) {
-        try {
-            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            if (clipboard == null) {
-                false
-            } else {
-                clipboard.setPrimaryClip(ClipData.newPlainText(CLIP_LABEL, text))
-                true
+    private suspend fun pasteViaClipboard(
+        service: IShizukuAutomationService,
+        displayId: Int,
+        text: String,
+    ): Boolean {
+        val (clipboardWritten, previousClip) = setClipboardOnMain(text)
+        if (!clipboardWritten) return false
+        var pasted = false
+        return try {
+            delay(CLIPBOARD_SETTLE_DELAY_MS)
+            pasted = runCancellableIpc(false) {
+                if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID) {
+                    service.pressKeyCodeOnDisplay(displayId, KEYCODE_PASTE)
+                } else {
+                    service.pressKeyCode(KEYCODE_PASTE)
+                }
             }
-        } catch (t: Throwable) {
-            false
+            pasted
+        } finally {
+            if (previousClip != null) {
+                withContext(NonCancellable) {
+                    if (pasted) {
+                        delay(CLIPBOARD_RESTORE_DELAY_MS)
+                    }
+                    withContext(Dispatchers.Main.immediate) {
+                        runCatching {
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            clipboard?.setPrimaryClip(previousClip)
+                        }
+                    }
+                }
+            }
         }
     }
+
+    private suspend fun setClipboardOnMain(text: String): Pair<Boolean, ClipData?> =
+        withContext(Dispatchers.Main.immediate) {
+            try {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (clipboard == null) {
+                    false to null
+                } else {
+                    val saved = runCatching { clipboard.primaryClip }.getOrNull()
+                    clipboard.setPrimaryClip(ClipData.newPlainText(CLIP_LABEL, text))
+                    true to saved
+                }
+            } catch (t: Throwable) {
+                false to null
+            }
+        }
 
     private fun decodeAndCompressScreenshot(
         pngBytes: ByteArray,
@@ -888,8 +1099,14 @@ class ShizukuDeviceController(
     // endregion
 
     companion object {
-        private const val USER_SERVICE_VERSION = 3
+        private const val USER_SERVICE_VERSION = 4
         private const val BIND_TIMEOUT_MS = 5_000L
+        private const val DEFAULT_IPC_TIMEOUT_MS = 18_000L
+        private const val SCREENSHOT_IPC_TIMEOUT_MS = 20_000L
+        private const val UI_DUMP_IPC_TIMEOUT_MS = 24_000L
+        private const val CREATE_VD_TIMEOUT_MS = 10_000L
+        private const val CLIPBOARD_SETTLE_DELAY_MS = 60L
+        private const val CLIPBOARD_RESTORE_DELAY_MS = 150L
         private const val DEFAULT_PERMISSION_REQUEST_CODE = 1001
         private const val SHIZUKU_SCREENSHOT_JPEG_QUALITY = 85
         private const val MAX_SCREENSHOT_LONG_EDGE_PX = 1440

@@ -65,7 +65,9 @@ class VoiceInputCoordinator(
     fun hasPermission(): Boolean =
         VoicePermissionBridge.hasRecordAudioPermission(appContext)
 
-    fun requestPermission() {
+    fun requestPermission(): Boolean =
         VoicePermissionBridge.launchPermissionRequest(appContext)
-    }
+
+    fun openAppPermissionSettings(): Boolean =
+        VoicePermissionBridge.openAppDetailsSettings(appContext)
 }

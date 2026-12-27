@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Network Security Configuration for Mobile Agent.
+
+    Android's network_security_config XML only supports explicit domain names or single IP
+    literals in <domain-config> and does NOT support RFC1918/ULA CIDR blocks (such as
+    192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, or *.local) needed for user-configured local
+    Ollama/vLLM/LAN MCP servers and the optional LAN Phone MCP Server.
+
+    Therefore OS-level cleartext remains permitted in <base-config> for LAN IP reachability,
+    while app-level com.mobileagent.core.model.EndpointSecurityPolicy strictly blocks ALL
+    non-LAN / non-loopback http:// endpoints across every outbound LLM, ASR, and MCP client
+    as well as the configuration UI.
+-->
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <base-config
+        cleartextTrafficPermitted="true"
+        tools:ignore="InsecureBaseConfiguration">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

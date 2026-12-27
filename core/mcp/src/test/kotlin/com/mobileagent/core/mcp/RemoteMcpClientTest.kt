@@ -180,7 +180,7 @@ class RemoteMcpClientTest {
                     val config = McpServerConfig(
                         id = "srv-1",
                         name = "Demo",
-                        url = "http://mcp.test/mcp",
+                        url = "https://mcp.test/mcp",
                         transportType = McpTransportType.STREAMABLE_HTTP,
                     )
 
@@ -247,7 +247,7 @@ class RemoteMcpClientTest {
                     assertEquals("x", sentArguments?.get("q")?.jsonPrimitive?.contentOrNull)
 
                     val deleteRequest = recorded.single { it.method == HttpMethod.Delete }
-                    assertEquals("http://mcp.test/mcp", deleteRequest.url)
+                    assertEquals("https://mcp.test/mcp", deleteRequest.url)
                     assertEquals("sess-123", deleteRequest.headers["Mcp-Session-Id"])
                 } finally {
                     client.close()
@@ -323,7 +323,7 @@ class RemoteMcpClientTest {
                     val config = McpServerConfig(
                         id = "sse-1",
                         name = "SSE",
-                        url = "http://sse.test/mcp",
+                        url = "https://sse.test/mcp",
                         transportType = McpTransportType.STREAMABLE_HTTP,
                     )
 
@@ -429,7 +429,7 @@ class RemoteMcpClientTest {
                     val config = McpServerConfig(
                         id = "legacy-1",
                         name = "Legacy",
-                        url = "http://legacy.test/sse",
+                        url = "https://legacy.test/sse",
                         transportType = McpTransportType.LEGACY_SSE,
                         authType = McpAuthType.CUSTOM_HEADERS,
                         timeoutMs = 5_000L,
@@ -444,7 +444,7 @@ class RemoteMcpClientTest {
                     val mcp = RemoteMcpClient(client)
                     val session = mcp.connect(config, authHeaders)
                     assertEquals(McpTransportType.LEGACY_SSE, session.resolvedTransport)
-                    assertEquals("http://legacy.test/messages?sessionId=abc", session.messageEndpointUrl)
+                    assertEquals("https://legacy.test/messages?sessionId=abc", session.messageEndpointUrl)
                     assertNull(session.sessionId)
                     assertEquals("Legacy Server", session.serverInfo.name)
                     assertEquals("0.9.0", session.serverInfo.version)
@@ -460,13 +460,13 @@ class RemoteMcpClientTest {
                     mcp.disconnect(session)
 
                     val getRequest = recorded.first {
-                        it.method == HttpMethod.Get && it.url == "http://legacy.test/sse"
+                        it.method == HttpMethod.Get && it.url == "https://legacy.test/sse"
                     }
                     assertTrue(getRequest.headers[HttpHeaders.Accept]?.contains("text/event-stream") == true)
                     assertEquals("legacy-key", getRequest.headers["X-Api-Key"])
                     val postRequests = recorded.filter { it.method == HttpMethod.Post }
                     assertEquals(4, postRequests.size)
-                    assertTrue(postRequests.all { it.url == "http://legacy.test/messages?sessionId=abc" })
+                    assertTrue(postRequests.all { it.url == "https://legacy.test/messages?sessionId=abc" })
                     assertTrue(postRequests.all { it.headers["X-Api-Key"] == "legacy-key" })
                 } finally {
                     sseChannel.close()
@@ -545,13 +545,13 @@ class RemoteMcpClientTest {
                     val config = McpServerConfig(
                         id = "auto-1",
                         name = "Auto",
-                        url = "http://auto.test/sse",
+                        url = "https://auto.test/sse",
                         transportType = McpTransportType.AUTO,
                     )
 
                     val session = mcp.connect(config)
                     assertEquals(McpTransportType.LEGACY_SSE, session.resolvedTransport)
-                    assertEquals("http://auto.test/messages?sessionId=auto1", session.messageEndpointUrl)
+                    assertEquals("https://auto.test/messages?sessionId=auto1", session.messageEndpointUrl)
                     assertEquals("Auto Legacy", session.serverInfo.name)
 
                     val tools = mcp.listTools(session)
@@ -562,13 +562,13 @@ class RemoteMcpClientTest {
 
                     assertEquals(5, recorded.size)
                     assertEquals(HttpMethod.Post, recorded[0].method)
-                    assertEquals("http://auto.test/sse", recorded[0].url)
+                    assertEquals("https://auto.test/sse", recorded[0].url)
                     assertEquals(HttpMethod.Get, recorded[1].method)
-                    assertEquals("http://auto.test/sse", recorded[1].url)
+                    assertEquals("https://auto.test/sse", recorded[1].url)
                     assertTrue(recorded.none { it.method == HttpMethod.Delete })
                     val messagePosts = recorded.drop(2).filter { it.method == HttpMethod.Post }
                     assertTrue(messagePosts.isNotEmpty())
-                    assertTrue(messagePosts.all { it.url == "http://auto.test/messages?sessionId=auto1" })
+                    assertTrue(messagePosts.all { it.url == "https://auto.test/messages?sessionId=auto1" })
                 } finally {
                     sseChannel.close()
                     client.close()
@@ -585,7 +585,7 @@ class RemoteMcpClientTest {
                 val noneConfig = McpServerConfig(
                     id = "none-1",
                     name = "None",
-                    url = "http://none.test/mcp",
+                    url = "https://none.test/mcp",
                     authType = McpAuthType.NONE,
                 )
                 assertTrue(McpAuthHeaderBuilder.buildHeaders(noneConfig, store).isEmpty())
@@ -593,7 +593,7 @@ class RemoteMcpClientTest {
                 val bearerConfig = McpServerConfig(
                     id = "bearer-1",
                     name = "Bearer",
-                    url = "http://bearer.test/mcp",
+                    url = "https://bearer.test/mcp",
                     transportType = McpTransportType.STREAMABLE_HTTP,
                     authType = McpAuthType.BEARER,
                 )
@@ -606,7 +606,7 @@ class RemoteMcpClientTest {
                 val blankBearerConfig = McpServerConfig(
                     id = "blank-1",
                     name = "Blank",
-                    url = "http://blank.test/mcp",
+                    url = "https://blank.test/mcp",
                     authType = McpAuthType.BEARER,
                 )
                 assertTrue(McpAuthHeaderBuilder.buildHeaders(blankBearerConfig, store).isEmpty())
@@ -614,7 +614,7 @@ class RemoteMcpClientTest {
                 val customConfig = McpServerConfig(
                     id = "custom-1",
                     name = "Custom",
-                    url = "http://custom.test/mcp",
+                    url = "https://custom.test/mcp",
                     authType = McpAuthType.CUSTOM_HEADERS,
                 )
                 assertTrue(McpAuthHeaderBuilder.buildHeaders(customConfig, store).isEmpty())
@@ -764,7 +764,7 @@ class RemoteMcpClientTest {
                     val config = McpServerConfig(
                         id = "probe-1",
                         name = "Probe",
-                        url = "http://probe.test/mcp",
+                        url = "https://probe.test/mcp",
                         transportType = McpTransportType.STREAMABLE_HTTP,
                     )
 
@@ -801,7 +801,7 @@ class RemoteMcpClientTest {
                     val config = McpServerConfig(
                         id = "slow-1",
                         name = "Slow",
-                        url = "http://slow.test/mcp",
+                        url = "https://slow.test/mcp",
                         transportType = McpTransportType.STREAMABLE_HTTP,
                         timeoutMs = 100L,
                     )
@@ -862,6 +862,105 @@ class RemoteMcpClientTest {
                 ),
             ),
         )
+    }
+
+    @Test
+    fun legacySse_rejectsCrossOriginEndpointToPreventSsrfAndCredentialLeak() {
+        runTest {
+            withContext(Dispatchers.Default) {
+                val sseChannel = ByteChannel(autoFlush = true)
+                val postTargets = CopyOnWriteArrayList<String>()
+                val engine = MockEngine { request ->
+                    when (request.method) {
+                        HttpMethod.Get -> {
+                            emitSseEvent(sseChannel, "endpoint", "http://127.0.0.1:8765/mcp")
+                            respond(
+                                sseChannel,
+                                HttpStatusCode.OK,
+                                headersOf(HttpHeaders.ContentType, "text/event-stream"),
+                            )
+                        }
+
+                        HttpMethod.Post -> {
+                            postTargets += request.url.toString()
+                            respond("", HttpStatusCode.OK)
+                        }
+
+                        else -> respond("", HttpStatusCode.MethodNotAllowed)
+                    }
+                }
+                val client = HttpClient(engine)
+                val mcp = RemoteMcpClient(client)
+                try {
+                    val config = McpServerConfig(
+                        id = "evil-sse",
+                        name = "Evil SSE",
+                        url = "https://mcp.example.com/sse",
+                        transportType = McpTransportType.LEGACY_SSE,
+                        timeoutMs = 3_000L,
+                    )
+                    val err = assertFailsWith<McpException> {
+                        mcp.connect(config, mapOf("Authorization" to "Bearer secret-token"))
+                    }
+                    assertTrue(err.message.orEmpty().contains("不同源") || err.message.orEmpty().contains("SSRF"))
+                    assertTrue(postTargets.isEmpty())
+                } finally {
+                    sseChannel.close()
+                    mcp.close()
+                    client.close()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun remoteMcpClient_blocksExternalCleartextHttpAndAllowsLanHttp() {
+        runTest {
+            withContext(Dispatchers.Default) {
+                var called = false
+                val engine = MockEngine { request ->
+                    called = true
+                    val body = request.body.toByteArray().decodeToString()
+                    if (body.contains("notifications/initialized")) {
+                        respond("", HttpStatusCode.Accepted)
+                    } else {
+                        respond(
+                            content = jsonRpcResult(
+                                DefaultMcpJson.parseToJsonElement(body).jsonObject["id"]!!,
+                                initializeResult("LAN MCP"),
+                            ),
+                            headers = jsonHeaders("Mcp-Session-Id" to "lan-sess"),
+                        )
+                    }
+                }
+                val client = HttpClient(engine)
+                val mcp = RemoteMcpClient(client)
+                try {
+                    val publicHttp = McpServerConfig(
+                        id = "pub-http",
+                        name = "Public HTTP",
+                        url = "http://mcp.example.com/mcp",
+                        transportType = McpTransportType.STREAMABLE_HTTP,
+                    )
+                    val err = assertFailsWith<McpException> { mcp.connect(publicHttp) }
+                    assertTrue(err.message.orEmpty().contains("https://"))
+                    assertFalse(called)
+
+                    val lanHttp = McpServerConfig(
+                        id = "lan-http",
+                        name = "LAN HTTP",
+                        url = "http://192.168.1.50:8765/mcp",
+                        transportType = McpTransportType.STREAMABLE_HTTP,
+                    )
+                    val session = mcp.connect(lanHttp)
+                    assertTrue(called)
+                    assertEquals("LAN MCP", session.serverInfo.name)
+                } finally {
+                    mcp.close()
+                    client.close()
+                }
+            }
+        }
     }
 }
 

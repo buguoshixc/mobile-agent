@@ -33,8 +33,8 @@ internal object WindowSelectionPolicy {
         val thirdParty = usable.filter { it.packageName != ownPackage }
         return thirdParty.firstOrNull { it.isApplicationWindow && it.isActive }?.packageName
             ?: thirdParty.firstOrNull { it.isActive || it.isFocused }?.packageName
-            ?: thirdParty.firstOrNull { it.isApplicationWindow }?.packageName
             ?: usable.firstOrNull { it.packageName == ownPackage && it.isApplicationWindow && (it.isActive || it.isFocused) }?.packageName
+            ?: thirdParty.firstOrNull { it.isApplicationWindow }?.packageName
             ?: usable.firstOrNull { it.packageName == ownPackage && it.isApplicationWindow }?.packageName
     }
 }

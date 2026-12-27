@@ -65,6 +65,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,6 +82,7 @@ import com.mobileagent.app.ui.theme.appCardColors
 import com.mobileagent.app.ui.theme.appTintedCardBorder
 import com.mobileagent.app.ui.theme.appTopAppBarColors
 import com.mobileagent.core.model.ConnectionTestResult
+import com.mobileagent.core.model.EndpointSecurityPolicy
 import com.mobileagent.core.model.ModelPreset
 import com.mobileagent.core.model.ModelPresetCatalog
 import com.mobileagent.core.model.ModelPresetCategory
@@ -102,14 +104,17 @@ fun ModelsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
-    var editingProfile by remember { mutableStateOf<ModelProfile?>(null) }
-    var selectedPreset by remember { mutableStateOf<ModelPreset?>(null) }
-    var editingApiKey by remember { mutableStateOf("") }
-    var editingHeaders by remember { mutableStateOf("") }
-    var showEditor by remember { mutableStateOf(false) }
-    var showVoiceEditor by remember { mutableStateOf(false) }
-    var editingVoiceApiKey by remember { mutableStateOf("") }
-    var showGuiGuide by remember { mutableStateOf(false) }
+    var editingProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedPresetId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editingApiKey by rememberSaveable { mutableStateOf("") }
+    var editingHeaders by rememberSaveable { mutableStateOf("") }
+    var showEditor by rememberSaveable { mutableStateOf(false) }
+    var showVoiceEditor by rememberSaveable { mutableStateOf(false) }
+    var editingVoiceApiKey by rememberSaveable { mutableStateOf("") }
+    var showGuiGuide by rememberSaveable { mutableStateOf(false) }
+
+    val editingProfile = editingProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
+    val selectedPreset = selectedPresetId?.let { id -> ModelPresetCatalog.PRESETS.firstOrNull { it.id == id } }
 
     LaunchedEffect(uiState.message) {
         uiState.message?.let { msg ->
@@ -129,8 +134,8 @@ fun ModelsScreen(
         floatingActionButton = {
             FloatingActionButton(
                 onClick = {
-                    editingProfile = null
-                    selectedPreset = null
+                    editingProfileId = null
+                    selectedPresetId = null
                     editingApiKey = ""
                     editingHeaders = ""
                     viewModel.clearDraftTestResult()
@@ -207,8 +212,8 @@ fun ModelsScreen(
                     showGuiGuide = showGuiGuide,
                     onToggleGuiGuide = { showGuiGuide = !showGuiGuide },
                     onSelectPreset = { preset ->
-                        editingProfile = null
-                        selectedPreset = preset
+                        editingProfileId = null
+                        selectedPresetId = preset.id
                         editingApiKey = ""
                         editingHeaders = preset.defaultHeaders.entries.joinToString("\n") { "${it.key}: ${it.value}" }
                         viewModel.clearDraftTestResult()
@@ -311,8 +316,8 @@ fun ModelsScreen(
                     onEdit = {
                         scope.launch {
                             val (key, headers) = viewModel.loadSecrets(profile.id)
-                            editingProfile = profile
-                            selectedPreset = null
+                            editingProfileId = profile.id
+                            selectedPresetId = null
                             editingApiKey = key
                             editingHeaders = headers.entries.joinToString("\n") { "${it.key}: ${it.value}" }
                             viewModel.clearDraftTestResult()
@@ -351,20 +356,23 @@ fun ModelsScreen(
                 showEditor = false
             },
             onSave = { name, providerType, baseUrl, modelId, apiKey, supportsVision, maxCtx, headers, setPlanner, setVision ->
-                viewModel.saveProfile(
-                    existingId = editingProfile?.id,
-                    name = name,
-                    providerType = providerType,
-                    baseUrl = baseUrl,
-                    modelId = modelId,
-                    apiKey = apiKey,
-                    supportsVision = supportsVision,
-                    maxContextTokens = maxCtx,
-                    customHeaders = headers,
-                    setAsDefaultPlanner = setPlanner,
-                    setAsDefaultVision = setVision,
-                )
-                showEditor = false
+                if (
+                    viewModel.saveProfile(
+                        existingId = editingProfile?.id,
+                        name = name,
+                        providerType = providerType,
+                        baseUrl = baseUrl,
+                        modelId = modelId,
+                        apiKey = apiKey,
+                        supportsVision = supportsVision,
+                        maxContextTokens = maxCtx,
+                        customHeaders = headers,
+                        setAsDefaultPlanner = setPlanner,
+                        setAsDefaultVision = setVision,
+                    )
+                ) {
+                    showEditor = false
+                }
             },
         )
     }
@@ -376,8 +384,9 @@ fun ModelsScreen(
             profiles = profiles,
             onDismiss = { showVoiceEditor = false },
             onSave = { settings, apiKey ->
-                viewModel.saveVoiceSettings(settings, apiKey)
-                showVoiceEditor = false
+                if (viewModel.saveVoiceSettings(settings, apiKey)) {
+                    showVoiceEditor = false
+                }
             },
         )
     }
@@ -662,50 +671,60 @@ private fun ModelProfileEditorDialog(
         setAsDefaultVision: Boolean?,
     ) -> Unit,
 ) {
-    var activePreset by remember(initialProfile?.id, initialPreset?.id) {
-        mutableStateOf(initialPreset)
+    var activePresetId by rememberSaveable(initialProfile?.id, initialPreset?.id) {
+        mutableStateOf(initialPreset?.id)
     }
-    var providerType by remember(initialProfile?.id, initialPreset?.id) {
+    val activePreset = activePresetId?.let { id -> ModelPresetCatalog.PRESETS.firstOrNull { it.id == id } }
+    var providerType by rememberSaveable(initialProfile?.id, initialPreset?.id) {
         mutableStateOf(initialProfile?.providerType ?: initialPreset?.providerType ?: ProviderType.OPENAI_COMPATIBLE)
     }
-    var name by remember(initialProfile?.id, initialPreset?.id) {
+    var name by rememberSaveable(initialProfile?.id, initialPreset?.id) {
         mutableStateOf(initialProfile?.name ?: initialPreset?.displayName.orEmpty())
     }
-    var baseUrl by remember(initialProfile?.id, initialPreset?.id) {
+    var baseUrl by rememberSaveable(initialProfile?.id, initialPreset?.id) {
         mutableStateOf(initialProfile?.baseUrl ?: initialPreset?.baseUrl ?: providerType.defaultBaseUrl())
     }
-    var modelId by remember(initialProfile?.id, initialPreset?.id) {
+    var modelId by rememberSaveable(initialProfile?.id, initialPreset?.id) {
         mutableStateOf(initialProfile?.modelId ?: initialPreset?.recommendedModelId.orEmpty())
     }
-    var apiKey by remember(initialProfile?.id, initialPreset?.id) {
+    var apiKey by rememberSaveable(initialProfile?.id, initialPreset?.id) {
         mutableStateOf(initialApiKey)
     }
     var showApiKey by remember { mutableStateOf(false) }
-    var supportsVision by remember(initialProfile?.id, initialPreset?.id) {
+    var supportsVision by rememberSaveable(initialProfile?.id, initialPreset?.id) {
         mutableStateOf(initialProfile?.supportsVision ?: initialPreset?.supportsVision ?: true)
     }
-    var maxContextText by remember(initialProfile?.id, initialPreset?.id) {
+    var maxContextText by rememberSaveable(initialProfile?.id, initialPreset?.id) {
         mutableStateOf((initialProfile?.maxContextTokens ?: initialPreset?.maxContextTokens ?: 128_000).toString())
     }
-    var headersText by remember(initialProfile?.id, initialPreset?.id) {
+    var headersText by rememberSaveable(initialProfile?.id, initialPreset?.id) {
         mutableStateOf(initialHeadersText)
     }
-    var setAsDefaultPlanner by remember(initialProfile?.id, initialPreset?.id) {
+    var setAsDefaultPlanner by rememberSaveable(initialProfile?.id, initialPreset?.id) {
         mutableStateOf(
             initialProfile?.isDefaultPlanner
                 ?: initialPreset?.recommendedRole?.defaultPlanner
                 ?: !hasExistingProfiles,
         )
     }
-    var setAsDefaultVision by remember(initialProfile?.id, initialPreset?.id) {
+    var setAsDefaultVision by rememberSaveable(initialProfile?.id, initialPreset?.id) {
         mutableStateOf(
             initialProfile?.isDefaultVision
                 ?: ((initialPreset?.recommendedRole?.defaultVision ?: false) && (initialPreset?.supportsVision ?: false)),
         )
     }
 
+    val baseUrlError = remember(baseUrl) {
+        val trimmed = baseUrl.trim()
+        if (trimmed.isEmpty()) {
+            null
+        } else {
+            EndpointSecurityPolicy.validateEndpointUrl(trimmed).exceptionOrNull()?.message
+        }
+    }
+
     fun applyPreset(preset: ModelPreset) {
-        activePreset = preset
+        activePresetId = preset.id
         providerType = preset.providerType
         name = preset.displayName
         baseUrl = preset.baseUrl
@@ -814,6 +833,8 @@ private fun ModelProfileEditorDialog(
                     onValueChange = { baseUrl = it },
                     label = { Text("Base URL") },
                     singleLine = true,
+                    isError = baseUrlError != null,
+                    supportingText = baseUrlError?.let { err -> { Text(err) } },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -874,7 +895,7 @@ private fun ModelProfileEditorDialog(
                                 parseHeadersLines(headersText),
                             )
                         },
-                        enabled = !isTestingDraft && modelId.isNotBlank() && baseUrl.isNotBlank(),
+                        enabled = !isTestingDraft && modelId.isNotBlank() && baseUrl.isNotBlank() && baseUrlError == null,
                     ) {
                         if (isTestingDraft) {
                             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
@@ -963,7 +984,7 @@ private fun ModelProfileEditorDialog(
                         setAsDefaultVision && supportsVision,
                     )
                 },
-                enabled = modelId.isNotBlank() && baseUrl.isNotBlank(),
+                enabled = modelId.isNotBlank() && baseUrl.isNotBlank() && baseUrlError == null,
             ) {
                 Text("保存")
             }
@@ -995,17 +1016,29 @@ private fun VoiceSettingsEditorDialog(
     onDismiss: () -> Unit,
     onSave: (VoiceSettings, String?) -> Unit,
 ) {
-    var engineType by remember { mutableStateOf(initialSettings.engineType) }
-    var languageTag by remember { mutableStateOf(initialSettings.languageTag) }
-    var reuseProfileId by remember { mutableStateOf(initialSettings.reuseProfileId) }
-    var remoteBaseUrl by remember { mutableStateOf(initialSettings.remoteBaseUrl) }
-    var remoteModelId by remember { mutableStateOf(initialSettings.remoteModelId) }
-    var remotePrompt by remember { mutableStateOf(initialSettings.remotePrompt) }
-    var apiKey by remember { mutableStateOf(initialApiKey) }
+    var engineType by rememberSaveable { mutableStateOf(initialSettings.engineType) }
+    var languageTag by rememberSaveable { mutableStateOf(initialSettings.languageTag) }
+    var reuseProfileId by rememberSaveable { mutableStateOf(initialSettings.reuseProfileId) }
+    var remoteBaseUrl by rememberSaveable { mutableStateOf(initialSettings.remoteBaseUrl) }
+    var remoteModelId by rememberSaveable { mutableStateOf(initialSettings.remoteModelId) }
+    var remotePrompt by rememberSaveable { mutableStateOf(initialSettings.remotePrompt) }
+    var apiKey by rememberSaveable { mutableStateOf(initialApiKey) }
     var showApiKey by remember { mutableStateOf(false) }
 
     val compatibleProfiles = profiles.filter { isProfileCompatible(it, engineType) }
     val isRemote = engineType != VoiceEngineType.SYSTEM_SPEECH_RECOGNIZER
+    val remoteBaseUrlError = remember(remoteBaseUrl, isRemote) {
+        if (!isRemote) {
+            null
+        } else {
+            val trimmed = remoteBaseUrl.trim()
+            if (trimmed.isEmpty()) {
+                null
+            } else {
+                EndpointSecurityPolicy.validateEndpointUrl(trimmed).exceptionOrNull()?.message
+            }
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1094,6 +1127,8 @@ private fun VoiceSettingsEditorDialog(
                         onValueChange = { remoteBaseUrl = it },
                         label = { Text("远程 ASR Base URL") },
                         singleLine = true,
+                        isError = remoteBaseUrlError != null,
+                        supportingText = remoteBaseUrlError?.let { err -> { Text(err) } },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
@@ -1164,6 +1199,7 @@ private fun VoiceSettingsEditorDialog(
                 enabled = languageTag.isNotBlank() && (
                     !isRemote || (
                         remoteBaseUrl.isNotBlank() &&
+                            remoteBaseUrlError == null &&
                             remoteModelId.isNotBlank() &&
                             (apiKey.isNotBlank() || reuseProfileId != null)
                         )

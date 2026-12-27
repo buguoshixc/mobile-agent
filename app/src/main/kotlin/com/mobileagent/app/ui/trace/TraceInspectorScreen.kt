@@ -190,10 +190,10 @@ fun TraceInspectorScreen(
                     }
                     IconButton(
                         onClick = {
-                            val exported = viewModel.buildExportJson()
-                            if (exported != null) {
-                                clipboard.setText(AnnotatedString(exported))
-                                scope.launch {
+                            scope.launch {
+                                val exported = viewModel.buildExportJson()
+                                if (exported != null) {
+                                    clipboard.setText(AnnotatedString(exported))
                                     snackbarHostState.showSnackbar("已复制脱敏 JSON 排错日志到剪贴板")
                                 }
                             }

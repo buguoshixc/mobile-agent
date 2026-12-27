@@ -6,7 +6,6 @@ interface IShizukuAutomationService {
     // AIDL requires either every method or no method to declare a transaction id. All methods use
     // explicit ids so destroy() can keep Shizuku's reserved id 16777114.
     void destroy() = 16777114;
-    String execCommand(String command) = 1;
     byte[] takeScreenshotPng() = 2;
     String dumpUiHierarchyXml() = 3;
     boolean tap(int x, int y) = 4;
@@ -32,4 +31,5 @@ interface IShizukuAutomationService {
     String getForegroundComponentForDisplay(int displayId) = 22;
     boolean bringAppToMainDisplay(String packageName) = 23;
     String getLastVirtualDisplayError() = 24;
+    ParcelFileDescriptor dumpUiHierarchyPfdForDisplay(int displayId) = 25;
 }

@@ -346,4 +346,42 @@ class RemoteAsrClientTest {
             client.close()
         }
     }
+
+    @Test
+    fun transcribeBlocksExternalCleartextHttpAndSanitizesFilename() = runTest {
+        var capturedBody = ""
+        val engine = MockEngine { request ->
+            capturedBody = request.body.toByteArray().decodeToString()
+            respond("""{"text":"ok"}""", HttpStatusCode.OK)
+        }
+        val client = HttpClient(engine)
+        try {
+            val blocked = RemoteAsrClient(client).transcribe(
+                RemoteAsrRequest(
+                    audioBytes = byteArrayOf(1, 2),
+                    engineType = VoiceEngineType.REMOTE_OPENAI_WHISPER,
+                    baseUrl = "http://api.openai.com/v1",
+                    modelId = "whisper-1",
+                    apiKey = "sk-test",
+                ),
+            )
+            assertTrue(blocked.isFailure)
+            assertTrue(blocked.exceptionOrNull()?.message.orEmpty().contains("https://"))
+
+            val ok = RemoteAsrClient(client).transcribe(
+                RemoteAsrRequest(
+                    audioBytes = byteArrayOf(1, 2),
+                    fileName = "bad\"\r\nX-Injected: yes.wav",
+                    engineType = VoiceEngineType.REMOTE_OPENAI_WHISPER,
+                    baseUrl = "http://192.168.1.50:8000/v1",
+                    modelId = "whisper-1",
+                    apiKey = "sk-test",
+                ),
+            )
+            assertTrue(ok.isSuccess)
+            assertFalse(capturedBody.contains("\r\nX-Injected:"))
+        } finally {
+            client.close()
+        }
+    }
 }

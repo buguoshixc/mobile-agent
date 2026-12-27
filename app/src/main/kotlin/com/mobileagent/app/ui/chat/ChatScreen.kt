@@ -86,12 +86,13 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -107,11 +108,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.mobileagent.app.overlay.InAppDialogHostTracker
 import com.mobileagent.app.service.AgentForegroundService
 import com.mobileagent.app.voice.VoicePermissionBridge
 import com.mobileagent.core.model.ApprovalRequest
@@ -140,41 +137,18 @@ fun ChatScreen(
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val runState by viewModel.runUiState.collectAsStateWithLifecycle()
     val profiles by viewModel.modelProfiles.collectAsStateWithLifecycle()
-    val pendingApproval by viewModel.pendingApproval.collectAsStateWithLifecycle()
-    val pendingTakeover by viewModel.pendingTakeover.collectAsStateWithLifecycle()
     val enabledMcpServers by viewModel.enabledMcpServers.collectAsStateWithLifecycle()
     val selectedMcpServerIds by viewModel.selectedMcpServerIds.collectAsStateWithLifecycle()
     val macroSkills by viewModel.macroSkills.collectAsStateWithLifecycle()
     val floatingBallEnabled by viewModel.floatingBallEnabled.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
 
-    DisposableEffect(lifecycleOwner) {
-        val isResumedNow = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-        InAppDialogHostTracker.setChatDialogHostActive(isResumedNow)
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> InAppDialogHostTracker.setChatDialogHostActive(true)
-                Lifecycle.Event.ON_PAUSE,
-                Lifecycle.Event.ON_STOP,
-                Lifecycle.Event.ON_DESTROY,
-                -> InAppDialogHostTracker.setChatDialogHostActive(false)
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            InAppDialogHostTracker.setChatDialogHostActive(false)
-        }
-    }
-
-    var inputText by remember { mutableStateOf("") }
+    var inputText by rememberSaveable { mutableStateOf("") }
     var showSessionMenu by remember { mutableStateOf(false) }
     var showMacroMenu by remember { mutableStateOf(false) }
     var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
-    var renameDraft by remember { mutableStateOf("") }
+    var renameDraft by rememberSaveable { mutableStateOf("") }
     var overlayPermissionMessage by remember { mutableStateOf<String?>(null) }
     var voiceReadyHint by remember { mutableStateOf<String?>(null) }
     var micPressed by remember { mutableStateOf(false) }
@@ -184,6 +158,7 @@ fun ChatScreen(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
+            AgentForegroundService.refreshForegroundServiceTypeIfRunning(context)
             viewModel.clearVoiceState()
             voiceReadyHint = "麦克风权限已授予，按住麦克风按钮开始说话"
         } else {
@@ -220,11 +195,30 @@ fun ChatScreen(
     val activeSession = sessions.firstOrNull { it.id == activeSessionId }
     val plannerProfile = profiles.firstOrNull { it.isDefaultPlanner } ?: profiles.firstOrNull()
     val listState = rememberLazyListState()
+    val isNearBottom by remember {
+        derivedStateOf {
+            val layoutInfo = listState.layoutInfo
+            val totalItems = layoutInfo.totalItemsCount
+            if (totalItems <= 1) {
+                true
+            } else {
+                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                lastVisible >= totalItems - 2
+            }
+        }
+    }
 
-    LaunchedEffect(messages.size, runState.streamingText.length, runState.liveSteps.size) {
+    LaunchedEffect(messages.size) {
         val total = messages.size + (if (runState.isRunning) 1 else 0)
         if (total > 0) {
             listState.animateScrollToItem(total - 1)
+        }
+    }
+
+    LaunchedEffect(runState.streamingText.length, runState.liveSteps.size) {
+        val total = messages.size + (if (runState.isRunning) 1 else 0)
+        if (total > 0 && isNearBottom && !listState.isScrollInProgress) {
+            listState.scrollToItem(total - 1)
         }
     }
 
@@ -751,8 +745,9 @@ fun ChatScreen(
                         FilledIconButton(
                             onClick = {
                                 val toSend = inputText
-                                inputText = ""
-                                viewModel.sendMessage(toSend)
+                                if (viewModel.sendMessage(toSend)) {
+                                    inputText = ""
+                                }
                             },
                             enabled = inputText.isNotBlank(),
                             modifier = Modifier
@@ -773,24 +768,6 @@ fun ChatScreen(
                 }
             }
         }
-    }
-
-    pendingApproval?.let { req ->
-        HighRiskApprovalDialog(
-            request = req,
-            onApprove = { viewModel.respondApproval(approved = true) },
-            onDeny = { reason -> viewModel.respondApproval(approved = false, reason = reason) },
-        )
-    }
-
-    pendingTakeover?.let { req ->
-        HumanTakeoverDialog(
-            request = req,
-            isVirtualDisplayActive = runState.displaySession.isVirtualDisplayActive,
-            onBringToMainScreen = { viewModel.bringTargetAppToMainScreen() },
-            onResume = { note -> viewModel.respondTakeover(resumed = true, userNote = note) },
-            onCancel = { viewModel.respondTakeover(resumed = false) },
-        )
     }
 
     renamingSession?.let { target ->
@@ -1410,7 +1387,7 @@ private fun LiveRunCard(
 }
 
 @Composable
-private fun HighRiskApprovalDialog(
+internal fun HighRiskApprovalDialog(
     request: ApprovalRequest,
     onApprove: () -> Unit,
     onDeny: (String?) -> Unit,
@@ -1503,7 +1480,7 @@ private fun VoiceState.isVoiceUiActive(): Boolean =
         this is VoiceState.Error
 
 @Composable
-private fun HumanTakeoverDialog(
+internal fun HumanTakeoverDialog(
     request: TakeoverRequest,
     isVirtualDisplayActive: Boolean = false,
     onBringToMainScreen: () -> Unit = {},

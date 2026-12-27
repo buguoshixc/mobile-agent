@@ -1,5 +1,11 @@
 package com.mobileagent.app.ui.mcp
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.os.PersistableBundle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -71,8 +77,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -87,6 +92,7 @@ import com.mobileagent.app.ui.theme.appSegmentedButtonColors
 import com.mobileagent.app.ui.theme.appTintedCardBorder
 import com.mobileagent.app.ui.theme.appTopAppBarColors
 import com.mobileagent.app.ui.models.parseHeadersLines
+import com.mobileagent.core.model.EndpointSecurityPolicy
 import com.mobileagent.core.model.McpAuthType
 import com.mobileagent.core.model.McpConnectionTestResult
 import com.mobileagent.core.model.McpServerConfig
@@ -119,14 +125,16 @@ fun McpScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
     val snackbarHostState = remember { SnackbarHostState() }
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var selectedTab by rememberSaveable { mutableStateOf(McpTab.REMOTE_CLIENT) }
-    var editingServer by remember { mutableStateOf<McpServerConfig?>(null) }
-    var editingBearer by remember { mutableStateOf("") }
-    var editingHeaders by remember { mutableStateOf("") }
-    var showEditor by remember { mutableStateOf(false) }
+    var editingServerId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editingBearer by rememberSaveable { mutableStateOf("") }
+    var editingHeaders by rememberSaveable { mutableStateOf("") }
+    var showEditor by rememberSaveable { mutableStateOf(false) }
+
+    val editingServer = editingServerId?.let { id -> servers.firstOrNull { it.id == id } }
 
     val exposedPhoneTools = remember { viewModel.listExposedPhoneTools() }
 
@@ -149,7 +157,7 @@ fun McpScreen(
             if (selectedTab == McpTab.REMOTE_CLIENT) {
                 FloatingActionButton(
                     onClick = {
-                        editingServer = null
+                        editingServerId = null
                         editingBearer = ""
                         editingHeaders = ""
                         showEditor = true
@@ -197,7 +205,7 @@ fun McpScreen(
                             description = "支持 Streamable HTTP 或 Legacy HTTP+SSE 协议，接入后 Agent 可直接调用外部工具服务。",
                             actionLabel = "添加远程 MCP Server",
                             onAction = {
-                                editingServer = null
+                                editingServerId = null
                                 editingBearer = ""
                                 editingHeaders = ""
                                 showEditor = true
@@ -218,7 +226,7 @@ fun McpScreen(
                         onEdit = {
                             scope.launch {
                                 val (token, headers) = viewModel.loadServerSecrets(server.id)
-                                editingServer = server
+                                editingServerId = server.id
                                 editingBearer = token
                                 editingHeaders = headers.entries.joinToString("\n") { "${it.key}: ${it.value}" }
                                 showEditor = true
@@ -252,14 +260,14 @@ fun McpScreen(
                         onRegenerateToken = viewModel::regeneratePhoneServerToken,
                         onCopyToken = {
                             if (phoneToken.isNotBlank()) {
-                                clipboard.setText(AnnotatedString(phoneToken))
-                                viewModel.notifyBanner("已复制 Bearer Token")
+                                copySensitiveToClipboard(context, "Phone MCP Bearer Token", phoneToken)
+                                viewModel.notifyBanner("已复制 Bearer Token（已标记敏感内容）")
                             }
                         },
                         onCopyClientConfig = {
                             scope.launch {
                                 val json = viewModel.buildPhoneClientConfigJson()
-                                clipboard.setText(AnnotatedString(json))
+                                copySensitiveToClipboard(context, "Phone MCP Client Config", json)
                                 viewModel.notifyBanner("已复制标准 MCP 客户端配置 JSON（支持 Claude Code / Cursor / Antigravity）")
                             }
                         },
@@ -279,17 +287,20 @@ fun McpScreen(
             initialHeadersText = editingHeaders,
             onDismiss = { showEditor = false },
             onSave = { name, url, transport, auth, timeoutMs, bearer, headers ->
-                viewModel.saveServer(
-                    existingId = editingServer?.id,
-                    name = name,
-                    url = url,
-                    transportType = transport,
-                    authType = auth,
-                    timeoutMs = timeoutMs,
-                    bearerToken = bearer,
-                    customHeaders = headers,
-                )
-                showEditor = false
+                if (
+                    viewModel.saveServer(
+                        existingId = editingServer?.id,
+                        name = name,
+                        url = url,
+                        transportType = transport,
+                        authType = auth,
+                        timeoutMs = timeoutMs,
+                        bearerToken = bearer,
+                        customHeaders = headers,
+                    )
+                ) {
+                    showEditor = false
+                }
             },
         )
     }
@@ -877,13 +888,22 @@ private fun McpServerEditorDialog(
         headers: Map<String, String>?,
     ) -> Unit,
 ) {
-    var name by remember { mutableStateOf(initial?.name ?: "") }
-    var url by remember { mutableStateOf(initial?.url ?: "") }
-    var transport by remember { mutableStateOf(initial?.transportType ?: McpTransportType.AUTO) }
-    var auth by remember { mutableStateOf(initial?.authType ?: McpAuthType.NONE) }
-    var timeoutText by remember { mutableStateOf((initial?.timeoutMs ?: 30_000L).toString()) }
-    var bearer by remember { mutableStateOf(initialBearer) }
-    var headersText by remember { mutableStateOf(initialHeadersText) }
+    var name by rememberSaveable(initial?.id) { mutableStateOf(initial?.name ?: "") }
+    var url by rememberSaveable(initial?.id) { mutableStateOf(initial?.url ?: "") }
+    var transport by rememberSaveable(initial?.id) { mutableStateOf(initial?.transportType ?: McpTransportType.AUTO) }
+    var auth by rememberSaveable(initial?.id) { mutableStateOf(initial?.authType ?: McpAuthType.NONE) }
+    var timeoutText by rememberSaveable(initial?.id) { mutableStateOf((initial?.timeoutMs ?: 30_000L).toString()) }
+    var bearer by rememberSaveable(initial?.id) { mutableStateOf(initialBearer) }
+    var headersText by rememberSaveable(initial?.id) { mutableStateOf(initialHeadersText) }
+
+    val urlError = remember(url) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) {
+            null
+        } else {
+            EndpointSecurityPolicy.validateEndpointUrl(trimmed).exceptionOrNull()?.message
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -909,6 +929,8 @@ private fun McpServerEditorDialog(
                     label = { Text("远程 Endpoint URL") },
                     placeholder = { Text("https://example.com/mcp") },
                     singleLine = true,
+                    isError = urlError != null,
+                    supportingText = urlError?.let { err -> { Text(err) } },
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -981,7 +1003,7 @@ private fun McpServerEditorDialog(
                         if (auth == McpAuthType.CUSTOM_HEADERS) parseHeadersLines(headersText) else null,
                     )
                 },
-                enabled = url.isNotBlank() && name.isNotBlank(),
+                enabled = url.isNotBlank() && urlError == null && name.isNotBlank(),
             ) {
                 Text("保存")
             }
@@ -992,4 +1014,15 @@ private fun McpServerEditorDialog(
             }
         },
     )
+}
+
+private fun copySensitiveToClipboard(context: Context, label: String, text: String) {
+    val manager = context.getSystemService(ClipboardManager::class.java) ?: return
+    val clip = ClipData.newPlainText(label, text)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        clip.description.extras = PersistableBundle().apply {
+            putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+        }
+    }
+    manager.setPrimaryClip(clip)
 }

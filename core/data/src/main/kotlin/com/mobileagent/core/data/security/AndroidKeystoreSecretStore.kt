@@ -2,6 +2,7 @@ package com.mobileagent.core.data.security
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import com.mobileagent.core.model.SecretStore
@@ -11,6 +12,8 @@ import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import java.security.KeyStore
+import java.security.UnrecoverableEntryException
+import java.security.UnrecoverableKeyException
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -19,23 +22,25 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal interface SecretStorageBackend {
     fun getString(key: String): String?
-    fun putString(key: String, value: String)
-    fun remove(key: String)
+    fun putString(key: String, value: String): Boolean
+    fun remove(key: String): Boolean
 }
 
 internal interface SecretCipherEngine {
     fun encrypt(plainBytes: ByteArray): String
     fun decrypt(encoded: String): ByteArray
     fun resetKey()
+    fun isPermanentKeyInvalidation(error: Throwable): Boolean = false
 }
 
 /**
  * 基于 Android Keystore（AES-256-GCM）的本地敏感凭据加密存储，用于保护模型 API Key 与 MCP 鉴权 Headers。
  *
  * 真机容错策略：
- * 1. 当 Keystore 密钥失效/损坏（如锁屏变更、系统升级或 TEE 异常）导致加密失败时，自动删除损坏别名并重建密钥重试一次；
- * 2. 若底层 Keystore 仍完全不可用，则安全降级至仅内存会话缓存，绝不以明文落盘且不导致启动或保存闪退；
- * 3. 读取到损坏或旧密钥加密的不可解密数据时返回 null，避免启动即崩溃。
+ * 1. 读取（decrypt）路径仅查找已有密钥，绝不删除或重建 Keystore 别名，避免瞬态锁屏/TEE 异常误删主密钥；
+ * 2. 写入（encrypt）路径仅在明确的永久密钥失效异常（KeyPermanentlyInvalidatedException / UnrecoverableKeyException）
+ *    时才重置密钥别名并重试一次，瞬态错误安全降级至内存缓存而不破坏其余已存密文；
+ * 3. 落盘写入使用同步 `commit()` 校验结果，若 Keystore 或磁盘写入失败则安全降级至仅内存会话缓存，绝不以明文落盘。
  */
 class AndroidKeystoreSecretStore internal constructor(
     private val storage: SecretStorageBackend,
@@ -61,41 +66,44 @@ class AndroidKeystoreSecretStore internal constructor(
         private set
 
     override suspend fun putSecret(key: String, value: String): Unit = withContext(Dispatchers.IO) {
-        if (value.isEmpty()) {
-            memoryFallback.remove(key)
-            runCatching { storage.remove(key) }
-            return@withContext
-        }
-        val plainBytes = value.toByteArray(Charsets.UTF_8)
-        val encrypted = encryptWithSelfHealing(plainBytes)
-        if (encrypted != null) {
-            memoryFallback.remove(key)
-            val persisted = runCatching { storage.putString(key, encrypted) }.isSuccess
-            if (persisted) {
-                isDegradedToMemoryOnly = false
-                return@withContext
+        synchronized(cryptoLock) {
+            if (value.isEmpty()) {
+                memoryFallback.remove(key)
+                runCatching { storage.remove(key) }
+                isDegradedToMemoryOnly = memoryFallback.isNotEmpty()
+                return@synchronized
             }
+            val plainBytes = value.toByteArray(Charsets.UTF_8)
+            val encrypted = encryptWithSelfHealingLocked(plainBytes)
+            if (encrypted != null) {
+                val persisted = runCatching { storage.putString(key, encrypted) }.getOrDefault(false)
+                if (persisted) {
+                    memoryFallback.remove(key)
+                    isDegradedToMemoryOnly = memoryFallback.isNotEmpty()
+                    return@synchronized
+                }
+            }
+            // Keystore 或持久化层不可用：安全降级至仅内存缓存，避免明文落盘和崩溃。
+            memoryFallback[key] = value
+            runCatching { storage.remove(key) }
+            isDegradedToMemoryOnly = true
         }
-        // Keystore 或持久化层不可用：安全降级至仅内存缓存，避免明文落盘和崩溃。
-        isDegradedToMemoryOnly = true
-        memoryFallback[key] = value
-        runCatching { storage.remove(key) }
-        Unit
     }
 
     override suspend fun getSecret(key: String): String? = withContext(Dispatchers.IO) {
-        memoryFallback[key]?.let { return@withContext it }
-        val raw = runCatching { storage.getString(key) }.getOrNull() ?: return@withContext null
-        val decrypted = synchronized(cryptoLock) {
+        synchronized(cryptoLock) {
+            memoryFallback[key]?.let { return@synchronized it }
+            val raw = runCatching { storage.getString(key) }.getOrNull() ?: return@synchronized null
             runCatching { cipherEngine.decrypt(raw).toString(Charsets.UTF_8) }.getOrNull()
         }
-        decrypted
     }
 
     override suspend fun removeSecret(key: String): Unit = withContext(Dispatchers.IO) {
-        memoryFallback.remove(key)
-        runCatching { storage.remove(key) }
-        Unit
+        synchronized(cryptoLock) {
+            memoryFallback.remove(key)
+            runCatching { storage.remove(key) }
+            isDegradedToMemoryOnly = memoryFallback.isNotEmpty()
+        }
     }
 
     override suspend fun putHeaders(key: String, headers: Map<String, String>) {
@@ -116,30 +124,34 @@ class AndroidKeystoreSecretStore internal constructor(
         removeSecret(key)
     }
 
-    private fun encryptWithSelfHealing(plainBytes: ByteArray): String? = synchronized(cryptoLock) {
+    private fun encryptWithSelfHealingLocked(plainBytes: ByteArray): String? {
         val firstTry = runCatching { cipherEngine.encrypt(plainBytes) }
-        if (firstTry.isSuccess) return@synchronized firstTry.getOrNull()
+        if (firstTry.isSuccess) return firstTry.getOrNull()
 
-        // 密钥可能因锁屏重置或系统升级失效：重置别名并重试一次。
-        runCatching { cipherEngine.resetKey() }
-        runCatching { cipherEngine.encrypt(plainBytes) }.getOrNull()
+        val error = firstTry.exceptionOrNull()
+        if (error != null && cipherEngine.isPermanentKeyInvalidation(error)) {
+            // 仅在明确密钥永久失效/不可恢复时重置别名并重试一次，避免瞬态错误误删主密钥导致所有凭据丢失。
+            runCatching { cipherEngine.resetKey() }
+            return runCatching { cipherEngine.encrypt(plainBytes) }.getOrNull()
+        }
+        return null
     }
 
     private class SharedPreferencesSecretStorage(
         context: Context,
         prefsName: String,
     ) : SecretStorageBackend {
-        private val prefs = context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        private val prefs by lazy {
+            context.applicationContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        }
 
         override fun getString(key: String): String? = prefs.getString(key, null)
 
-        override fun putString(key: String, value: String) {
-            prefs.edit().putString(key, value).apply()
-        }
+        override fun putString(key: String, value: String): Boolean =
+            prefs.edit().putString(key, value).commit()
 
-        override fun remove(key: String) {
-            prefs.edit().remove(key).apply()
-        }
+        override fun remove(key: String): Boolean =
+            prefs.edit().remove(key).commit()
     }
 
     private class AndroidKeystoreCipherEngine(
@@ -172,8 +184,10 @@ class AndroidKeystoreSecretStore internal constructor(
             }
             val iv = combined.copyOfRange(1, 1 + ivLength)
             val cipherBytes = combined.copyOfRange(1 + ivLength, combined.size)
+            val key = getExistingKey()
+                ?: throw IllegalStateException("Keystore key '$keyAlias' is not available")
             val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
             return cipher.doFinal(cipherBytes)
         }
 
@@ -184,13 +198,34 @@ class AndroidKeystoreSecretStore internal constructor(
             }
         }
 
+        override fun isPermanentKeyInvalidation(error: Throwable): Boolean {
+            var current: Throwable? = error
+            var depth = 0
+            while (current != null && depth < 8) {
+                if (current is KeyPermanentlyInvalidatedException ||
+                    current is UnrecoverableKeyException ||
+                    current is UnrecoverableEntryException
+                ) {
+                    return true
+                }
+                current = current.cause
+                depth++
+            }
+            return false
+        }
+
+        private fun getExistingKey(): SecretKey? {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (!keyStore.containsAlias(keyAlias)) return null
+            return keyStore.getKey(keyAlias, null) as? SecretKey
+        }
+
         private fun getOrCreateKey(): SecretKey {
             val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val existing = runCatching { keyStore.getKey(keyAlias, null) as? SecretKey }.getOrNull()
-            if (existing != null) return existing
-
-            if (runCatching { keyStore.containsAlias(keyAlias) }.getOrDefault(false)) {
-                runCatching { keyStore.deleteEntry(keyAlias) }
+            if (keyStore.containsAlias(keyAlias)) {
+                val existing = keyStore.getKey(keyAlias, null) as? SecretKey
+                if (existing != null) return existing
+                throw UnrecoverableKeyException("Existing Keystore alias '$keyAlias' returned non-SecretKey")
             }
 
             val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)

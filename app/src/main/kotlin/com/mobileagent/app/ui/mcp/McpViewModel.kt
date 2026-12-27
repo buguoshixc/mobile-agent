@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.mobileagent.app.runtime.McpRuntimeManager
 import com.mobileagent.app.runtime.PhoneMcpServerManager
 import com.mobileagent.core.data.repository.McpConfigRepository
+import com.mobileagent.core.model.EndpointSecurityPolicy
 import com.mobileagent.core.model.McpAuthType
 import com.mobileagent.core.model.McpConnectionTestResult
 import com.mobileagent.core.model.McpServerConfig
@@ -14,6 +15,8 @@ import com.mobileagent.core.model.PhoneMcpServerConfig
 import com.mobileagent.core.model.PhoneMcpServerStatus
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolRiskOverride
+import com.mobileagent.core.model.TraceSanitizer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -59,70 +62,129 @@ class McpViewModel(
     fun togglePhoneMcpServer(enable: Boolean) {
         viewModelScope.launch {
             _uiState.update { it.copy(phoneServerBusy = true) }
-            if (enable) {
-                val result = phoneMcpServerManager.startServer()
-                _uiState.update { state ->
-                    state.copy(
-                        phoneServerBusy = false,
-                        statusBanner = result.fold(
-                            onSuccess = { st ->
-                                "手机 MCP Server 已启动：${st.endpointUrl}"
-                            },
-                            onFailure = { err ->
-                                "启动手机 MCP Server 失败：${err.message ?: "未知错误"}"
-                            },
-                        ),
-                    )
+            try {
+                if (enable) {
+                    val result = phoneMcpServerManager.startServer()
+                    _uiState.update { state ->
+                        state.copy(
+                            statusBanner = result.fold(
+                                onSuccess = { st ->
+                                    "手机 MCP Server 已启动：${st.endpointUrl}"
+                                },
+                                onFailure = { err ->
+                                    "启动手机 MCP Server 失败：${err.message ?: "未知错误"}"
+                                },
+                            ),
+                        )
+                    }
+                } else {
+                    phoneMcpServerManager.stopServer(updatePreference = true)
+                    _uiState.update {
+                        it.copy(statusBanner = "已关闭手机 MCP Server")
+                    }
                 }
-            } else {
-                phoneMcpServerManager.stopServer(updatePreference = true)
-                _uiState.update {
-                    it.copy(
-                        phoneServerBusy = false,
-                        statusBanner = "已关闭手机 MCP Server",
-                    )
-                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "操作手机 MCP Server 失败：$msg") }
+            } finally {
+                _uiState.update { it.copy(phoneServerBusy = false) }
             }
         }
     }
 
     fun updatePhoneServerPort(port: Int) {
         viewModelScope.launch {
-            phoneMcpServerManager.updateConfig(port = port)
-            _uiState.update { it.copy(statusBanner = "已更新监听端口为 $port") }
+            _uiState.update { it.copy(phoneServerBusy = true) }
+            try {
+                val result = phoneMcpServerManager.updateConfig(port = port)
+                _uiState.update {
+                    it.copy(
+                        statusBanner = result.fold(
+                            onSuccess = { "已更新监听端口为 $port" },
+                            onFailure = { err -> "更新端口并重启失败：${err.message ?: "未知错误"}" },
+                        ),
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "更新监听端口失败：$msg") }
+            } finally {
+                _uiState.update { it.copy(phoneServerBusy = false) }
+            }
         }
     }
 
     fun togglePhoneServerMdns(enabled: Boolean) {
         viewModelScope.launch {
-            phoneMcpServerManager.updateConfig(mdnsEnabled = enabled)
-            _uiState.update {
-                it.copy(
-                    statusBanner = if (enabled) "已开启 mDNS/NSD 局域网服务发现" else "已关闭 mDNS/NSD 发现",
-                )
+            _uiState.update { it.copy(phoneServerBusy = true) }
+            try {
+                val result = phoneMcpServerManager.updateConfig(mdnsEnabled = enabled)
+                _uiState.update {
+                    it.copy(
+                        statusBanner = result.fold(
+                            onSuccess = {
+                                if (enabled) "已开启 mDNS/NSD 局域网服务发现" else "已关闭 mDNS/NSD 发现"
+                            },
+                            onFailure = { err -> "更新 mDNS 设置并重启失败：${err.message ?: "未知错误"}" },
+                        ),
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "更新 mDNS 设置失败：$msg") }
+            } finally {
+                _uiState.update { it.copy(phoneServerBusy = false) }
             }
         }
     }
 
     fun togglePhoneServerVirtualDisplay(enabled: Boolean) {
         viewModelScope.launch {
-            phoneMcpServerManager.updateConfig(useVirtualDisplay = enabled)
-            _uiState.update {
-                it.copy(
-                    statusBanner = if (enabled) {
-                        "已开启远程 MCP 虚拟屏模式（Shizuku 不可用时自动回退主屏）"
-                    } else {
-                        "已切换为远程 MCP 主屏模式"
-                    },
-                )
+            _uiState.update { it.copy(phoneServerBusy = true) }
+            try {
+                val result = phoneMcpServerManager.updateConfig(useVirtualDisplay = enabled)
+                _uiState.update {
+                    it.copy(
+                        statusBanner = result.fold(
+                            onSuccess = {
+                                if (enabled) {
+                                    "已开启远程 MCP 虚拟屏模式（Shizuku 不可用时自动回退主屏）"
+                                } else {
+                                    "已切换为远程 MCP 主屏模式"
+                                }
+                            },
+                            onFailure = { err -> "切换远程 MCP 显示模式失败：${err.message ?: "未知错误"}" },
+                        ),
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "切换远程 MCP 显示模式失败：$msg") }
+            } finally {
+                _uiState.update { it.copy(phoneServerBusy = false) }
             }
         }
     }
 
     fun regeneratePhoneServerToken() {
         viewModelScope.launch {
-            phoneMcpServerManager.regenerateToken()
-            _uiState.update { it.copy(statusBanner = "已重新生成并加密保存 Bearer Token，请更新桌面端配置") }
+            try {
+                phoneMcpServerManager.regenerateToken()
+                _uiState.update { it.copy(statusBanner = "已重新生成并加密保存 Bearer Token，请更新桌面端配置") }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "重置 Token 失败：$msg") }
+            }
         }
     }
 
@@ -150,26 +212,45 @@ class McpViewModel(
         timeoutMs: Long,
         bearerToken: String?,
         customHeaders: Map<String, String>?,
-    ) {
-        viewModelScope.launch {
-            val existing = existingId?.let { id -> servers.value.firstOrNull { it.id == id } }
-            val serverId = existing?.id ?: generateReadableServerId(name)
-            val config = McpServerConfig(
-                id = serverId,
-                name = name.trim().ifBlank { serverId },
-                url = url.trim(),
-                transportType = transportType,
-                authType = authType,
-                enabled = existing?.enabled ?: true,
-                timeoutMs = timeoutMs.coerceIn(3_000L, 120_000L),
-                lastLatencyMs = existing?.lastLatencyMs,
-                lastError = existing?.lastError,
-                createdAt = existing?.createdAt ?: System.currentTimeMillis(),
-                updatedAt = System.currentTimeMillis(),
-            )
-            repository.saveServer(config, bearerToken = bearerToken, customHeaders = customHeaders)
-            _uiState.update { it.copy(statusBanner = "已保存 MCP Server：${config.name}") }
+    ): Boolean {
+        val urlValidation = EndpointSecurityPolicy.validateEndpointUrl(url.trim())
+        if (urlValidation.isFailure) {
+            _uiState.update {
+                it.copy(
+                    statusBanner = urlValidation.exceptionOrNull()?.message
+                        ?: "Endpoint URL 不合法：外部地址必须使用 https://",
+                )
+            }
+            return false
         }
+        val validatedUrl = urlValidation.getOrThrow()
+        viewModelScope.launch {
+            try {
+                val existing = existingId?.let { id -> servers.value.firstOrNull { it.id == id } }
+                val serverId = existing?.id ?: generateReadableServerId(name)
+                val config = McpServerConfig(
+                    id = serverId,
+                    name = name.trim().ifBlank { serverId },
+                    url = validatedUrl,
+                    transportType = transportType,
+                    authType = authType,
+                    enabled = existing?.enabled ?: true,
+                    timeoutMs = timeoutMs.coerceIn(3_000L, 120_000L),
+                    lastLatencyMs = existing?.lastLatencyMs,
+                    lastError = existing?.lastError,
+                    createdAt = existing?.createdAt ?: System.currentTimeMillis(),
+                    updatedAt = System.currentTimeMillis(),
+                )
+                repository.saveServer(config, bearerToken = bearerToken, customHeaders = customHeaders)
+                _uiState.update { it.copy(statusBanner = "已保存 MCP Server：${config.name}") }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "保存 MCP Server 失败：$msg") }
+            }
+        }
+        return true
     }
 
     suspend fun loadServerSecrets(serverId: String): Pair<String, Map<String, String>> {
@@ -180,24 +261,38 @@ class McpViewModel(
 
     fun toggleServerEnabled(serverId: String, enabled: Boolean) {
         viewModelScope.launch {
-            repository.setServerEnabled(serverId, enabled)
-            if (!enabled) {
-                runtimeManager.removeServer(serverId)
-            } else {
-                runtimeManager.reapplyToolOverrides(serverId)
+            try {
+                repository.setServerEnabled(serverId, enabled)
+                if (!enabled) {
+                    runtimeManager.removeServer(serverId)
+                } else {
+                    runtimeManager.reapplyToolOverrides(serverId)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "切换 MCP Server 状态失败：$msg") }
             }
         }
     }
 
     fun deleteServer(serverId: String) {
         viewModelScope.launch {
-            runtimeManager.removeServer(serverId)
-            repository.deleteServer(serverId)
-            _uiState.update {
-                it.copy(
-                    testResults = it.testResults - serverId,
-                    statusBanner = "已删除 MCP Server",
-                )
+            try {
+                runtimeManager.removeServer(serverId)
+                repository.deleteServer(serverId)
+                _uiState.update {
+                    it.copy(
+                        testResults = it.testResults - serverId,
+                        statusBanner = "已删除 MCP Server",
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "删除 MCP Server 失败：$msg") }
             }
         }
     }
@@ -205,17 +300,37 @@ class McpViewModel(
     fun testConnection(server: McpServerConfig) {
         viewModelScope.launch {
             _uiState.update { it.copy(busyServerIds = it.busyServerIds + server.id) }
-            val result = runtimeManager.testServerConnection(server)
-            _uiState.update {
-                it.copy(
-                    busyServerIds = it.busyServerIds - server.id,
-                    testResults = it.testResults + (server.id to result),
-                    statusBanner = if (result.success) {
-                        "${server.name} 连接成功（${result.latencyMs}ms，发现 ${result.toolCount} 个工具）"
-                    } else {
-                        "${server.name} 连接失败：${result.message}"
-                    },
-                )
+            try {
+                val result = runtimeManager.testServerConnection(server)
+                _uiState.update {
+                    it.copy(
+                        testResults = it.testResults + (server.id to result),
+                        statusBanner = if (result.success) {
+                            "${server.name} 连接成功（${result.latencyMs}ms，发现 ${result.toolCount} 个工具）"
+                        } else {
+                            "${server.name} 连接失败：${result.message}"
+                        },
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update {
+                    it.copy(
+                        testResults = it.testResults + (
+                            server.id to McpConnectionTestResult(
+                                success = false,
+                                latencyMs = 0L,
+                                toolCount = 0,
+                                message = msg,
+                            )
+                        ),
+                        statusBanner = "${server.name} 连接测试异常：$msg",
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(busyServerIds = it.busyServerIds - server.id) }
             }
         }
     }
@@ -223,30 +338,52 @@ class McpViewModel(
     fun refreshTools(server: McpServerConfig) {
         viewModelScope.launch {
             _uiState.update { it.copy(busyServerIds = it.busyServerIds + server.id) }
-            val result = runtimeManager.refreshServerTools(server.id)
-            _uiState.update { state ->
-                state.copy(
-                    busyServerIds = state.busyServerIds - server.id,
-                    statusBanner = result.fold(
-                        onSuccess = { tools -> "${server.name} 已同步 ${tools.size} 个工具" },
-                        onFailure = { err -> "${server.name} 刷新工具失败：${err.message}" },
-                    ),
-                )
+            try {
+                val result = runtimeManager.refreshServerTools(server.id)
+                _uiState.update { state ->
+                    state.copy(
+                        statusBanner = result.fold(
+                            onSuccess = { tools -> "${server.name} 已同步 ${tools.size} 个工具" },
+                            onFailure = { err -> "${server.name} 刷新工具失败：${err.message}" },
+                        ),
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "${server.name} 刷新工具异常：$msg") }
+            } finally {
+                _uiState.update { it.copy(busyServerIds = it.busyServerIds - server.id) }
             }
         }
     }
 
     fun toggleToolEnabled(serverId: String, toolName: String, enabled: Boolean) {
         viewModelScope.launch {
-            repository.setToolEnabled(serverId, toolName, enabled)
-            runtimeManager.reapplyToolOverrides(serverId)
+            try {
+                repository.setToolEnabled(serverId, toolName, enabled)
+                runtimeManager.reapplyToolOverrides(serverId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "更新工具开关失败：$msg") }
+            }
         }
     }
 
     fun updateToolRiskOverride(serverId: String, toolName: String, override: ToolRiskOverride) {
         viewModelScope.launch {
-            repository.setToolRiskOverride(serverId, toolName, override)
-            runtimeManager.reapplyToolOverrides(serverId)
+            try {
+                repository.setToolRiskOverride(serverId, toolName, override)
+                runtimeManager.reapplyToolOverrides(serverId)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "更新工具风险策略失败：$msg") }
+            }
         }
     }
 

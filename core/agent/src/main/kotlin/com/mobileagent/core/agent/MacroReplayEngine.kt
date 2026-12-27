@@ -171,6 +171,7 @@ class MacroReplayEngine(
 
         var handoffReason: String? = null
         var failedMacroStepIdx = -1
+        var handedOffToOrchestrator = false
 
         try {
             emit(
@@ -200,11 +201,19 @@ class MacroReplayEngine(
                         macroStep.preCondition?.isEmpty == false
                     )
                 if (needsScreenBeforeStep && deviceGateway != null) {
-                    latestScreen = deviceGateway.captureScreen(
-                        includeVisual = false,
-                        runId = runId,
-                        stepIndex = stepIndex,
-                    )
+                    latestScreen = try {
+                        deviceGateway.captureScreen(
+                            includeVisual = false,
+                            runId = runId,
+                            stepIndex = stepIndex,
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        failedMacroStepIdx = idx
+                        handoffReason = "第 ${idx + 1} 步采集屏幕失败：${e.message ?: e::class.simpleName}"
+                        break@macroLoop
+                    }
                     if (latestScreen?.isSecureScreen == true) {
                         latestScreen = handleTakeover(
                             reason = "当前界面受 FLAG_SECURE 保护，需人工接管完成操作",
@@ -247,10 +256,18 @@ class MacroReplayEngine(
 
                 val args = buildToolArguments(macroStep, resolvedNode)
                 val argsJson = json.encodeToString(JsonObject.serializer(), args)
-                val toolDef = resolveToolDefinition(macroStep)
+                val toolDef = resolveToolDefinition(macroStep, config.activeMcpServerIds)
                 if (toolDef == null) {
                     failedMacroStepIdx = idx
-                    handoffReason = "未找到宏步骤所需工具：${macroStep.toolName}"
+                    val isMcpDisabledForSession = macroStep.actionType == MacroStepType.MCP_TOOL &&
+                        toolRegistry.getTool(macroStep.toolName)?.definition?.serverId?.let { sid ->
+                            config.activeMcpServerIds != null && sid !in config.activeMcpServerIds
+                        } == true
+                    handoffReason = if (isMcpDisabledForSession) {
+                        "工具 ${macroStep.toolName} 所属 MCP Server 未在当前会话启用"
+                    } else {
+                        "未找到宏步骤所需工具：${macroStep.toolName}"
+                    }
                     break@macroLoop
                 }
 
@@ -367,6 +384,7 @@ class MacroReplayEngine(
                     resolvedNode = resolvedNode,
                     args = args,
                     deviceGateway = deviceGateway,
+                    activeMcpServerIds = config.activeMcpServerIds,
                     runId = runId,
                     stepIndex = stepIndex,
                 )
@@ -523,6 +541,7 @@ class MacroReplayEngine(
                 latestScreen = latestScreen,
             )
 
+            handedOffToOrchestrator = true
             orchestrator.run(
                 runId = runId,
                 sessionId = sessionId,
@@ -545,15 +564,44 @@ class MacroReplayEngine(
                 emit(event)
             }
         } catch (ce: CancellationException) {
-            withContext(NonCancellable) {
-                val cancelledRun = buildMacroRun(
-                    status = AgentState.CANCELLED,
-                    errorMessage = ce.message?.takeIf { it.isNotBlank() } ?: "任务已被用户停止",
-                    finishedAt = System.currentTimeMillis(),
-                )
-                onCancelled?.invoke(cancelledRun)
+            if (!handedOffToOrchestrator) {
+                withContext(NonCancellable) {
+                    val cancelledRun = buildMacroRun(
+                        status = AgentState.CANCELLED,
+                        errorMessage = ce.message?.takeIf { it.isNotBlank() } ?: "任务已被用户停止",
+                        finishedAt = System.currentTimeMillis(),
+                    )
+                    onCancelled?.invoke(cancelledRun)
+                }
             }
             throw ce
+        } catch (e: Exception) {
+            val errMsg = e.message ?: e::class.simpleName ?: "快捷宏执行异常"
+            emit(
+                AgentRunEvent.StepRecorded(
+                    ExecutionStep(
+                        id = UUID.randomUUID().toString(),
+                        runId = runId,
+                        stepIndex = stepIndex,
+                        stepType = ExecutionStepType.ERROR,
+                        foregroundPackage = latestScreen?.foregroundApp?.packageName,
+                        thoughtText = errMsg,
+                    ),
+                ),
+            )
+            emit(AgentRunEvent.StateChanged(runId, AgentState.FAILED, "快捷宏执行失败：$errMsg"))
+            emit(
+                AgentRunEvent.RunFinished(
+                    run = buildMacroRun(
+                        status = AgentState.FAILED,
+                        errorMessage = errMsg,
+                        finishedAt = System.currentTimeMillis(),
+                    ),
+                    finalAnswer = null,
+                ),
+            )
+        } finally {
+            deviceGateway?.updateRunContext(runId = null, stepIndex = null)
         }
     }
 
@@ -566,10 +614,14 @@ class MacroReplayEngine(
 
         val targetViewId = selector.viewId?.trim()?.takeIf { it.isNotEmpty() }
         if (targetViewId != null) {
+            val targetSuffix = targetViewId.substringAfterLast('/')
             val viewIdMatches = nodes.filter { node ->
                 val vid = node.viewId?.trim().orEmpty()
-                vid.equals(targetViewId, ignoreCase = true) ||
-                    vid.substringAfterLast('/').equals(targetViewId.substringAfterLast('/'), ignoreCase = true)
+                vid.isNotEmpty() && (
+                    vid.equals(targetViewId, ignoreCase = true) ||
+                        (targetSuffix.isNotEmpty() &&
+                            vid.substringAfterLast('/').equals(targetSuffix, ignoreCase = true))
+                    )
             }
             if (viewIdMatches.isNotEmpty()) {
                 return pickClosestNode(viewIdMatches, selector)
@@ -642,8 +694,21 @@ class MacroReplayEngine(
         return null
     }
 
-    private fun resolveToolDefinition(macroStep: MacroStep): ToolDefinition? {
-        toolRegistry.getTool(macroStep.toolName)?.definition?.let { return it }
+    private fun resolveToolDefinition(
+        macroStep: MacroStep,
+        activeMcpServerIds: Set<String>?,
+    ): ToolDefinition? {
+        val registered = toolRegistry.getTool(macroStep.toolName)?.definition
+        if (registered != null) {
+            if (macroStep.actionType == MacroStepType.MCP_TOOL &&
+                activeMcpServerIds != null &&
+                registered.serverId != null &&
+                registered.serverId !in activeMcpServerIds
+            ) {
+                return null
+            }
+            return registered
+        }
         if (macroStep.actionType == MacroStepType.MCP_TOOL) return null
         val hint = when (macroStep.actionType) {
             MacroStepType.WAIT -> ToolRiskHint.READ_ONLY
@@ -735,6 +800,7 @@ class MacroReplayEngine(
         resolvedNode: CompactUiNode?,
         args: JsonObject,
         deviceGateway: DeviceAutomationGateway?,
+        activeMcpServerIds: Set<String>?,
         runId: String,
         stepIndex: Int,
     ): StepExecOutcome {
@@ -745,6 +811,14 @@ class MacroReplayEngine(
                     message = "MCP 工具未连接：${macroStep.toolName}",
                     resultJson = """{"success":false,"error":"TOOL_NOT_FOUND"}""",
                 )
+            val serverId = tool.definition.serverId
+            if (activeMcpServerIds != null && serverId != null && serverId !in activeMcpServerIds) {
+                return StepExecOutcome(
+                    success = false,
+                    message = "工具 ${macroStep.toolName} 所属 MCP Server 未在当前会话启用",
+                    resultJson = """{"success":false,"error":"TOOL_DISABLED_FOR_SESSION"}""",
+                )
+            }
             val result = try {
                 tool.execute("macro_${stepIndex}", args)
             } catch (ce: CancellationException) {
@@ -767,44 +841,61 @@ class MacroReplayEngine(
             ?: return StepExecOutcome(false, "操屏网关未初始化", """{"success":false}""")
         gateway.updateRunContext(runId = runId, stepIndex = stepIndex)
 
-        val outcome: DeviceActionOutcome = when (macroStep.actionType) {
-            MacroStepType.OPEN_APP -> gateway.openApp(macroStep.packageName.orEmpty())
-            MacroStepType.CLICK_NODE -> {
-                val targetId = resolvedNode?.nodeId
-                    ?: return StepExecOutcome(false, "未找到目标节点", """{"success":false}""")
-                gateway.clickNode(targetId)
+        val outcome: DeviceActionOutcome = try {
+            when (macroStep.actionType) {
+                MacroStepType.OPEN_APP -> gateway.openApp(macroStep.packageName.orEmpty())
+                MacroStepType.CLICK_NODE -> {
+                    val targetId = resolvedNode?.nodeId
+                        ?: return StepExecOutcome(false, "未找到目标节点", """{"success":false}""")
+                    gateway.clickNode(targetId)
+                }
+
+                MacroStepType.CLICK_POINT -> gateway.clickPoint(
+                    normX = macroStep.selector?.normalizedX ?: 0,
+                    normY = macroStep.selector?.normalizedY ?: 0,
+                )
+
+                MacroStepType.LONG_PRESS -> gateway.longPress(
+                    nodeId = resolvedNode?.nodeId,
+                    normX = if (resolvedNode == null) macroStep.selector?.normalizedX else null,
+                    normY = if (resolvedNode == null) macroStep.selector?.normalizedY else null,
+                    durationMs = macroStep.durationMs ?: 600L,
+                )
+
+                MacroStepType.INPUT_TEXT -> gateway.inputText(
+                    text = macroStep.textInput.orEmpty(),
+                    nodeId = resolvedNode?.nodeId,
+                    submit = macroStep.submit,
+                )
+
+                MacroStepType.SWIPE -> gateway.swipe(
+                    direction = macroStep.swipeDirection,
+                    startX = macroStep.swipeStartX,
+                    startY = macroStep.swipeStartY,
+                    endX = macroStep.swipeEndX,
+                    endY = macroStep.swipeEndY,
+                    durationMs = macroStep.durationMs ?: 350L,
+                )
+
+                MacroStepType.NAVIGATE -> gateway.navigate(macroStep.navigateAction ?: "back")
+                MacroStepType.WAIT -> gateway.waitSeconds(macroStep.waitSeconds ?: 1.0)
+                MacroStepType.MCP_TOOL -> error("unreachable")
             }
-
-            MacroStepType.CLICK_POINT -> gateway.clickPoint(
-                normX = macroStep.selector?.normalizedX ?: 0,
-                normY = macroStep.selector?.normalizedY ?: 0,
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            return StepExecOutcome(
+                success = false,
+                message = e.message ?: e::class.simpleName ?: "设备操作异常",
+                resultJson = json.encodeToString(
+                    JsonObject.serializer(),
+                    buildJsonObject {
+                        put("success", false)
+                        put("error", "DEVICE_EXCEPTION")
+                        put("message", e.message ?: e::class.simpleName ?: "设备操作异常")
+                    },
+                ),
             )
-
-            MacroStepType.LONG_PRESS -> gateway.longPress(
-                nodeId = resolvedNode?.nodeId,
-                normX = if (resolvedNode == null) macroStep.selector?.normalizedX else null,
-                normY = if (resolvedNode == null) macroStep.selector?.normalizedY else null,
-                durationMs = macroStep.durationMs ?: 600L,
-            )
-
-            MacroStepType.INPUT_TEXT -> gateway.inputText(
-                text = macroStep.textInput.orEmpty(),
-                nodeId = resolvedNode?.nodeId,
-                submit = macroStep.submit,
-            )
-
-            MacroStepType.SWIPE -> gateway.swipe(
-                direction = macroStep.swipeDirection,
-                startX = macroStep.swipeStartX,
-                startY = macroStep.swipeStartY,
-                endX = macroStep.swipeEndX,
-                endY = macroStep.swipeEndY,
-                durationMs = macroStep.durationMs ?: 350L,
-            )
-
-            MacroStepType.NAVIGATE -> gateway.navigate(macroStep.navigateAction ?: "back")
-            MacroStepType.WAIT -> gateway.waitSeconds(macroStep.waitSeconds ?: 1.0)
-            MacroStepType.MCP_TOOL -> error("unreachable")
         }
 
         val payload = json.encodeToString(

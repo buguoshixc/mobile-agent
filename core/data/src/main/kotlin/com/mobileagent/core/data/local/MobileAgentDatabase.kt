@@ -20,7 +20,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         SkillEntity::class,
     ],
     version = 2,
-    exportSchema = false,
+    exportSchema = true,
 )
 abstract class MobileAgentDatabase : RoomDatabase() {
     abstract fun sessionDao(): SessionDao
@@ -66,7 +66,6 @@ abstract class MobileAgentDatabase : RoomDatabase() {
                 DATABASE_NAME,
             )
                 .addMigrations(MIGRATION_1_2)
-                .fallbackToDestructiveMigration()
                 .build()
     }
 }

@@ -3,6 +3,7 @@ package com.mobileagent.core.llm
 import com.mobileagent.core.model.ContentPart
 import com.mobileagent.core.model.LlmMessage
 import com.mobileagent.core.model.LlmRequest
+import com.mobileagent.core.model.LlmResponse
 import com.mobileagent.core.model.LlmStreamEvent
 import com.mobileagent.core.model.ModelProfile
 import com.mobileagent.core.model.ModelRoutingConfig
@@ -19,6 +20,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -28,8 +30,10 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class LlmProvidersTest {
 
@@ -559,5 +563,200 @@ class LlmProvidersTest {
         }
         assertTrue(caught is LlmException)
         assertTrue(caught!!.message.orEmpty().contains("upstream overloaded"))
+    }
+
+    @Test
+    fun providersBlockExternalCleartextHttpAndSanitizeErrorBodiesAndReplaceDuplicateHeaders() = runTest {
+        val cleartextProfile = ModelProfile(
+            id = "p-clear",
+            name = "Public HTTP",
+            providerType = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = "http://api.openai.com/v1",
+            modelId = "gpt-4o",
+        )
+        var networkCalled = false
+        val openAi = OpenAiCompatibleProvider(
+            HttpClient(
+                MockEngine {
+                    networkCalled = true
+                    respond("{}", HttpStatusCode.OK)
+                },
+            ),
+        )
+        var blockedErr: Throwable? = null
+        try {
+            openAi.complete(ResolvedModelConfig(cleartextProfile, "sk-test"), LlmRequest(listOf(LlmMessage.user("hi"))))
+        } catch (t: Throwable) {
+            blockedErr = t
+        }
+        assertFalse(networkCalled)
+        assertTrue(blockedErr is LlmException)
+        assertTrue(blockedErr!!.message.orEmpty().contains("https://"))
+
+        // Error bodies are sanitized and conflicting Authorization headers are not duplicated.
+        var authHeaderValues: List<String> = emptyList()
+        val headerAndSanitizeEngine = MockEngine { request ->
+            authHeaderValues = request.headers.getAll(HttpHeaders.Authorization).orEmpty()
+            respond(
+                content = """{"error":{"message":"invalid api_key sk-proj-supersecret123456"}}""",
+                status = HttpStatusCode.Unauthorized,
+                headers = headersOf(HttpHeaders.ContentType, ContentType.Application.Json.toString()),
+            )
+        }
+        val provider = OpenAiCompatibleProvider(HttpClient(headerAndSanitizeEngine))
+        val httpsProfile = cleartextProfile.copy(baseUrl = "https://api.openai.com/v1")
+        var errMsg = ""
+        try {
+            provider.complete(
+                ResolvedModelConfig(
+                    profile = httpsProfile,
+                    apiKey = "sk-default",
+                    customHeaders = mapOf("authorization" to "Bearer custom-override"),
+                ),
+                LlmRequest(listOf(LlmMessage.user("hi"))),
+            )
+        } catch (e: LlmException) {
+            errMsg = e.message.orEmpty()
+        }
+        assertEquals(listOf("Bearer custom-override"), authHeaderValues)
+        assertFalse("Upstream API key must be redacted in exception", errMsg.contains("sk-proj-supersecret123456"))
+    }
+
+    @Test
+    fun geminiSkipsThoughtPartsHandlesSafetyBlockedCandidatesAndStripsImagesWhenTextOnly() = runTest {
+        val provider = GeminiNativeProvider(HttpClient(MockEngine { error("unused") }))
+        val codec = ToolWireNameCodec(emptyList())
+
+        val thoughtPayload = """
+            {
+              "candidates": [
+                {
+                  "content": {
+                    "role": "model",
+                    "parts": [
+                      {"text": "internal chain of thought", "thought": true},
+                      {"text": "Final answer"}
+                    ]
+                  },
+                  "finishReason": "STOP"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = provider.parseResponseChunk(thoughtPayload, codec, "gemini-2.5-flash")
+        assertEquals("Final answer", parsed.text)
+
+        val safetyBlocked = """{"candidates":[{"finishReason":"SAFETY"}]}"""
+        val blockedParsed = provider.parseResponseChunk(safetyBlocked, codec, "gemini-2.5-flash")
+        assertEquals("", blockedParsed.text)
+        assertEquals("SAFETY", blockedParsed.finishReason)
+
+        val textOnlyProfile = ModelProfile(
+            id = "p-text",
+            name = "TextOnly",
+            providerType = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = "https://api.deepseek.com/v1",
+            modelId = "deepseek-chat",
+            supportsVision = false,
+        )
+        val openAiPayload = OpenAiCompatibleProvider(HttpClient(MockEngine { error("unused") }))
+            .buildRequestPayload(
+                textOnlyProfile,
+                LlmRequest(
+                    messages = listOf(
+                        LlmMessage.user("inspect", listOf(ContentPart.Image("image/jpeg", "AAAA"))),
+                    ),
+                ),
+                codec,
+                stream = false,
+            )
+        val encodedContent = openAiPayload["messages"]!!.jsonArray[0].jsonObject["content"]!!
+        assertTrue(encodedContent is kotlinx.serialization.json.JsonPrimitive)
+        assertFalse(encodedContent.toString().contains("image_url"))
+    }
+
+    @Test
+    fun anthropicMergesConsecutiveAssistantsAndSkipsEmptyAssistantTurns() = runTest {
+        val provider = AnthropicNativeProvider(HttpClient(MockEngine { error("unused") }))
+        val profile = ModelProfile(
+            id = "a",
+            name = "Claude",
+            providerType = ProviderType.ANTHROPIC_NATIVE,
+            baseUrl = "https://api.anthropic.com",
+            modelId = "claude-sonnet-4",
+        )
+        val payload = provider.buildRequestPayload(
+            profile = profile,
+            request = LlmRequest(
+                messages = listOf(
+                    LlmMessage.user("hi"),
+                    LlmMessage.assistant(""),
+                    LlmMessage.assistant("part 1"),
+                    LlmMessage.assistant("part 2"),
+                    LlmMessage.user("next"),
+                ),
+            ),
+            codec = ToolWireNameCodec(emptyList()),
+            stream = false,
+        )
+        val msgs = payload["messages"]!!.jsonArray
+        assertEquals(3, msgs.size)
+        assertEquals("user", msgs[0].jsonObject["role"]!!.jsonPrimitive.content)
+        assertEquals("assistant", msgs[1].jsonObject["role"]!!.jsonPrimitive.content)
+        val assistantBlocks = msgs[1].jsonObject["content"]!!.jsonArray
+        assertEquals(2, assistantBlocks.size)
+        assertEquals("part 1", assistantBlocks[0].jsonObject["text"]!!.jsonPrimitive.content)
+        assertEquals("part 2", assistantBlocks[1].jsonObject["text"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun llmRouterStreamDoesNotRetryAfterEmittingCompletedForToolOnlyResponse() = runTest {
+        var attempts = 0
+        val fakeProvider = object : LlmProvider {
+            override val providerType: ProviderType = ProviderType.OPENAI_COMPATIBLE
+            override suspend fun complete(config: ResolvedModelConfig, request: LlmRequest) =
+                LlmResponse(text = "")
+
+            override fun stream(config: ResolvedModelConfig, request: LlmRequest) = flow {
+                attempts++
+                emit(
+                    LlmStreamEvent.Completed(
+                        LlmResponse(
+                            text = "",
+                            toolCalls = listOf(ToolCall("c1", "mcp.demo.ping", buildJsonObject {})),
+                        ),
+                    ),
+                )
+            }
+
+            override suspend fun testConnection(
+                profile: ModelProfile,
+                apiKey: String,
+                customHeaders: Map<String, String>,
+            ) = com.mobileagent.core.model.ConnectionTestResult(true, 1, "ok", profile.modelId)
+        }
+        val router = LlmRouter(providers = listOf(fakeProvider), delayFn = {})
+        val profile = ModelProfile(
+            id = "p",
+            name = "OpenAI",
+            providerType = ProviderType.OPENAI_COMPATIBLE,
+            baseUrl = "https://api.openai.com/v1",
+            modelId = "gpt-4o",
+        )
+        var caughtIo = false
+        try {
+            router.stream(
+                ModelRoutingConfig(ResolvedModelConfig(profile, "sk-test")),
+                LlmRequest(listOf(LlmMessage.user("call tool"))),
+            ).collect { event ->
+                if (event is LlmStreamEvent.Completed) {
+                    throw IOException("downstream failure after Completed")
+                }
+            }
+        } catch (_: IOException) {
+            caughtIo = true
+        }
+        assertTrue(caughtIo)
+        assertEquals(1, attempts)
     }
 }

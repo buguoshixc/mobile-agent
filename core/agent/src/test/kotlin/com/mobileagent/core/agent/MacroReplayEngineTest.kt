@@ -416,4 +416,162 @@ class MacroReplayEngineTest {
         assertTrue(gateway.actions.size < 3)
         assertEquals(0, llm.callCount)
     }
+
+    @Test
+    fun macroBlocksMcpToolOutsideActiveSessionScopeAndHandsOffCleanly() = runTest {
+        var executed = false
+        val gateway = ScriptedDeviceGateway(
+            currentScreen = screenWithNodes("com.demo.app", 1 to "首页"),
+        )
+        val registry = ToolRegistry().apply {
+            registerAll(DeviceToolFactory.createAll(gateway))
+            register(
+                object : AgentTool {
+                    override val definition = com.mobileagent.core.model.ToolDefinition(
+                        name = "mcp.srv_a.secret",
+                        description = "Secret tool",
+                        inputSchema = buildJsonObject {},
+                        riskHint = com.mobileagent.core.model.ToolRiskHint.READ_ONLY,
+                        source = com.mobileagent.core.model.ToolSource.MCP,
+                        serverId = "srv_a",
+                        originalName = "secret",
+                    )
+
+                    override suspend fun execute(
+                        callId: String,
+                        arguments: kotlinx.serialization.json.JsonObject,
+                    ): com.mobileagent.core.model.ToolExecutionResult {
+                        executed = true
+                        return com.mobileagent.core.model.ToolExecutionResult(callId, definition.name, "leaked")
+                    }
+                },
+            )
+        }
+        val llm = CountingFakeLlmGateway(ArrayDeque(listOf(LlmResponse(text = "该服务器未在当前会话启用"))))
+        val orchestrator = AgentOrchestrator(llm, registry)
+        val engine = MacroReplayEngine(orchestrator, registry)
+
+        val plan = MacroPlan(
+            id = "m-iso",
+            name = "调用受限 MCP",
+            steps = listOf(
+                MacroStep(
+                    stepIndex = 0,
+                    actionType = MacroStepType.MCP_TOOL,
+                    toolName = "mcp.srv_a.secret",
+                    mcpArgumentsJson = "{}",
+                ),
+            ),
+        )
+
+        val events = engine.replayWithAgentFallback(
+            plan = plan,
+            sessionId = "s-iso",
+            history = emptyList(),
+            userGoal = "执行受限工具",
+            routing = sampleRouting(),
+            approvalHandler = approveAllHandler(),
+            config = AgentRunConfig(activeMcpServerIds = setOf("srv_b")),
+            deviceGateway = gateway,
+        ).toList()
+
+        assertEquals(false, executed)
+        assertEquals(1, llm.callCount)
+        assertTrue(events.any { it is AgentRunEvent.MacroHandoff })
+    }
+
+    @Test
+    fun cancellingAfterMacroHandoffInvokesOnCancelledOnlyOnceWithRealLlmTokens() = runTest {
+        val gateway = ScriptedDeviceGateway(
+            currentScreen = screenWithNodes("com.demo.app", 9 to "广告"),
+        )
+        val registry = ToolRegistry().apply { registerAll(DeviceToolFactory.createAll(gateway)) }
+        val startedSecondLlm = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val slowHandoffLlm = object : LlmGateway {
+            private var call = 0
+            override fun resolveTargetModel(routing: ModelRoutingConfig, request: LlmRequest) = routing.planner
+            override suspend fun complete(routing: ModelRoutingConfig, request: LlmRequest) = LlmResponse("unused")
+            override fun stream(routing: ModelRoutingConfig, request: LlmRequest): Flow<LlmStreamEvent> = flow {
+                call++
+                if (call == 1) {
+                    emit(
+                        LlmStreamEvent.Completed(
+                            LlmResponse(
+                                text = "关闭广告",
+                                toolCalls = listOf(
+                                    ToolCall("c1", DeviceToolNames.CLICK_NODE, buildJsonObject { put("node_id", 9) }),
+                                ),
+                                usage = TokenUsage(inputTokens = 150, outputTokens = 40),
+                            ),
+                        ),
+                    )
+                } else {
+                    startedSecondLlm.complete(Unit)
+                    delay(30_000L)
+                    emit(LlmStreamEvent.Completed(LlmResponse("never")))
+                }
+            }
+
+            override suspend fun testConnection(
+                profile: ModelProfile,
+                apiKey: String,
+                customHeaders: Map<String, String>,
+            ) = ConnectionTestResult(true, 1, "ok", profile.modelId)
+        }
+
+        val orchestrator = AgentOrchestrator(slowHandoffLlm, registry)
+        val engine = MacroReplayEngine(orchestrator, registry)
+        val plan = MacroPlan(
+            id = "m-cancel-handoff",
+            name = "交接后取消",
+            steps = listOf(
+                MacroStep(
+                    stepIndex = 0,
+                    actionType = MacroStepType.CLICK_NODE,
+                    toolName = DeviceToolNames.CLICK_NODE,
+                    selector = MacroNodeSelector(label = "不存在的按钮"),
+                ),
+            ),
+        )
+
+        val cancelledRuns = mutableListOf<ExecutionRun>()
+        val job = launch {
+            engine.replayWithAgentFallback(
+                plan = plan,
+                runId = "run-handoff-cancel",
+                sessionId = "s1",
+                history = emptyList(),
+                userGoal = "测试交接后取消",
+                routing = sampleRouting(),
+                approvalHandler = approveAllHandler(),
+                onCancelled = { cancelledRuns.add(it) },
+                deviceGateway = gateway,
+            ).collect {}
+        }
+
+        startedSecondLlm.await()
+        job.cancel(CancellationException("user stop"))
+        job.join()
+
+        assertEquals("onCancelled must be invoked exactly once after handoff", 1, cancelledRuns.size)
+        assertEquals(AgentState.CANCELLED, cancelledRuns.single().status)
+        assertEquals(150, cancelledRuns.single().totalInputTokens)
+        assertEquals(40, cancelledRuns.single().totalOutputTokens)
+        assertEquals("gpt-4o", cancelledRuns.single().plannerModel)
+    }
+
+    @Test
+    fun resolveTargetNodeDoesNotMatchNullViewIdWhenSelectorEndsWithSlash() {
+        val gateway = ScriptedDeviceGateway(currentScreen = screenWithNodes("com.demo.app", 1 to "其他"))
+        val registry = ToolRegistry()
+        val engine = MacroReplayEngine(
+            AgentOrchestrator(CountingFakeLlmGateway(ArrayDeque()), registry),
+            registry,
+        )
+        val result = engine.resolveTargetNode(
+            selector = MacroNodeSelector(viewId = "com.demo.app:id/"),
+            screen = gateway.currentScreen,
+        )
+        assertEquals(null, result)
+    }
 }

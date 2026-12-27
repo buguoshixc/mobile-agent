@@ -5,6 +5,9 @@ import com.mobileagent.core.model.ForegroundAppInfo
 import com.mobileagent.core.model.InstalledAppInfo
 import com.mobileagent.core.model.RawUiNode
 import com.mobileagent.core.model.UiBounds
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -68,8 +71,11 @@ class VirtualDisplayRoutingTest {
         var targetDisplayId: Int = 0
         var clickCalls = 0
         var clickDisplayIds = mutableListOf<Int>()
+        var clickHandler: (suspend (Int, Int, Int) -> ActionResult)? = null
+        var previewHandler: (suspend (Int) -> ByteArray?)? = null
         var broughtToMainPackages = mutableListOf<String>()
         var releasedCount = 0
+        var asyncReleaseRequests = 0
 
         override suspend fun ensureVirtualDisplay(
             name: String,
@@ -96,13 +102,23 @@ class VirtualDisplayRoutingTest {
             targetDisplayId = displayId
         }
 
+        override fun resetTargetDisplayIdImmediate() {
+            targetDisplayId = 0
+        }
+
+        override fun requestReleaseVirtualDisplayAsync() {
+            asyncReleaseRequests++
+            activeDisplayId = null
+            targetDisplayId = 0
+        }
+
         override suspend fun bringAppToMainDisplay(packageName: String): ActionResult {
             broughtToMainPackages.add(packageName)
             return ActionResult.Success
         }
 
         override suspend fun captureDisplayPreviewJpeg(displayId: Int): ByteArray? =
-            if (displayId > 0) byteArrayOf(9, 8, 7) else null
+            previewHandler?.invoke(displayId) ?: if (displayId > 0) byteArrayOf(9, 8, 7) else null
 
         override suspend fun isAvailable(): Boolean = available
         override suspend fun getDisplaySize(): Pair<Int, Int> =
@@ -118,7 +134,7 @@ class VirtualDisplayRoutingTest {
             if (!available) return ActionResult.Failure("Shizuku disconnected")
             clickCalls++
             clickDisplayIds.add(targetDisplayId)
-            return ActionResult.Success
+            return clickHandler?.invoke(targetDisplayId, x, y) ?: ActionResult.Success
         }
 
         override suspend fun longPress(x: Int, y: Int, durationMs: Long): ActionResult = ActionResult.Success
@@ -219,13 +235,135 @@ class VirtualDisplayRoutingTest {
         val prepared = router.prepareDisplayForRun()
         assertTrue(prepared.isVirtualDisplayActive)
 
-        // Simulate Shizuku dying mid-run.
+        // Simulate Shizuku dying mid-run: must degrade cleanly WITHOUT replaying VirtualDisplay
+        // coordinates onto physical Display 0.
         shizuku.available = false
-        val result = router.click(50, 50)
-        assertEquals(ActionResult.Success, result)
-        assertEquals(1, a11y.clickCalls)
+        val firstResult = router.click(50, 50)
+        assertTrue(firstResult is ActionResult.Failure)
+        assertEquals(0, a11y.clickCalls)
         assertFalse(router.displaySessionState.value.isVirtualDisplayActive)
         assertNotNull(router.displaySessionState.value.fallbackReason)
+
+        // Subsequent actions after degradation operate normally on main-screen Accessibility.
+        val nextResult = router.click(100, 200)
+        assertEquals(ActionResult.Success, nextResult)
+        assertEquals(1, a11y.clickCalls)
+    }
+
+    @Test
+    fun refusesSilentDisplayZeroExecutionWhenUserServiceDiesWhileShizukuBinderRemainsAlive() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController()
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+        assertTrue(router.prepareDisplayForRun().isVirtualDisplayActive)
+
+        // Simulate Shizuku UserService crash: Shizuku binder is still alive (available=true),
+        // but activeVirtualDisplayId becomes null and targetDisplayId resets to 0.
+        shizuku.activeDisplayId = null
+        shizuku.targetDisplayId = 0
+
+        val result = router.click(200, 300)
+        assertTrue(result is ActionResult.Failure)
+        assertEquals(0, shizuku.clickCalls)
+        assertEquals(0, a11y.clickCalls)
+        assertFalse(router.displaySessionState.value.isVirtualDisplayActive)
+        assertNotNull(router.displaySessionState.value.fallbackReason)
+    }
+
+    @Test
+    fun neverReplaysFailedVirtualDisplayActionOntoMainScreenWhenVirtualDisplayIsAlive() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController().apply {
+            clickHandler = { _, _, _ -> ActionResult.Failure("transient input timeout") }
+        }
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+        assertTrue(router.prepareDisplayForRun().isVirtualDisplayActive)
+
+        val result = router.click(360, 800)
+        assertEquals(ActionResult.Failure("transient input timeout"), result)
+        assertEquals(1, shizuku.clickCalls)
+        assertEquals(0, a11y.clickCalls)
+        assertTrue(router.displaySessionState.value.isVirtualDisplayActive)
+    }
+
+    @Test
+    fun setExecutionDisplayModeMainScreenResetsTargetAndReleasesVirtualDisplay() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController()
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setPreferredBackend(ControllerBackend.SHIZUKU)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+        assertTrue(router.prepareDisplayForRun().isVirtualDisplayActive)
+        assertEquals(9, shizuku.targetDisplayId)
+
+        router.setExecutionDisplayMode(ExecutionDisplayMode.MAIN_SCREEN)
+
+        assertFalse(router.displaySessionState.value.isVirtualDisplayActive)
+        assertEquals(0, shizuku.targetDisplayId)
+        assertEquals(1, shizuku.asyncReleaseRequests)
+        assertNull(shizuku.activeVirtualDisplayId())
+        assertNull(router.virtualDisplayPreviewFrame.value)
+
+        // Subsequent Shizuku click operates on Display 0, not stale Display 9.
+        assertEquals(ActionResult.Success, router.click(100, 200))
+        assertEquals(listOf(0), shizuku.clickDisplayIds)
+    }
+
+    @Test
+    fun releaseVirtualDisplayCompletesEvenInsideCancelledCoroutineFinally() = runTest {
+        val a11y = FakeAccessibilityController()
+        val shizuku = FakeVirtualShizukuController()
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+        assertTrue(router.prepareDisplayForRun().isVirtualDisplayActive)
+
+        val entered = CompletableDeferred<Unit>()
+        val job = launch {
+            try {
+                entered.complete(Unit)
+                CompletableDeferred<Unit>().await()
+            } finally {
+                router.releaseVirtualDisplay()
+            }
+        }
+        entered.await()
+        job.cancel(CancellationException("emergency stop"))
+        job.join()
+
+        assertEquals(1, shizuku.releasedCount)
+        assertNull(shizuku.activeVirtualDisplayId())
+        assertFalse(router.displaySessionState.value.isVirtualDisplayActive)
+    }
+
+    @Test
+    fun stalePreviewCaptureDoesNotRepopulatePreviewAfterReleaseVirtualDisplay() = runTest {
+        val a11y = FakeAccessibilityController()
+        val previewStarted = CompletableDeferred<Unit>()
+        val allowPreviewFinish = CompletableDeferred<Unit>()
+        val shizuku = FakeVirtualShizukuController().apply {
+            previewHandler = { _ ->
+                previewStarted.complete(Unit)
+                allowPreviewFinish.await()
+                byteArrayOf(42, 43, 44)
+            }
+        }
+        val router = DeviceControllerRouter(a11y, shizuku)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+        assertTrue(router.prepareDisplayForRun().isVirtualDisplayActive)
+
+        val previewJob = launch { router.refreshVirtualDisplayPreview() }
+        previewStarted.await()
+
+        router.releaseVirtualDisplay()
+        assertNull(router.virtualDisplayPreviewFrame.value)
+
+        allowPreviewFinish.complete(Unit)
+        previewJob.join()
+
+        assertNull(router.virtualDisplayPreviewFrame.value)
+        assertFalse(router.displaySessionState.value.isVirtualDisplayActive)
     }
 
     @Test

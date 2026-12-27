@@ -1369,4 +1369,118 @@ class DeviceToolsAndStateMachineTest {
         assertEquals(null, listStep.screenshotPath)
         assertFalse(llm.capturedRequests[1].messages.any { it.hasImages })
     }
+
+    @Test
+    fun dualModelRoutingReturnsToPlannerAfterVisualTurnAndStripsImagesForTextOnlyPlanner() = runTest {
+        val somScreen = screen(
+            packageName = "com.demo.app",
+            signature = "sig-som",
+            compactTreeText = "[1] btn \"搜索\"",
+            compactNodes = listOf(compactNode(1, "搜索")),
+            somBase64 = FAKE_SOM_BASE64,
+        )
+        val plainScreen = screen(
+            packageName = "com.demo.app",
+            signature = "sig-plain",
+            compactTreeText = "[1] text \"结果\"",
+            compactNodes = listOf(compactNode(1, "结果", isClickable = false)),
+            somBase64 = null,
+        )
+        val gateway = FakeDeviceAutomationGateway(somScreen)
+        val registry = ToolRegistry().apply { registerAll(DeviceToolFactory.createAll(gateway)) }
+        val llm = ScriptedLlmGateway(
+            ArrayDeque(
+                listOf(
+                    LlmResponse(
+                        text = "看图",
+                        toolCalls = listOf(
+                            ToolCall("c1", DeviceToolNames.GET_SCREEN, buildJsonObject { put("include_visual", true) }),
+                        ),
+                    ),
+                    LlmResponse(
+                        text = "点击",
+                        toolCalls = listOf(
+                            ToolCall("c2", DeviceToolNames.CLICK_NODE, buildJsonObject { put("node_id", 1) }),
+                        ),
+                    ),
+                    LlmResponse(text = "完成", toolCalls = emptyList()),
+                ),
+            ),
+        )
+        val orchestrator = AgentOrchestrator(llm, registry)
+        orchestrator.run(
+            runId = "run-dual-return",
+            sessionId = "sess-1",
+            history = emptyList(),
+            userMessage = LlmMessage.user("看图并总结"),
+            routing = routing,
+            approvalHandler = FlowApprovalHandler(),
+            deviceGateway = gateway,
+        ).collect { event ->
+            if (event is AgentRunEvent.StepRecorded && event.step.toolName == DeviceToolNames.GET_SCREEN) {
+                gateway.currentScreen = plainScreen
+            }
+        }
+
+        // Turn 0: text -> planner; Turn 1: fresh SoM image -> vision; Turn 2: no new image -> returns to planner!
+        assertEquals(listOf("mock-planner", "mock-vision", "mock-planner"), llm.resolvedModelIds)
+        assertTrue(llm.capturedRequests[1].messages.any { it.hasImages })
+        assertFalse(llm.capturedRequests[2].messages.any { it.hasImages })
+
+        // Text-only planner without dedicated vision must strip images so provider never sends image_url.
+        val textOnlyGateway = FakeDeviceAutomationGateway(somScreen)
+        val textOnlyRegistry = ToolRegistry().apply { registerAll(DeviceToolFactory.createAll(textOnlyGateway)) }
+        val textOnlyLlm = ScriptedLlmGateway(
+            ArrayDeque(
+                listOf(
+                    LlmResponse(
+                        text = "看图",
+                        toolCalls = listOf(
+                            ToolCall("c1", DeviceToolNames.GET_SCREEN, buildJsonObject { put("include_visual", true) }),
+                        ),
+                    ),
+                    LlmResponse(text = "完成", toolCalls = emptyList()),
+                ),
+            ),
+        )
+        AgentOrchestrator(textOnlyLlm, textOnlyRegistry).run(
+            runId = "run-text-only",
+            sessionId = "sess-1",
+            history = emptyList(),
+            userMessage = LlmMessage.user("看图"),
+            routing = ModelRoutingConfig(planner = plannerConfig, vision = null),
+            approvalHandler = FlowApprovalHandler(),
+            deviceGateway = textOnlyGateway,
+        ).toList()
+        assertFalse(textOnlyLlm.capturedRequests[1].messages.any { it.hasImages })
+    }
+
+    @Test
+    fun deviceToolsValidateNaNWaitAndMissingLongPressOrSwipeArgs() = runTest {
+        val gateway = FakeDeviceAutomationGateway(screen())
+        val tools = DeviceToolFactory.createAll(gateway).associateBy { it.definition.name }
+
+        val nanWait = tools.getValue(DeviceToolNames.WAIT)
+            .execute("w1", buildJsonObject { put("seconds", "NaN") })
+        assertTrue(nanWait.isError)
+        assertTrue(gateway.waitCalls.isEmpty())
+
+        val emptyLongPress = tools.getValue(DeviceToolNames.LONG_PRESS)
+            .execute("lp1", buildJsonObject {})
+        assertTrue(emptyLongPress.isError)
+        assertTrue(gateway.longPressCalls.isEmpty())
+
+        val halfCoordsLongPress = tools.getValue(DeviceToolNames.LONG_PRESS)
+            .execute("lp2", buildJsonObject { put("x", 100) })
+        assertTrue(halfCoordsLongPress.isError)
+
+        val emptySwipe = tools.getValue(DeviceToolNames.SWIPE)
+            .execute("sw1", buildJsonObject {})
+        assertTrue(emptySwipe.isError)
+        assertTrue(gateway.swipeCalls.isEmpty())
+
+        val partialSwipe = tools.getValue(DeviceToolNames.SWIPE)
+            .execute("sw2", buildJsonObject { put("start_x", 100); put("start_y", 200) })
+        assertTrue(partialSwipe.isError)
+    }
 }

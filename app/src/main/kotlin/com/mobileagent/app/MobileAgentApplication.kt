@@ -20,11 +20,15 @@ class MobileAgentApplication : Application() {
             androidContext(this@MobileAgentApplication)
             modules(appModule)
         }
-        // Trigger automatic TTL (14d) + LRU (200MB) cleanup for local SoM screenshot cache on startup.
+        // Trigger automatic TTL (14d) + LRU (200MB) cleanup for local SoM screenshot cache
+        // and prune stale exported trace JSON files under cacheDir/exports on startup.
         appScope.launch {
             runCatching {
                 val cacheManager: TraceAttachmentCacheManager = get()
                 cacheManager.cleanup()
+            }
+            runCatching {
+                com.mobileagent.app.ui.trace.TraceExportCacheCleaner.prune(cacheDir)
             }
         }
     }

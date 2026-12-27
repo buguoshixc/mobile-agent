@@ -555,4 +555,31 @@ class OrchestratorHardeningTest {
             capturedRequests.last().messages.any { it.textContent.contains("系统步数预算提醒") },
         )
     }
+
+    @Test
+    fun toolRegistryReplaceServerToolsNeverExposesEmptyGapToReaders() {
+        val registry = ToolRegistry()
+        fun mkTool(name: String): AgentTool = object : AgentTool {
+            override val definition = ToolDefinition(
+                name = "mcp.srv_a.$name",
+                description = name,
+                inputSchema = buildJsonObject {},
+                source = ToolSource.MCP,
+                serverId = "srv_a",
+                originalName = name,
+            )
+
+            override suspend fun execute(callId: String, arguments: JsonObject) =
+                ToolExecutionResult(callId, definition.name, name)
+        }
+
+        registry.replaceServerTools("srv_a", listOf(mkTool("keep"), mkTool("old")))
+        assertNotNull(registry.getTool("mcp.srv_a.keep"))
+        assertNotNull(registry.getTool("mcp.srv_a.old"))
+
+        registry.replaceServerTools("srv_a", listOf(mkTool("keep"), mkTool("added")))
+        assertNotNull(registry.getTool("mcp.srv_a.keep"))
+        assertNull(registry.getTool("mcp.srv_a.old"))
+        assertNotNull(registry.getTool("mcp.srv_a.added"))
+    }
 }

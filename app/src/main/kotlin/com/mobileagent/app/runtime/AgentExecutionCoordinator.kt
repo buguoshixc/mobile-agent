@@ -33,6 +33,7 @@ import com.mobileagent.core.model.TakeoverRequest
 import com.mobileagent.core.model.TraceSanitizer
 import com.mobileagent.core.model.VirtualDisplaySessionState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -54,7 +55,6 @@ data class AgentRuntimeState(
     val agentState: AgentState = AgentState.IDLE,
     val stepCount: Int = 0,
     val statusMessage: String = "",
-    val streamingText: String = "",
     val liveSteps: List<ExecutionStep> = emptyList(),
     val errorBanner: String? = null,
     val mcpWarnings: List<String> = emptyList(),
@@ -62,7 +62,6 @@ data class AgentRuntimeState(
     val pendingApproval: ApprovalRequest? = null,
     val pendingTakeover: TakeoverRequest? = null,
     val displaySession: VirtualDisplaySessionState = VirtualDisplaySessionState(),
-    val virtualDisplayPreviewBytes: ByteArray? = null,
     val phoneMcpStatus: PhoneMcpServerStatus = PhoneMcpServerStatus(),
     val activeMacroName: String? = null,
 ) {
@@ -70,13 +69,30 @@ data class AgentRuntimeState(
         get() = isRunning || phoneMcpStatus.isRunning || pendingApproval != null || pendingTakeover != null
 }
 
+internal interface AgentServiceLifecycleBridge {
+    fun onRunStarted()
+    fun onRunFinished()
+}
+
+private class AndroidAgentServiceLifecycleBridge(
+    private val appContext: Context,
+) : AgentServiceLifecycleBridge {
+    override fun onRunStarted() {
+        AgentForegroundService.start(appContext)
+    }
+
+    override fun onRunFinished() {
+        AgentForegroundService.onRunFinished(appContext)
+    }
+}
+
 /**
  * Application-level singleton that owns active agent & macro runs, coordinates Shizuku virtual
  * display lifecycle, mirrors remote Phone MCP Server state, and drives both the Chat UI and the
  * system floating overlay from a single source of truth.
  */
-class AgentExecutionCoordinator(
-    context: Context,
+class AgentExecutionCoordinator internal constructor(
+    private val serviceBridge: AgentServiceLifecycleBridge,
     private val chatRepository: ChatRepository,
     private val modelProfileRepository: ModelProfileRepository,
     private val memoryRepository: MemoryRepository,
@@ -92,12 +108,58 @@ class AgentExecutionCoordinator(
     private val deviceRouter: DeviceControllerRouter,
     private val overlayPreferencesRepository: OverlayPreferencesRepository,
     private val phoneMcpServerManager: PhoneMcpServerManager,
+    executionDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
-    private val appContext = context.applicationContext
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    constructor(
+        context: Context,
+        chatRepository: ChatRepository,
+        modelProfileRepository: ModelProfileRepository,
+        memoryRepository: MemoryRepository,
+        skillRepository: SkillRepository,
+        mcpRuntimeManager: McpRuntimeManager,
+        orchestrator: AgentOrchestrator,
+        macroReplayEngine: MacroReplayEngine,
+        approvalHandler: FlowApprovalHandler,
+        takeoverHandler: FlowHumanTakeoverHandler,
+        pauseController: RunPauseController,
+        toolRegistry: ToolRegistry,
+        deviceGateway: DeviceAutomationGateway,
+        deviceRouter: DeviceControllerRouter,
+        overlayPreferencesRepository: OverlayPreferencesRepository,
+        phoneMcpServerManager: PhoneMcpServerManager,
+    ) : this(
+        serviceBridge = AndroidAgentServiceLifecycleBridge(context.applicationContext),
+        chatRepository = chatRepository,
+        modelProfileRepository = modelProfileRepository,
+        memoryRepository = memoryRepository,
+        skillRepository = skillRepository,
+        mcpRuntimeManager = mcpRuntimeManager,
+        orchestrator = orchestrator,
+        macroReplayEngine = macroReplayEngine,
+        approvalHandler = approvalHandler,
+        takeoverHandler = takeoverHandler,
+        pauseController = pauseController,
+        toolRegistry = toolRegistry,
+        deviceGateway = deviceGateway,
+        deviceRouter = deviceRouter,
+        overlayPreferencesRepository = overlayPreferencesRepository,
+        phoneMcpServerManager = phoneMcpServerManager,
+        executionDispatcher = Dispatchers.Default,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + executionDispatcher)
+    private val runLock = Any()
 
     private val _runtimeState = MutableStateFlow(AgentRuntimeState())
     val runtimeState: StateFlow<AgentRuntimeState> = _runtimeState.asStateFlow()
+
+    // Kept separate from runtimeState so high-frequency token deltas and 1.8s virtual-display
+    // preview frames never trigger AgentForegroundService notification updates or RunningOverlay
+    // recomposition storms.
+    private val _streamingText = MutableStateFlow("")
+    val streamingText: StateFlow<String> = _streamingText.asStateFlow()
+
+    val virtualDisplayPreviewBytes: StateFlow<ByteArray?> = deviceRouter.virtualDisplayPreviewFrame
 
     private var activeRunJob: Job? = null
     private var activeRunGeneration = 0L
@@ -130,11 +192,6 @@ class AgentExecutionCoordinator(
             }
         }
         scope.launch {
-            deviceRouter.virtualDisplayPreviewFrame.collect { bytes ->
-                _runtimeState.update { it.copy(virtualDisplayPreviewBytes = bytes) }
-            }
-        }
-        scope.launch {
             phoneMcpServerManager.status.collect { mcpStatus ->
                 _runtimeState.update { it.copy(phoneMcpStatus = mcpStatus) }
             }
@@ -146,11 +203,11 @@ class AgentExecutionCoordinator(
         sessionId: String? = null,
         activeMcpServerIds: Set<String>? = null,
         onSessionResolved: (String) -> Unit = {},
-    ) {
+    ): Boolean {
         val prompt = skill.macroPlan?.originalGoal?.takeIf { it.isNotBlank() }
             ?: skill.triggerKeywords.firstOrNull()?.takeIf { it.isNotBlank() }
             ?: skill.name
-        startRunInternal(
+        return startRunInternal(
             sessionId = sessionId,
             rawText = prompt,
             activeMcpServerIds = activeMcpServerIds,
@@ -164,8 +221,8 @@ class AgentExecutionCoordinator(
         rawText: String,
         activeMcpServerIds: Set<String>? = null,
         onSessionResolved: (String) -> Unit = {},
-    ) {
-        startRunInternal(
+    ): Boolean {
+        return startRunInternal(
             sessionId = sessionId,
             rawText = rawText,
             activeMcpServerIds = activeMcpServerIds,
@@ -180,41 +237,49 @@ class AgentExecutionCoordinator(
         activeMcpServerIds: Set<String>?,
         explicitMacroSkill: SkillDefinition?,
         onSessionResolved: (String) -> Unit,
-    ) {
+    ): Boolean {
         val text = rawText.trim()
-        if (text.isEmpty() || _runtimeState.value.isRunning) return
-        val activeRemoteTool = phoneMcpServerManager.status.value.activeToolCall
-        if (!activeRemoteTool.isNullOrBlank()) {
-            _runtimeState.update {
-                it.copy(
-                    errorBanner = "当前正在处理局域网远程 MCP 调用（$activeRemoteTool），请稍候或先断开手机 MCP Server",
-                )
+        if (text.isEmpty()) return false
+
+        val previousJob: Job?
+        val generation: Long
+        synchronized(runLock) {
+            if (_runtimeState.value.isRunning) return false
+            val activeRemoteTool = phoneMcpServerManager.status.value.activeToolCall
+            if (!activeRemoteTool.isNullOrBlank()) {
+                _runtimeState.update {
+                    it.copy(
+                        errorBanner = "当前正在处理局域网远程 MCP 调用（$activeRemoteTool），请稍候或先断开手机 MCP Server",
+                    )
+                }
+                return false
             }
-            return
+            overlayPreferencesRepository.recordRecentCommand(text)
+            _streamingText.value = ""
+
+            val currentPhoneMcp = _runtimeState.value.phoneMcpStatus
+            val currentDisplay = _runtimeState.value.displaySession
+            _runtimeState.value = AgentRuntimeState(
+                isRunning = true,
+                activeSessionId = sessionId,
+                activeRunId = null,
+                agentState = AgentState.PLANNING,
+                statusMessage = "正在准备执行环境与技能匹配...",
+                displaySession = currentDisplay,
+                phoneMcpStatus = currentPhoneMcp,
+                activeMacroName = explicitMacroSkill?.macroPlan?.name,
+            )
+
+            previousJob = activeRunJob
+            activeRunJob = null
+            generation = ++activeRunGeneration
         }
-        overlayPreferencesRepository.recordRecentCommand(text)
-
-        val currentPhoneMcp = _runtimeState.value.phoneMcpStatus
-        val currentDisplay = _runtimeState.value.displaySession
-        _runtimeState.value = AgentRuntimeState(
-            isRunning = true,
-            activeSessionId = sessionId,
-            activeRunId = null,
-            agentState = AgentState.PLANNING,
-            statusMessage = "正在准备执行环境与技能匹配...",
-            displaySession = currentDisplay,
-            phoneMcpStatus = currentPhoneMcp,
-            activeMacroName = explicitMacroSkill?.macroPlan?.name,
-        )
-
-        val previousJob = activeRunJob
-        activeRunJob = null
         previousJob?.cancel()
-        val generation = ++activeRunGeneration
 
         val job = scope.launch(start = CoroutineStart.LAZY) {
             var runId: String? = null
             var resolvedSessionId: String? = null
+            var persistedRun: ExecutionRun? = null
             var runFinished = false
             var cancelledRun: ExecutionRun? = null
             var startedVirtualDisplayForRun = false
@@ -281,7 +346,7 @@ class AgentExecutionCoordinator(
                         },
                     )
                 }
-                AgentForegroundService.start(appContext)
+                serviceBridge.onRunStarted()
 
                 pauseController.reset()
                 registerDeviceTools()
@@ -308,6 +373,7 @@ class AgentExecutionCoordinator(
                     startedAt = System.currentTimeMillis(),
                 )
                 chatRepository.upsertRun(initialRun)
+                persistedRun = initialRun
 
                 val historyLlm = priorMessages.mapNotNull { msg ->
                     when (msg.role) {
@@ -371,19 +437,19 @@ class AgentExecutionCoordinator(
                         }
 
                         is AgentRunEvent.StateChanged -> {
+                            if (event.state == AgentState.PLANNING) {
+                                _streamingText.value = ""
+                            }
                             _runtimeState.update {
                                 it.copy(
                                     agentState = event.state,
                                     statusMessage = event.statusMessage,
-                                    streamingText = if (event.state == AgentState.PLANNING) "" else it.streamingText,
                                 )
                             }
                         }
 
                         is AgentRunEvent.TextDelta -> {
-                            _runtimeState.update {
-                                it.copy(streamingText = it.streamingText + event.delta)
-                            }
+                            _streamingText.update { it + event.delta }
                         }
 
                         is AgentRunEvent.StepRecorded -> {
@@ -418,6 +484,7 @@ class AgentExecutionCoordinator(
                                 ),
                             )
                             runFinished = true
+                            _streamingText.value = ""
                             _runtimeState.update {
                                 it.copy(
                                     isRunning = false,
@@ -427,7 +494,6 @@ class AgentExecutionCoordinator(
                                         AgentState.FAILED -> event.run.errorMessage.orEmpty()
                                         else -> "任务已结束"
                                     },
-                                    streamingText = "",
                                     errorBanner = if (event.run.status == AgentState.FAILED) {
                                         event.run.errorMessage
                                     } else {
@@ -447,6 +513,19 @@ class AgentExecutionCoordinator(
                 withContext(NonCancellable) {
                     val cancelText = cancelledRun?.errorMessage?.takeIf { it.isNotBlank() }
                         ?: "任务已被手动停止。"
+                    if (cancelledRun == null && !runFinished) {
+                        persistedRun?.let { baseRun ->
+                            runCatching {
+                                chatRepository.upsertRun(
+                                    baseRun.copy(
+                                        status = AgentState.CANCELLED,
+                                        errorMessage = cancelText,
+                                        finishedAt = System.currentTimeMillis(),
+                                    ),
+                                )
+                            }
+                        }
+                    }
                     val sid = resolvedSessionId
                     if (sid != null && rid != null && !runFinished) {
                         runCatching {
@@ -463,13 +542,15 @@ class AgentExecutionCoordinator(
                         }
                     }
                     if (rid != null) {
+                        if (_runtimeState.value.activeRunId == rid) {
+                            _streamingText.value = ""
+                        }
                         _runtimeState.update { state ->
                             if (state.activeRunId == rid) {
                                 state.copy(
                                     isRunning = false,
                                     agentState = AgentState.CANCELLED,
                                     statusMessage = cancelText,
-                                    streamingText = "",
                                     errorBanner = null,
                                     isPaused = false,
                                     pendingApproval = null,
@@ -487,6 +568,19 @@ class AgentExecutionCoordinator(
                 val rid = runId
                 val msg = TraceSanitizer.sanitizeText(e.message ?: "执行异常")
                 withContext(NonCancellable) {
+                    if (!runFinished) {
+                        persistedRun?.let { baseRun ->
+                            runCatching {
+                                chatRepository.upsertRun(
+                                    baseRun.copy(
+                                        status = AgentState.FAILED,
+                                        errorMessage = msg,
+                                        finishedAt = System.currentTimeMillis(),
+                                    ),
+                                )
+                            }
+                        }
+                    }
                     val sid = resolvedSessionId
                     if (sid != null && rid != null && !runFinished) {
                         runCatching {
@@ -502,13 +596,15 @@ class AgentExecutionCoordinator(
                             )
                         }
                     }
+                    if (rid == null || _runtimeState.value.activeRunId == rid) {
+                        _streamingText.value = ""
+                    }
                     _runtimeState.update { state ->
                         if (rid == null || state.activeRunId == rid) {
                             state.copy(
                                 isRunning = false,
                                 agentState = AgentState.FAILED,
                                 statusMessage = msg,
-                                streamingText = "",
                                 errorBanner = msg,
                                 isPaused = false,
                                 pendingApproval = null,
@@ -523,13 +619,25 @@ class AgentExecutionCoordinator(
             } finally {
                 val rid = runId
                 withContext(NonCancellable) {
-                    runCatching {
-                        phoneMcpServerManager.restoreDisplayModeAfterLocalRun(
-                            localRunStartedVirtualDisplay = startedVirtualDisplayForRun,
-                        )
+                    val shouldRestoreDisplay = synchronized(runLock) {
+                        generation == activeRunGeneration || !_runtimeState.value.isRunning
                     }
-                    if (generation == activeRunGeneration) {
-                        activeRunJob = null
+                    if (shouldRestoreDisplay) {
+                        runCatching {
+                            phoneMcpServerManager.restoreDisplayModeAfterLocalRun(
+                                localRunStartedVirtualDisplay = startedVirtualDisplayForRun,
+                            )
+                        }
+                    }
+                    val isCurrent = synchronized(runLock) {
+                        if (generation == activeRunGeneration) {
+                            activeRunJob = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (isCurrent) {
                         approvalHandler.cancelPending()
                         takeoverHandler.cancelPending()
                         pauseController.reset()
@@ -546,13 +654,21 @@ class AgentExecutionCoordinator(
                                 state
                             }
                         }
-                        AgentForegroundService.onRunFinished(appContext)
+                        serviceBridge.onRunFinished()
                     }
                 }
             }
         }
-        activeRunJob = job
+        synchronized(runLock) {
+            if (generation == activeRunGeneration) {
+                activeRunJob = job
+            } else {
+                job.cancel()
+                return false
+            }
+        }
         job.start()
+        return true
     }
 
     fun bringTargetAppToMainScreen() {
@@ -594,19 +710,22 @@ class AgentExecutionCoordinator(
         approvalHandler.cancelPending()
         takeoverHandler.cancelPending()
         pauseController.reset()
-        val job = activeRunJob
-        activeRunJob = null
-        activeRunGeneration++
+        val job: Job?
+        synchronized(runLock) {
+            job = activeRunJob
+            activeRunJob = null
+            activeRunGeneration++
+        }
         job?.cancel()
         if (phoneMcpServerManager.status.value.activeToolCall != null) {
             phoneMcpServerManager.emergencyStopAndDisconnect()
         }
+        _streamingText.value = ""
         _runtimeState.update {
             it.copy(
                 isRunning = false,
                 agentState = AgentState.CANCELLED,
                 statusMessage = "已急停",
-                streamingText = "",
                 isPaused = false,
                 pendingApproval = null,
                 pendingTakeover = null,
@@ -614,7 +733,7 @@ class AgentExecutionCoordinator(
             )
         }
         if (notifyService) {
-            AgentForegroundService.onRunFinished(appContext)
+            serviceBridge.onRunFinished()
         }
     }
 
@@ -635,11 +754,11 @@ class AgentExecutionCoordinator(
     }
 
     fun clearLiveStepsForSessionSwitch() {
+        _streamingText.value = ""
         _runtimeState.update {
             it.copy(
                 liveSteps = emptyList(),
                 stepCount = 0,
-                streamingText = "",
             )
         }
     }

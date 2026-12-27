@@ -7,3 +7,18 @@ plugins {
     alias(libs.plugins.kotlin.serialization) apply false
     alias(libs.plugins.ksp) apply false
 }
+
+tasks.register("unitTest") {
+    group = "verification"
+    description = "Runs JVM unit tests and Android debug unit tests across all modules."
+    dependsOn(
+        ":core:model:test",
+        ":core:safety:test",
+        ":core:llm:test",
+        ":core:mcp:test",
+        ":core:agent:test",
+        ":core:data:testDebugUnitTest",
+        ":automation:testDebugUnitTest",
+        ":app:testDebugUnitTest",
+    )
+}

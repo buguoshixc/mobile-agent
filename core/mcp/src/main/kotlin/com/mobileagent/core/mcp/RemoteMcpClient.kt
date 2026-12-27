@@ -1,9 +1,11 @@
 package com.mobileagent.core.mcp
 
+import com.mobileagent.core.model.EndpointSecurityPolicy
 import com.mobileagent.core.model.McpConnectionTestResult
 import com.mobileagent.core.model.McpServerConfig
 import com.mobileagent.core.model.McpToolAnnotations
 import com.mobileagent.core.model.McpTransportType
+import com.mobileagent.core.model.TraceSanitizer
 import io.ktor.client.HttpClient
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.delete
@@ -27,11 +29,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -42,12 +43,14 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import java.io.Closeable
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 private const val MCP_SESSION_ID_HEADER = "Mcp-Session-Id"
 private const val MCP_JSON_AND_SSE_ACCEPT = "application/json, text/event-stream"
+private const val MAX_TRACKED_AUTH_SESSIONS = 128
 private val STREAMABLE_FALLBACK_HTTP_STATUSES = setOf(400, 404, 405, 406, 501)
 
 class RemoteMcpClient(
@@ -55,12 +58,20 @@ class RemoteMcpClient(
     private val json: Json = DefaultMcpJson,
     private val clientName: String = "mobile-agent",
     private val clientVersion: String = "0.2.2",
-) : McpClient {
+) : McpClient, Closeable {
 
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val nextRequestId = AtomicLong(1L)
     private val legacySessions = ConcurrentHashMap<String, LegacySseState>()
-    private val sessionAuthHeaders = ConcurrentHashMap<String, Map<String, String>>()
+    private val sessionAuthHeaders = ConcurrentHashMap<String, TrackedSessionAuth>()
+
+    override fun close() {
+        val states = legacySessions.values.toList()
+        legacySessions.clear()
+        sessionAuthHeaders.clear()
+        states.forEach { runCatching { it.close() } }
+        clientScope.cancel(CancellationException("RemoteMcpClient closed"))
+    }
 
     override suspend fun connect(
         config: McpServerConfig,
@@ -94,6 +105,7 @@ class RemoteMcpClient(
         config: McpServerConfig,
         authHeaders: Map<String, String>,
     ): McpSession {
+        validateEndpointUrl(config.url)
         val start = System.currentTimeMillis()
         var issuedSessionId: String? = null
         try {
@@ -125,7 +137,7 @@ class RemoteMcpClient(
                 serverInfo = handshake.serverInfo,
                 latencyMs = (System.currentTimeMillis() - start).coerceAtLeast(1L),
             )
-            sessionAuthHeaders[sessionKey(session)] = authHeaders.toMap()
+            recordSessionAuth(sessionKey(session), authHeaders)
             return session
         } catch (e: Throwable) {
             if (e is CancellationException) throw e
@@ -144,6 +156,7 @@ class RemoteMcpClient(
         config: McpServerConfig,
         authHeaders: Map<String, String>,
     ): McpSession {
+        validateEndpointUrl(config.url)
         val start = System.currentTimeMillis()
         val state = LegacySseState(config, authHeaders.toMap())
         val readerJob = clientScope.launch { runLegacySseReader(state) }
@@ -173,16 +186,20 @@ class RemoteMcpClient(
                 )
             }
             val key = sessionKey(session)
-            state.onClosed = {
-                legacySessions.remove(key, state)
-                sessionAuthHeaders.remove(key)
-            }
-            if (state.closed) {
+            val attached = state.attachIfOpen(
+                onAttach = {
+                    legacySessions.put(key, state)?.close()
+                    recordSessionAuth(key, authHeaders)
+                },
+                onCloseCallback = {
+                    legacySessions.remove(key, state)
+                    sessionAuthHeaders.remove(key)
+                },
+            )
+            if (!attached) {
                 state.close()
                 throw McpException("MCP Legacy SSE 会话在握手后已断开")
             }
-            legacySessions.put(key, state)?.close()
-            sessionAuthHeaders[key] = authHeaders.toMap()
             return session
         } catch (e: Throwable) {
             state.close()
@@ -341,6 +358,7 @@ class RemoteMcpClient(
         method: String,
         params: JsonObject?,
     ): StreamableRpcOutcome {
+        val endpoint = validateEndpointUrl(config.url)
         val request = JsonRpcRequest(
             id = nextRequestId.getAndIncrement(),
             method = method,
@@ -348,7 +366,7 @@ class RemoteMcpClient(
         )
         val payload = json.encodeToString(JsonRpcRequest.serializer(), request)
         return try {
-            httpClient.preparePost(config.url) {
+            httpClient.preparePost(endpoint) {
                 contentType(ContentType.Application.Json)
                 header(HttpHeaders.Accept, MCP_JSON_AND_SSE_ACCEPT)
                 applyAuthHeaders(authHeaders)
@@ -357,9 +375,9 @@ class RemoteMcpClient(
             }.execute { response ->
                 val responseSessionId = headerCaseInsensitive(response.headers, MCP_SESSION_ID_HEADER)
                 if (!response.status.isSuccess()) {
-                    val errorBody = response.bodyAsText()
+                    val errorBody = TraceSanitizer.sanitizeText(response.bodyAsText().take(500))
                     throw McpException(
-                        message = "MCP Streamable HTTP 请求失败 (${response.status.value}): ${errorBody.take(500)}",
+                        message = "MCP Streamable HTTP 请求失败 (${response.status.value}): $errorBody",
                         httpStatus = response.status.value,
                     )
                 }
@@ -375,9 +393,9 @@ class RemoteMcpClient(
                         !contentType.contains("application/json", ignoreCase = true) &&
                         !contentType.contains("+json", ignoreCase = true)
                     ) {
-                        val body = response.bodyAsText()
+                        val body = TraceSanitizer.sanitizeText(response.bodyAsText().take(200))
                         throw McpException(
-                            message = "MCP Streamable HTTP 返回了不支持的 Content-Type: $contentType (${body.take(200)})",
+                            message = "MCP Streamable HTTP 返回了不支持的 Content-Type: $contentType ($body)",
                             cause = TransportRejectedException("Unsupported content type: $contentType"),
                         )
                     }
@@ -411,9 +429,10 @@ class RemoteMcpClient(
         authHeaders: Map<String, String>,
         notification: JsonRpcNotification,
     ): String? {
+        val endpoint = validateEndpointUrl(config.url)
         val payload = json.encodeToString(JsonRpcNotification.serializer(), notification)
         return try {
-            httpClient.preparePost(config.url) {
+            httpClient.preparePost(endpoint) {
                 contentType(ContentType.Application.Json)
                 header(HttpHeaders.Accept, MCP_JSON_AND_SSE_ACCEPT)
                 applyAuthHeaders(authHeaders)
@@ -422,9 +441,9 @@ class RemoteMcpClient(
             }.execute { response ->
                 val responseSessionId = headerCaseInsensitive(response.headers, MCP_SESSION_ID_HEADER)
                 if (!response.status.isSuccess()) {
-                    val errorBody = response.bodyAsText()
+                    val errorBody = TraceSanitizer.sanitizeText(response.bodyAsText().take(500))
                     throw McpException(
-                        message = "MCP Streamable HTTP 通知失败 (${response.status.value}): ${errorBody.take(500)}",
+                        message = "MCP Streamable HTTP 通知失败 (${response.status.value}): $errorBody",
                         httpStatus = response.status.value,
                     )
                 }
@@ -476,29 +495,30 @@ class RemoteMcpClient(
 
     private suspend fun runLegacySseReader(state: LegacySseState) {
         try {
-            httpClient.prepareGet(state.config.url) {
+            val sseUrl = validateEndpointUrl(state.config.url)
+            httpClient.prepareGet(sseUrl) {
                 header(HttpHeaders.Accept, "text/event-stream")
                 applyAuthHeaders(state.authHeaders)
             }.execute { response ->
                 if (!response.status.isSuccess()) {
-                    val errorBody = response.bodyAsText()
+                    val errorBody = TraceSanitizer.sanitizeText(response.bodyAsText().take(500))
                     throw McpException(
-                        message = "MCP Legacy SSE 连接失败 (${response.status.value}): ${errorBody.take(500)}",
+                        message = "MCP Legacy SSE 连接失败 (${response.status.value}): $errorBody",
                         httpStatus = response.status.value,
                     )
                 }
                 val contentType = response.headers[HttpHeaders.ContentType].orEmpty()
                 if (contentType.isNotBlank() && !contentType.contains("text/event-stream", ignoreCase = true)) {
-                    val body = response.bodyAsText()
+                    val body = TraceSanitizer.sanitizeText(response.bodyAsText().take(300))
                     throw McpException(
-                        message = "MCP Legacy SSE 响应不是 text/event-stream (Content-Type: $contentType): ${body.take(300)}",
+                        message = "MCP Legacy SSE 响应不是 text/event-stream (Content-Type: $contentType): $body",
                         cause = TransportRejectedException("Unsupported content type: $contentType"),
                     )
                 }
                 readSseEvents(response.bodyAsChannel()) { event ->
                     when (event.event) {
                         "endpoint" -> {
-                            val endpoint = resolveEndpointUrl(state.config.url, event.data)
+                            val endpoint = resolveSameOriginEndpointUrl(sseUrl, event.data)
                             state.messageEndpointUrl = endpoint
                             state.endpointDeferred.complete(endpoint)
                             false
@@ -564,8 +584,9 @@ class RemoteMcpClient(
             }
             val rawBody = response.bodyAsText()
             if (!response.status.isSuccess()) {
+                val safeBody = TraceSanitizer.sanitizeText(rawBody.take(500))
                 throw McpException(
-                    message = "MCP Legacy HTTP 请求失败 (${response.status.value}): ${rawBody.take(500)}",
+                    message = "MCP Legacy HTTP 请求失败 (${response.status.value}): $safeBody",
                     httpStatus = response.status.value,
                 )
             }
@@ -605,8 +626,9 @@ class RemoteMcpClient(
             }
             val rawBody = response.bodyAsText()
             if (!response.status.isSuccess()) {
+                val safeBody = TraceSanitizer.sanitizeText(rawBody.take(500))
                 throw McpException(
-                    message = "MCP Legacy HTTP 通知失败 (${response.status.value}): ${rawBody.take(500)}",
+                    message = "MCP Legacy HTTP 通知失败 (${response.status.value}): $safeBody",
                     httpStatus = response.status.value,
                 )
             }
@@ -768,9 +790,10 @@ class RemoteMcpClient(
     ) {
         if (sessionId.isBlank()) return
         try {
+            val endpoint = validateEndpointUrl(config.url)
             val timeoutMs = config.timeoutMs.coerceAtLeast(1L)
             withTimeoutOrNull(timeoutMs) {
-                val response = httpClient.delete(config.url) {
+                val response = httpClient.delete(endpoint) {
                     applyAuthHeaders(authHeaders)
                     header(MCP_SESSION_ID_HEADER, sessionId)
                 }
@@ -797,9 +820,35 @@ class RemoteMcpClient(
         authHeaders: Map<String, String>,
     ): Map<String, String> {
         val key = sessionKey(session)
-        val stored = sessionAuthHeaders[key] ?: legacySessions[key]?.authHeaders
+        val stored = sessionAuthHeaders[key]?.headers ?: legacySessions[key]?.authHeaders
         return (stored ?: emptyMap()) + authHeaders
     }
+
+    private fun recordSessionAuth(key: String, authHeaders: Map<String, String>) {
+        if (sessionAuthHeaders.size >= MAX_TRACKED_AUTH_SESSIONS) {
+            val overflow = sessionAuthHeaders.size - MAX_TRACKED_AUTH_SESSIONS + 1
+            sessionAuthHeaders.entries
+                .sortedBy { it.value.recordedAtMs }
+                .take(overflow)
+                .forEach { entry ->
+                    if (!legacySessions.containsKey(entry.key)) {
+                        sessionAuthHeaders.remove(entry.key, entry.value)
+                    }
+                }
+        }
+        sessionAuthHeaders[key] = TrackedSessionAuth(
+            headers = authHeaders.toMap(),
+            recordedAtMs = System.currentTimeMillis(),
+        )
+    }
+
+    private fun validateEndpointUrl(rawUrl: String): String =
+        EndpointSecurityPolicy.validateEndpointUrl(rawUrl).getOrElse { err ->
+            throw McpException(
+                message = err.message ?: "无效的 MCP 服务地址",
+                cause = err,
+            )
+        }
 
     private fun sessionKey(session: McpSession): String =
         "${session.serverConfig.id}|${session.resolvedTransport.name}|" +
@@ -810,14 +859,19 @@ class RemoteMcpClient(
         block: suspend () -> T,
     ): T {
         val timeoutMs = config.timeoutMs.coerceAtLeast(1L)
-        return try {
-            withTimeout(timeoutMs) { block() }
-        } catch (e: TimeoutCancellationException) {
+        var timedOut = true
+        var result: T? = null
+        withTimeoutOrNull(timeoutMs) {
+            result = block()
+            timedOut = false
+        }
+        if (timedOut) {
             throw McpException(
                 message = "MCP 请求超时（timeout ${config.timeoutMs}ms）",
-                cause = e,
             )
         }
+        @Suppress("UNCHECKED_CAST")
+        return result as T
     }
 
     private fun HttpRequestBuilder.applyAuthHeaders(headers: Map<String, String>) {
@@ -825,6 +879,11 @@ class RemoteMcpClient(
             if (name.isNotBlank()) header(name, value)
         }
     }
+
+    private data class TrackedSessionAuth(
+        val headers: Map<String, String>,
+        val recordedAtMs: Long,
+    )
 
     private data class StreamableHandshake(
         val sessionId: String?,
@@ -854,6 +913,19 @@ class RemoteMcpClient(
 
         @Volatile
         var onClosed: (() -> Unit)? = null
+
+        fun attachIfOpen(
+            onAttach: () -> Unit,
+            onCloseCallback: () -> Unit,
+        ): Boolean = synchronized(lock) {
+            if (closed) {
+                false
+            } else {
+                onClosed = onCloseCallback
+                onAttach()
+                true
+            }
+        }
 
         fun registerPending(
             idKey: String,
@@ -963,12 +1035,44 @@ private suspend fun readSseEvents(
     dispatch()
 }
 
-private fun resolveEndpointUrl(baseUrl: String, endpointData: String): String {
+private fun resolveSameOriginEndpointUrl(baseUrl: String, endpointData: String): String {
     val raw = endpointData.trim()
-    return try {
-        URI(baseUrl).resolve(raw).toString()
-    } catch (_: Exception) {
-        raw
+    if (raw.isEmpty()) {
+        throw McpException("MCP Legacy SSE endpoint 事件为空")
+    }
+    val baseUri = runCatching { URI(baseUrl.trim()) }.getOrElse { e ->
+        throw McpException("MCP 服务端地址格式无效: ${e.message}", cause = e)
+    }
+    val resolvedUri = runCatching { baseUri.resolve(raw) }.getOrElse { e ->
+        throw McpException("MCP Legacy SSE endpoint 地址格式无效: ${e.message}", cause = e)
+    }
+    val baseScheme = baseUri.scheme?.lowercase()
+    val resolvedScheme = resolvedUri.scheme?.lowercase()
+    val baseHost = baseUri.host?.lowercase()
+    val resolvedHost = resolvedUri.host?.lowercase()
+    if (baseScheme.isNullOrBlank() ||
+        baseHost.isNullOrBlank() ||
+        resolvedScheme != baseScheme ||
+        resolvedHost != baseHost ||
+        effectivePort(baseUri) != effectivePort(resolvedUri)
+    ) {
+        throw McpException(
+            "安全策略拦截：MCP Legacy SSE 返回的 endpoint 与服务端不同源（拒绝跨源重定向以防止凭据泄露或 SSRF）",
+        )
+    }
+    val resolvedString = resolvedUri.toString()
+    EndpointSecurityPolicy.validateEndpointUrl(resolvedString).getOrElse { err ->
+        throw McpException(err.message ?: "MCP Legacy SSE endpoint 地址无效", cause = err)
+    }
+    return resolvedString
+}
+
+private fun effectivePort(uri: URI): Int {
+    if (uri.port >= 0) return uri.port
+    return when (uri.scheme?.lowercase()) {
+        "https" -> 443
+        "http" -> 80
+        else -> -1
     }
 }
 

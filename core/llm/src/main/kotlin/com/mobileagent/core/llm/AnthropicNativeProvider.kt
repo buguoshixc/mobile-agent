@@ -2,6 +2,7 @@ package com.mobileagent.core.llm
 
 import com.mobileagent.core.model.ConnectionTestResult
 import com.mobileagent.core.model.ContentPart
+import com.mobileagent.core.model.EndpointSecurityPolicy
 import com.mobileagent.core.model.LlmMessage
 import com.mobileagent.core.model.LlmRequest
 import com.mobileagent.core.model.LlmResponse
@@ -12,6 +13,7 @@ import com.mobileagent.core.model.ProviderType
 import com.mobileagent.core.model.ResolvedModelConfig
 import com.mobileagent.core.model.TokenUsage
 import com.mobileagent.core.model.ToolCall
+import com.mobileagent.core.model.TraceSanitizer
 import io.ktor.client.HttpClient
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -32,11 +34,11 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -56,7 +58,7 @@ class AnthropicNativeProvider(
     ): LlmResponse {
         val codec = ToolWireNameCodec(request.tools.map { it.name })
         val payload = buildRequestPayload(config.profile, request, codec, stream = false)
-        val endpoint = resolveEndpoint(config.profile.baseUrl)
+        val endpoint = validateEndpoint(resolveEndpoint(config.profile.baseUrl))
 
         val response = httpClient.post(endpoint) {
             contentType(ContentType.Application.Json)
@@ -65,8 +67,9 @@ class AnthropicNativeProvider(
         }
         val rawBody = response.bodyAsText()
         if (!response.status.isSuccess()) {
+            val safeBody = TraceSanitizer.sanitizeText(rawBody.take(500))
             throw LlmException(
-                message = "Anthropic 原生请求失败 (${response.status.value}): ${rawBody.take(500)}",
+                message = "Anthropic 原生请求失败 (${response.status.value}): $safeBody",
                 httpStatus = response.status.value,
                 providerType = providerType,
             )
@@ -80,7 +83,7 @@ class AnthropicNativeProvider(
     ): Flow<LlmStreamEvent> = flow {
         val codec = ToolWireNameCodec(request.tools.map { it.name })
         val payload = buildRequestPayload(config.profile, request, codec, stream = true)
-        val endpoint = resolveEndpoint(config.profile.baseUrl)
+        val endpoint = validateEndpoint(resolveEndpoint(config.profile.baseUrl))
 
         val textBuilder = StringBuilder()
         val toolAccumulators = sortedMapOf<Int, MutableToolUseBlock>()
@@ -96,9 +99,9 @@ class AnthropicNativeProvider(
             setBody(json.encodeToString(JsonObject.serializer(), payload))
         }.execute { response ->
             if (!response.status.isSuccess()) {
-                val errBody = response.bodyAsText()
+                val errBody = TraceSanitizer.sanitizeText(response.bodyAsText().take(500))
                 throw LlmException(
-                    message = "Anthropic 流式请求失败 (${response.status.value}): ${errBody.take(500)}",
+                    message = "Anthropic 流式请求失败 (${response.status.value}): $errBody",
                     httpStatus = response.status.value,
                     providerType = providerType,
                 )
@@ -178,8 +181,9 @@ class AnthropicNativeProvider(
                         val errObj = eventObj["error"]?.takeIf { it is JsonObject }?.jsonObject
                         val errMsg = errObj?.get("message")?.jsonPrimitive?.contentOrNull
                             ?: eventObj.toString()
+                        val safeMsg = TraceSanitizer.sanitizeText(errMsg.take(500))
                         throw LlmException(
-                            message = "Anthropic 流式响应返回错误: ${errMsg.take(500)}",
+                            message = "Anthropic 流式响应返回错误: $safeMsg",
                             providerType = providerType,
                         )
                     }
@@ -266,8 +270,9 @@ class AnthropicNativeProvider(
             put("system", systemText)
         }
 
-        // Merge consecutive user/tool messages into a single Anthropic user message so tool_result
-        // blocks and follow-up text/image observations never violate Anthropic's alternating-role rule.
+        // Merge consecutive same-role turns (both user/tool and assistant) so tool_result
+        // blocks and follow-up text/image observations never violate Anthropic's alternating-role
+        // rule, and omit empty assistant turns that Anthropic rejects with HTTP 400.
         val encodedMessages = mutableListOf<JsonObject>()
         val nonSystem = request.messages.filter { it.role != MessageRole.SYSTEM }
         var i = 0
@@ -279,10 +284,24 @@ class AnthropicNativeProvider(
                     userGroup.add(nonSystem[i])
                     i++
                 }
-                encodedMessages.add(encodeMergedUserMessage(userGroup))
+                val encodedUser = encodeMergedUserMessage(userGroup, supportsVision = profile.supportsVision)
+                if ((encodedUser["content"] as? JsonArray)?.isNotEmpty() == true) {
+                    encodedMessages.add(encodedUser)
+                }
             } else {
-                encodedMessages.add(encodeStandardMessage(msg, codec))
-                i++
+                val assistantGroup = mutableListOf<LlmMessage>()
+                while (i < nonSystem.size && nonSystem[i].role == MessageRole.ASSISTANT) {
+                    assistantGroup.add(nonSystem[i])
+                    i++
+                }
+                val encodedAssistant = encodeMergedAssistantMessage(
+                    assistantGroup,
+                    codec,
+                    supportsVision = profile.supportsVision,
+                )
+                if ((encodedAssistant["content"] as? JsonArray)?.isNotEmpty() == true) {
+                    encodedMessages.add(encodedAssistant)
+                }
             }
         }
         put("messages", JsonArray(encodedMessages))
@@ -302,7 +321,10 @@ class AnthropicNativeProvider(
         }
     }
 
-    private fun encodeMergedUserMessage(messages: List<LlmMessage>): JsonObject = buildJsonObject {
+    private fun encodeMergedUserMessage(
+        messages: List<LlmMessage>,
+        supportsVision: Boolean = true,
+    ): JsonObject = buildJsonObject {
         put("role", "user")
         put("content", buildJsonArray {
             // Place tool_result blocks before follow-up text/image parts within the same user turn.
@@ -320,14 +342,62 @@ class AnthropicNativeProvider(
                 } else {
                     for (part in msg.parts) {
                         when (part) {
-                            is ContentPart.Text -> add(
+                            is ContentPart.Text -> if (part.text.isNotEmpty()) {
+                                add(
+                                    buildJsonObject {
+                                        put("type", "text")
+                                        put("text", part.text)
+                                    },
+                                )
+                            }
+
+                            is ContentPart.Image -> if (supportsVision) {
+                                add(
+                                    buildJsonObject {
+                                        put("type", "image")
+                                        put("source", buildJsonObject {
+                                            put("type", "base64")
+                                            put("media_type", part.mimeType)
+                                            put("data", part.base64Data)
+                                        })
+                                    },
+                                )
+                            } else {
+                                add(
+                                    buildJsonObject {
+                                        put("type", "text")
+                                        put("text", UNSUPPORTED_VISION_IMAGE_PLACEHOLDER)
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    private fun encodeMergedAssistantMessage(
+        messages: List<LlmMessage>,
+        codec: ToolWireNameCodec,
+        supportsVision: Boolean = true,
+    ): JsonObject = buildJsonObject {
+        put("role", "assistant")
+        put("content", buildJsonArray {
+            for (msg in messages) {
+                for (part in msg.parts) {
+                    when (part) {
+                        is ContentPart.Text -> if (part.text.isNotEmpty()) {
+                            add(
                                 buildJsonObject {
                                     put("type", "text")
                                     put("text", part.text)
                                 },
                             )
+                        }
 
-                            is ContentPart.Image -> add(
+                        is ContentPart.Image -> if (supportsVision) {
+                            add(
                                 buildJsonObject {
                                     put("type", "image")
                                     put("source", buildJsonObject {
@@ -337,38 +407,16 @@ class AnthropicNativeProvider(
                                     })
                                 },
                             )
+                        } else {
+                            add(
+                                buildJsonObject {
+                                    put("type", "text")
+                                    put("text", UNSUPPORTED_VISION_IMAGE_PLACEHOLDER)
+                                },
+                            )
                         }
                     }
                 }
-            }
-        })
-    }
-
-    private fun encodeStandardMessage(msg: LlmMessage, codec: ToolWireNameCodec): JsonObject = buildJsonObject {
-        put("role", if (msg.role == MessageRole.ASSISTANT) "assistant" else "user")
-        put("content", buildJsonArray {
-            for (part in msg.parts) {
-                when (part) {
-                    is ContentPart.Text -> add(
-                        buildJsonObject {
-                            put("type", "text")
-                            put("text", part.text)
-                        },
-                    )
-
-                    is ContentPart.Image -> add(
-                        buildJsonObject {
-                            put("type", "image")
-                            put("source", buildJsonObject {
-                                put("type", "base64")
-                                put("media_type", part.mimeType)
-                                put("data", part.base64Data)
-                            })
-                        },
-                    )
-                }
-            }
-            if (msg.role == MessageRole.ASSISTANT) {
                 for (call in msg.toolCalls) {
                     add(
                         buildJsonObject {
@@ -388,27 +436,29 @@ class AnthropicNativeProvider(
         codec: ToolWireNameCodec,
         fallbackModelId: String,
     ): LlmResponse {
-        val root = json.parseToJsonElement(rawBody).jsonObject
-        val modelId = root["model"]?.jsonPrimitive?.contentOrNull ?: fallbackModelId
-        val stopReason = root["stop_reason"]?.jsonPrimitive?.contentOrNull
-        val usageObj = root["usage"]?.takeIf { it is JsonObject }?.jsonObject
+        val root = (runCatching { json.parseToJsonElement(rawBody) }.getOrNull() as? JsonObject)
+            ?: throw LlmException("Anthropic 响应不是有效的 JSON 对象", providerType = providerType)
+        val modelId = (root["model"] as? JsonPrimitive)?.contentOrNull ?: fallbackModelId
+        val stopReason = (root["stop_reason"] as? JsonPrimitive)?.contentOrNull
+        val usageObj = root["usage"] as? JsonObject
         val usage = TokenUsage(
-            inputTokens = usageObj?.get("input_tokens")?.jsonPrimitive?.intOrNull ?: 0,
-            outputTokens = usageObj?.get("output_tokens")?.jsonPrimitive?.intOrNull ?: 0,
+            inputTokens = (usageObj?.get("input_tokens") as? JsonPrimitive)?.intOrNull ?: 0,
+            outputTokens = (usageObj?.get("output_tokens") as? JsonPrimitive)?.intOrNull ?: 0,
         )
 
-        val contentBlocks = root["content"]?.takeIf { it is JsonArray }?.jsonArray.orEmpty()
+        val contentBlocks = (root["content"] as? JsonArray).orEmpty()
         val textParts = mutableListOf<String>()
         val toolCalls = mutableListOf<ToolCall>()
 
         for (blockElement in contentBlocks) {
-            val block = blockElement.jsonObject
-            when (block["type"]?.jsonPrimitive?.contentOrNull) {
-                "text" -> block["text"]?.jsonPrimitive?.contentOrNull?.let { textParts.add(it) }
+            val block = blockElement as? JsonObject ?: continue
+            when ((block["type"] as? JsonPrimitive)?.contentOrNull) {
+                "text" -> (block["text"] as? JsonPrimitive)?.contentOrNull?.let { textParts.add(it) }
                 "tool_use" -> {
-                    val id = block["id"]?.jsonPrimitive?.contentOrNull ?: "toolu_${UUID.randomUUID().toString().take(8)}"
-                    val wireName = block["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val input = block["input"]?.takeIf { it is JsonObject }?.jsonObject ?: buildJsonObject {}
+                    val id = (block["id"] as? JsonPrimitive)?.contentOrNull
+                        ?: "toolu_${UUID.randomUUID().toString().take(8)}"
+                    val wireName = (block["name"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+                    val input = block["input"] as? JsonObject ?: buildJsonObject {}
                     toolCalls.add(
                         ToolCall(
                             id = id,
@@ -429,13 +479,38 @@ class AnthropicNativeProvider(
         )
     }
 
+    private fun validateEndpoint(endpoint: String): String =
+        EndpointSecurityPolicy.validateEndpointUrl(endpoint).getOrElse { err ->
+            throw LlmException(
+                message = err.message ?: "无效的接口地址",
+                providerType = providerType,
+                cause = err,
+            )
+        }
+
     private fun io.ktor.client.request.HttpRequestBuilder.applyAuthAndHeaders(config: ResolvedModelConfig) {
-        if (config.apiKey.isNotBlank()) {
+        val hasCustomApiKey = config.customHeaders.keys.any {
+            it.trim().equals("x-api-key", ignoreCase = true)
+        }
+        val hasCustomVersion = config.customHeaders.keys.any {
+            it.trim().equals("anthropic-version", ignoreCase = true)
+        }
+        if (config.apiKey.isNotBlank() && !hasCustomApiKey) {
+            headers.remove("x-api-key")
             header("x-api-key", config.apiKey)
         }
-        header("anthropic-version", anthropicVersion)
+        if (!hasCustomVersion) {
+            headers.remove("anthropic-version")
+            header("anthropic-version", anthropicVersion)
+        }
         config.customHeaders.forEach { (k, v) ->
-            if (k.isNotBlank()) header(k, v)
+            val cleanKey = k.trim()
+            if (cleanKey.isNotEmpty()) {
+                headers.names()
+                    .filter { it.equals(cleanKey, ignoreCase = true) }
+                    .forEach { headers.remove(it) }
+                header(cleanKey, v)
+            }
         }
     }
 
@@ -454,4 +529,8 @@ class AnthropicNativeProvider(
         var initialInput: JsonObject? = null,
         val partialJson: StringBuilder = StringBuilder(),
     )
+
+    private companion object {
+        const val UNSUPPORTED_VISION_IMAGE_PLACEHOLDER = "[图片已省略：当前模型不支持视觉输入]"
+    }
 }

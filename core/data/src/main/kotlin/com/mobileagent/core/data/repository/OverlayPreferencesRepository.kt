@@ -10,30 +10,51 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 
 class OverlayPreferencesRepository(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val appContext = context.applicationContext
+    private val prefs by lazy {
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
     private val stringListSerializer = ListSerializer(String.serializer())
 
-    private val _floatingBallEnabled = MutableStateFlow(prefs.getBoolean(KEY_FLOATING_BALL_ENABLED, false))
-    val floatingBallEnabled: StateFlow<Boolean> = _floatingBallEnabled.asStateFlow()
+    private val _floatingBallEnabled: MutableStateFlow<Boolean> by lazy {
+        MutableStateFlow(prefs.getBoolean(KEY_FLOATING_BALL_ENABLED, false))
+    }
+    val floatingBallEnabled: StateFlow<Boolean>
+        get() = _floatingBallEnabled.asStateFlow()
 
-    private val _recentCommands = MutableStateFlow(loadRecentCommands())
-    val recentCommands: StateFlow<List<String>> = _recentCommands.asStateFlow()
+    private val _recentCommands: MutableStateFlow<List<String>> by lazy {
+        MutableStateFlow(loadRecentCommands())
+    }
+    val recentCommands: StateFlow<List<String>>
+        get() = _recentCommands.asStateFlow()
 
-    private val _selectedMcpServerIds = MutableStateFlow(loadSelectedMcpServerIds())
-    val selectedMcpServerIds: StateFlow<Set<String>?> = _selectedMcpServerIds.asStateFlow()
+    private val _selectedMcpServerIds: MutableStateFlow<Set<String>?> by lazy {
+        MutableStateFlow(loadSelectedMcpServerIds())
+    }
+    val selectedMcpServerIds: StateFlow<Set<String>?>
+        get() = _selectedMcpServerIds.asStateFlow()
 
-    private val _executionDisplayMode = MutableStateFlow(loadExecutionDisplayMode())
-    val executionDisplayMode: StateFlow<ExecutionDisplayMode> = _executionDisplayMode.asStateFlow()
+    private val _executionDisplayMode: MutableStateFlow<ExecutionDisplayMode> by lazy {
+        MutableStateFlow(loadExecutionDisplayMode())
+    }
+    val executionDisplayMode: StateFlow<ExecutionDisplayMode>
+        get() = _executionDisplayMode.asStateFlow()
 
-    private val _preferredBackendName = MutableStateFlow(loadPreferredBackendName())
-    val preferredBackendName: StateFlow<String> = _preferredBackendName.asStateFlow()
+    private val _preferredBackendName: MutableStateFlow<String> by lazy {
+        MutableStateFlow(loadPreferredBackendName())
+    }
+    val preferredBackendName: StateFlow<String>
+        get() = _preferredBackendName.asStateFlow()
 
-    private val _maxAgentSteps = MutableStateFlow(loadMaxAgentSteps())
-    val maxAgentSteps: StateFlow<Int> = _maxAgentSteps.asStateFlow()
+    private val _maxAgentSteps: MutableStateFlow<Int> by lazy {
+        MutableStateFlow(loadMaxAgentSteps())
+    }
+    val maxAgentSteps: StateFlow<Int>
+        get() = _maxAgentSteps.asStateFlow()
 
     @Synchronized
     fun setExecutionDisplayMode(mode: ExecutionDisplayMode) {

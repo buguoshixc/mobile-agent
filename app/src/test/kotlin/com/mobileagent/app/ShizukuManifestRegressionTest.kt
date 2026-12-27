@@ -38,6 +38,39 @@ class ShizukuManifestRegressionTest {
     }
 
     @Test
+    fun `AndroidManifest uses networkSecurityConfig and declares microphone FGS type`() {
+        val manifestFile = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+        ).firstOrNull { it.isFile }
+        assertTrue("Expected AndroidManifest.xml to exist", manifestFile != null)
+        val xml = manifestFile!!.readText(Charsets.UTF_8)
+
+        assertFalse(
+            "Global usesCleartextTraffic must not be hardcoded in AndroidManifest.xml",
+            xml.contains("""android:usesCleartextTraffic="true""""),
+        )
+        assertTrue(
+            "AndroidManifest must reference network_security_config",
+            xml.contains("""android:networkSecurityConfig="@xml/network_security_config""""),
+        )
+        assertTrue(
+            "AndroidManifest must declare FOREGROUND_SERVICE_MICROPHONE permission",
+            xml.contains("""android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE""""),
+        )
+        assertTrue(
+            "AgentForegroundService must declare specialUse|microphone foregroundServiceType",
+            xml.contains("""android:foregroundServiceType="specialUse|microphone""""),
+        )
+
+        val networkConfigFile = listOf(
+            File("src/main/res/xml/network_security_config.xml"),
+            File("app/src/main/res/xml/network_security_config.xml"),
+        ).firstOrNull { it.isFile }
+        assertTrue("Expected network_security_config.xml to exist", networkConfigFile != null)
+    }
+
+    @Test
     fun `FlowApprovalHandler clears pending request cleanly when remote approval times out`() = runBlocking {
         val handler = FlowApprovalHandler()
         val req = ApprovalRequest(
