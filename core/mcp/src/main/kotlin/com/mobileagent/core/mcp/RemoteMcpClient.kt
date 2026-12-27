@@ -57,7 +57,7 @@ class RemoteMcpClient(
     private val httpClient: HttpClient,
     private val json: Json = DefaultMcpJson,
     private val clientName: String = "mobile-agent",
-    private val clientVersion: String = "0.2.2",
+    private val clientVersion: String = "0.2.3",
 ) : McpClient, Closeable {
 
     private val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
