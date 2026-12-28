@@ -1,6 +1,6 @@
 # Mobile Agent 架构设计文档
 
-> **文档状态**：v0.2.0（含后台虚拟屏、Skills/宏重放与双向 MCP Server 架构）  
+> **文档状态**：v0.3.0（含后台虚拟屏、参数化快捷宏、智能上下文压缩、三协议推理流、安全深链与双向 MCP USB/LAN 加固架构）  
 > **目标平台**：Android 11+（`minSdk = 30`）  
 > **技术栈**：Kotlin + Jetpack Compose + Coroutines/Flow + Room + Ktor Client & Server (CIO)/OkHttp + Shizuku
 
@@ -193,6 +193,7 @@ data class ToolDefinition(
 | `device.get_screen` | 获取当前屏幕精简 UI 树（支持 `include_visual: Boolean = false` 按需附带 SoM 标注截图） | `READ_ONLY` |
 | `device.list_apps` | 列出已安装可启动应用（支持按关键词过滤，返回包名与应用名） | `READ_ONLY` |
 | `device.open_app` | 通过包名拉起目标 App | `MUTATING` |
+| `device.open_url` | 通过 `ACTION_VIEW` 打开 `https://` 网页或应用深链（支持 Shizuku 虚拟屏 `--display` 定向路由），经 `UrlSafetyPolicy` 拦截危险协议并对支付/通信深链强制审批 | 经 `UrlSafetyPolicy` + `SafetyGuard` 判定 |
 | `device.click_node` | 点击当前 UI 树中指定 `node_id` 对应的元素 | 经 SafetyGuard 动态判定 |
 | `device.click_point` | 点击归一化坐标 `(x, y)`（`0..1000`，用于无 UI 节点的纯视觉场景） | 经 SafetyGuard 动态判定 |
 | `device.long_press` | 长按指定节点或坐标 | 经 SafetyGuard 动态判定 |
@@ -558,3 +559,32 @@ flowchart LR
   - 强制随机 32 字节 URL-safe **Bearer Token**（常量时间校验，通过 `AndroidKeystoreSecretStore` 加密持久保存，支持一键重置与一键复制客户端配置 JSON）；
   - 可选注册 Android `NsdManager`（`_mcp._tcp.`）局域网服务发现；
   - 每次远程工具调用强制经本机 `SafetyGuard` 评估，高危操作弹出本机审批卡片等待人工放行，手机悬浮条实时显示远程调用状态并提供一键「急停/断开」开关。
+
+---
+
+## 9. v0.3.0 生产级效能、安全与体验升级架构
+
+### 9.1 四阶段上下文压缩（`ContextWindowCompactor`）与三协议深度思考流
+
+- **四阶段上下文压缩**：在每次出站 LLM 请求前按顺序执行：
+  1. **历史截图裁剪**（`ContextImageTrimmer`）：仅保留最近 N 步视觉输入；
+  2. **历史 UI 树压缩**：仅在最近 2 次含屏工具返回中保留完整 `compactTree`，更早步骤保留结构化状态字段（`foregroundPackage`、`nodeCount`、`screenSignature` 等）并折叠冗长 UI 树，显著降低多步操屏输入 Token 成本（原始快照仍完整落盘至 Room 供 Trace Inspector 审计）；
+  3. **超大工具响应截断**：对超过 12,000 字符的非屏幕工具结果执行头尾保留截断；
+  4. **原子轮次滑动预算**：基于当前模型 `maxContextTokens` 按保守字符预算丢弃最老的中间完整 `assistant(toolCalls) + tool` 原子轮次，绝不拆散工具调用对。
+- **三协议推理思考流与抗退化重试**：
+  - OpenAI-Compatible（`reasoning_content` / `reasoning`）、Gemini Native（`thought: true`）、Anthropic Native（`thinking_delta`）均实时发射 `LlmStreamEvent.ReasoningDelta`，在聊天运行态渲染可折叠「深度思考」面板，并在多轮工具调用时为 DeepSeek-R1 等模型自动回传 `reasoning_content`；
+  - OpenAI-Compatible 流式请求遇旧网关拒绝 `stream_options`（400/422）自动去参数透明重试；`LlmRouter` 遵循 HTTP `Retry-After` 限流退避头。
+
+### 9.2 参数化零 Token 快捷宏与受护栏保护的 `device.open_url`
+
+- **参数化宏（`MacroParameter`）**：Trace 固化时可自动识别 `INPUT_TEXT` 步骤生成 `{{query}}` / `{{input_N}}` 模板参数，支持「对话框填写参数执行」和「对话内联参数触发」（如 `美团搜索 霸王茶姬`、`发消息 收件人=李四 内容="明天见"`），运行时自动替换模板并保持全链路 `SafetyGuard` 护栏及失败交回 LLM 纠偏（附带本次运行参数上下文）。
+- **安全深链直达（`device.open_url` + `UrlSafetyPolicy`）**：一步打开网页或应用 Deep Link（Shizuku AIDL v5 `openUrlOnDisplay` 支持后台虚拟屏隔离打开），硬拦截 `javascript:` / `file:` / `content:` / `intent:` / `data:` 等危险协议，对支付/电话/短信/邮件/结算链接强制弹出高危确认。
+
+### 9.3 手机 MCP Server 安全加固与 USB `adb forward` 回环模式
+
+- **DNS Rebinding / CSRF 防护（`PhoneMcpOriginGuard`）**：依据 MCP Streamable HTTP 规范对入站请求校验 `Origin` 与 `Host` 头，阻断任意第三方域名的跨站请求（返回 `403 Forbidden`），同时对无 `Origin` 头的原生桌面 MCP 客户端保持零阻力兼容。
+- **双绑定模式（`PhoneMcpBindMode`）**：除 Wi-Fi 局域网绑定（`LAN_IPV4`）外，新增 **USB 调试回环模式（`USB_LOOPBACK`，仅绑定 `127.0.0.1`）**，无需 Wi-Fi、零局域网暴露面，配合界面一键复制的 `adb forward tcp:<port> tcp:<port>` 即可稳定直连电脑端 Agent。
+
+### 9.4 本地执行与 Token 统计看板（`RunUsageOverview`）
+
+- 完全基于本机 Room `execution_runs` 表聚合最近 500 次运行的总任务数、成功率、零 Token 快捷宏次数、总输入/输出 Token 以及按模型分布的消耗排行，全程离线统计无云端上报。
