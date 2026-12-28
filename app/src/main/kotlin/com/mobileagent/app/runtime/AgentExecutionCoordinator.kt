@@ -159,6 +159,9 @@ class AgentExecutionCoordinator internal constructor(
     private val _streamingText = MutableStateFlow("")
     val streamingText: StateFlow<String> = _streamingText.asStateFlow()
 
+    private val _streamingReasoning = MutableStateFlow("")
+    val streamingReasoning: StateFlow<String> = _streamingReasoning.asStateFlow()
+
     val virtualDisplayPreviewBytes: StateFlow<ByteArray?> = deviceRouter.virtualDisplayPreviewFrame
 
     private var activeRunJob: Job? = null
@@ -256,6 +259,7 @@ class AgentExecutionCoordinator internal constructor(
             }
             overlayPreferencesRepository.recordRecentCommand(text)
             _streamingText.value = ""
+            _streamingReasoning.value = ""
 
             val currentPhoneMcp = _runtimeState.value.phoneMcpStatus
             val currentDisplay = _runtimeState.value.displaySession
@@ -439,6 +443,7 @@ class AgentExecutionCoordinator internal constructor(
                         is AgentRunEvent.StateChanged -> {
                             if (event.state == AgentState.PLANNING) {
                                 _streamingText.value = ""
+                                _streamingReasoning.value = ""
                             }
                             _runtimeState.update {
                                 it.copy(
@@ -450,6 +455,10 @@ class AgentExecutionCoordinator internal constructor(
 
                         is AgentRunEvent.TextDelta -> {
                             _streamingText.update { it + event.delta }
+                        }
+
+                        is AgentRunEvent.ReasoningDelta -> {
+                            _streamingReasoning.update { it + event.delta }
                         }
 
                         is AgentRunEvent.StepRecorded -> {
@@ -485,6 +494,7 @@ class AgentExecutionCoordinator internal constructor(
                             )
                             runFinished = true
                             _streamingText.value = ""
+                            _streamingReasoning.value = ""
                             _runtimeState.update {
                                 it.copy(
                                     isRunning = false,
@@ -544,6 +554,7 @@ class AgentExecutionCoordinator internal constructor(
                     if (rid != null) {
                         if (_runtimeState.value.activeRunId == rid) {
                             _streamingText.value = ""
+                            _streamingReasoning.value = ""
                         }
                         _runtimeState.update { state ->
                             if (state.activeRunId == rid) {
@@ -598,6 +609,7 @@ class AgentExecutionCoordinator internal constructor(
                     }
                     if (rid == null || _runtimeState.value.activeRunId == rid) {
                         _streamingText.value = ""
+                        _streamingReasoning.value = ""
                     }
                     _runtimeState.update { state ->
                         if (rid == null || state.activeRunId == rid) {
@@ -721,6 +733,7 @@ class AgentExecutionCoordinator internal constructor(
             phoneMcpServerManager.emergencyStopAndDisconnect()
         }
         _streamingText.value = ""
+        _streamingReasoning.value = ""
         _runtimeState.update {
             it.copy(
                 isRunning = false,
@@ -755,6 +768,7 @@ class AgentExecutionCoordinator internal constructor(
 
     fun clearLiveStepsForSessionSwitch() {
         _streamingText.value = ""
+        _streamingReasoning.value = ""
         _runtimeState.update {
             it.copy(
                 liveSteps = emptyList(),

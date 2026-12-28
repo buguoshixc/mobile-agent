@@ -73,6 +73,7 @@ class OpenAiCompatibleProvider(
                 message = "OpenAI-Compatible 请求失败 (${response.status.value}): $safeBody",
                 httpStatus = response.status.value,
                 providerType = providerType,
+                retryAfterMs = parseRetryAfterHeaderMs(response.headers[HttpHeaders.RetryAfter]),
             )
         }
         return parseCompleteResponse(rawBody, codec, config.profile.modelId)
@@ -83,14 +84,50 @@ class OpenAiCompatibleProvider(
         request: LlmRequest,
     ): Flow<LlmStreamEvent> = flow {
         val codec = ToolWireNameCodec(request.tools.map { it.name })
-        val payload = buildRequestPayload(config.profile, request, codec, stream = true)
         val endpoint = validateEndpoint(resolveEndpoint(config.profile.baseUrl))
+        val shouldRetryWithoutStreamOptions = executeStreamAttempt(
+            config = config,
+            request = request,
+            codec = codec,
+            endpoint = endpoint,
+            includeStreamOptions = true,
+            emitEvent = { emit(it) },
+        )
+        if (shouldRetryWithoutStreamOptions) {
+            executeStreamAttempt(
+                config = config,
+                request = request,
+                codec = codec,
+                endpoint = endpoint,
+                includeStreamOptions = false,
+                emitEvent = { emit(it) },
+            )
+        }
+    }
+
+    private suspend fun executeStreamAttempt(
+        config: ResolvedModelConfig,
+        request: LlmRequest,
+        codec: ToolWireNameCodec,
+        endpoint: String,
+        includeStreamOptions: Boolean,
+        emitEvent: suspend (LlmStreamEvent) -> Unit,
+    ): Boolean {
+        val payload = buildRequestPayload(
+            profile = config.profile,
+            request = request,
+            codec = codec,
+            stream = true,
+            includeStreamOptions = includeStreamOptions,
+        )
 
         val textBuilder = StringBuilder()
+        val reasoningBuilder = StringBuilder()
         val toolAccumulators = sortedMapOf<Int, MutableToolCallAccumulator>()
         var usage = TokenUsage()
         var finishReason: String? = null
         var responseModel = config.profile.modelId
+        var retryWithoutStreamOptions = false
 
         httpClient.preparePost(endpoint) {
             contentType(ContentType.Application.Json)
@@ -99,11 +136,17 @@ class OpenAiCompatibleProvider(
             setBody(json.encodeToString(JsonObject.serializer(), payload))
         }.execute { response ->
             if (!response.status.isSuccess()) {
-                val errBody = TraceSanitizer.sanitizeText(response.bodyAsText().take(500))
+                val rawErrBody = response.bodyAsText().take(500)
+                if (includeStreamOptions && isStreamOptionsRejected(response.status.value, rawErrBody)) {
+                    retryWithoutStreamOptions = true
+                    return@execute
+                }
+                val errBody = TraceSanitizer.sanitizeText(rawErrBody)
                 throw LlmException(
                     message = "OpenAI-Compatible 流式请求失败 (${response.status.value}): $errBody",
                     httpStatus = response.status.value,
                     providerType = providerType,
+                    retryAfterMs = parseRetryAfterHeaderMs(response.headers[HttpHeaders.RetryAfter]),
                 )
             }
 
@@ -112,8 +155,9 @@ class OpenAiCompatibleProvider(
                 !contentTypeHeader.contains("text/event-stream", ignoreCase = true)
             ) {
                 val parsed = parseCompleteResponse(response.bodyAsText(), codec, config.profile.modelId)
-                if (parsed.text.isNotEmpty()) emit(LlmStreamEvent.TextDelta(parsed.text))
-                emit(LlmStreamEvent.Completed(parsed))
+                if (parsed.reasoningText.isNotEmpty()) emitEvent(LlmStreamEvent.ReasoningDelta(parsed.reasoningText))
+                if (parsed.text.isNotEmpty()) emitEvent(LlmStreamEvent.TextDelta(parsed.text))
+                emitEvent(LlmStreamEvent.Completed(parsed))
                 return@execute
             }
 
@@ -151,10 +195,15 @@ class OpenAiCompatibleProvider(
                 firstChoice["finish_reason"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull?.let { finishReason = it }
 
                 val delta = firstChoice["delta"]?.takeIf { it is JsonObject }?.jsonObject ?: continue
+                val reasoningDelta = extractContentText(delta["reasoning_content"] ?: delta["reasoning"])
+                if (reasoningDelta.isNotEmpty()) {
+                    reasoningBuilder.append(reasoningDelta)
+                    emitEvent(LlmStreamEvent.ReasoningDelta(reasoningDelta))
+                }
                 val textDelta = extractContentText(delta["content"])
                 if (textDelta.isNotEmpty()) {
                     textBuilder.append(textDelta)
-                    emit(LlmStreamEvent.TextDelta(textDelta))
+                    emitEvent(LlmStreamEvent.TextDelta(textDelta))
                 }
 
                 val deltaTools = delta["tool_calls"]?.takeIf { it is JsonArray }?.jsonArray
@@ -192,7 +241,7 @@ class OpenAiCompatibleProvider(
                     arguments = parseArgumentsObject(rawArgs),
                 )
             }
-            emit(
+            emitEvent(
                 LlmStreamEvent.Completed(
                     LlmResponse(
                         text = textBuilder.toString(),
@@ -200,10 +249,18 @@ class OpenAiCompatibleProvider(
                         usage = usage,
                         finishReason = finishReason,
                         modelId = responseModel,
+                        reasoningText = reasoningBuilder.toString(),
                     ),
                 ),
             )
         }
+        return retryWithoutStreamOptions
+    }
+
+    private fun isStreamOptionsRejected(httpStatus: Int, errorBody: String): Boolean {
+        if (httpStatus != 400 && httpStatus != 422) return false
+        val lower = errorBody.lowercase()
+        return lower.contains("stream_options") || lower.contains("include_usage")
     }
 
     override suspend fun testConnection(
@@ -243,10 +300,11 @@ class OpenAiCompatibleProvider(
         request: LlmRequest,
         codec: ToolWireNameCodec,
         stream: Boolean,
+        includeStreamOptions: Boolean = true,
     ): JsonObject = buildJsonObject {
         put("model", profile.modelId)
         put("stream", stream)
-        if (stream) {
+        if (stream && includeStreamOptions) {
             put("stream_options", buildJsonObject { put("include_usage", true) })
         }
         (request.temperature ?: profile.temperature)?.let { put("temperature", it) }
@@ -339,6 +397,9 @@ class OpenAiCompatibleProvider(
         }
 
         if (msg.role == MessageRole.ASSISTANT && msg.toolCalls.isNotEmpty()) {
+            msg.reasoningContent?.takeIf { it.isNotBlank() }?.let {
+                put("reasoning_content", it)
+            }
             put("tool_calls", buildJsonArray {
                 for (call in msg.toolCalls) {
                     add(
@@ -376,6 +437,7 @@ class OpenAiCompatibleProvider(
             ?: throw LlmException("OpenAI-Compatible 响应缺少 message 字段", providerType = providerType)
 
         val text = extractContentText(message["content"])
+        val reasoningText = extractContentText(message["reasoning_content"] ?: message["reasoning"])
         val toolCalls = (message["tool_calls"] as? JsonArray).orEmpty().mapNotNull { item ->
             val tcObj = item as? JsonObject ?: return@mapNotNull null
             val id = (tcObj["id"] as? JsonPrimitive)?.contentOrNull
@@ -399,6 +461,7 @@ class OpenAiCompatibleProvider(
             usage = usage,
             finishReason = finishReason,
             modelId = modelId,
+            reasoningText = reasoningText,
         )
     }
 

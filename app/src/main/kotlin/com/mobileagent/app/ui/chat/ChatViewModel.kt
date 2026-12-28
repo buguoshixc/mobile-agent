@@ -42,6 +42,7 @@ data class ChatRunUiState(
     val agentState: AgentState = AgentState.IDLE,
     val statusMessage: String = "",
     val streamingText: String = "",
+    val streamingReasoning: String = "",
     val liveSteps: List<ExecutionStep> = emptyList(),
     val activeRunId: String? = null,
     val errorBanner: String? = null,
@@ -111,12 +112,14 @@ class ChatViewModel(
     val runUiState: StateFlow<ChatRunUiState> = combine(
         coordinator.runtimeState,
         coordinator.streamingText,
-    ) { runtime, streamingText ->
+        coordinator.streamingReasoning,
+    ) { runtime, streamingText, streamingReasoning ->
         ChatRunUiState(
             isRunning = runtime.isRunning,
             agentState = runtime.agentState,
             statusMessage = runtime.statusMessage,
             streamingText = streamingText,
+            streamingReasoning = streamingReasoning,
             liveSteps = runtime.liveSteps,
             activeRunId = runtime.activeRunId,
             errorBanner = runtime.errorBanner,

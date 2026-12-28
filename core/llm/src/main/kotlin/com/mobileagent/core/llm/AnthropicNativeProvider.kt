@@ -72,6 +72,7 @@ class AnthropicNativeProvider(
                 message = "Anthropic 原生请求失败 (${response.status.value}): $safeBody",
                 httpStatus = response.status.value,
                 providerType = providerType,
+                retryAfterMs = parseRetryAfterHeaderMs(response.headers[HttpHeaders.RetryAfter]),
             )
         }
         return parseCompleteResponse(rawBody, codec, config.profile.modelId)
@@ -86,6 +87,7 @@ class AnthropicNativeProvider(
         val endpoint = validateEndpoint(resolveEndpoint(config.profile.baseUrl))
 
         val textBuilder = StringBuilder()
+        val reasoningBuilder = StringBuilder()
         val toolAccumulators = sortedMapOf<Int, MutableToolUseBlock>()
         var inputTokens = 0
         var outputTokens = 0
@@ -104,6 +106,7 @@ class AnthropicNativeProvider(
                     message = "Anthropic 流式请求失败 (${response.status.value}): $errBody",
                     httpStatus = response.status.value,
                     providerType = providerType,
+                    retryAfterMs = parseRetryAfterHeaderMs(response.headers[HttpHeaders.RetryAfter]),
                 )
             }
 
@@ -112,6 +115,7 @@ class AnthropicNativeProvider(
                 !contentTypeHeader.contains("text/event-stream", ignoreCase = true)
             ) {
                 val parsed = parseCompleteResponse(response.bodyAsText(), codec, config.profile.modelId)
+                if (parsed.reasoningText.isNotEmpty()) emit(LlmStreamEvent.ReasoningDelta(parsed.reasoningText))
                 if (parsed.text.isNotEmpty()) emit(LlmStreamEvent.TextDelta(parsed.text))
                 emit(LlmStreamEvent.Completed(parsed))
                 return@execute
@@ -160,6 +164,14 @@ class AnthropicNativeProvider(
                                 if (text.isNotEmpty()) {
                                     textBuilder.append(text)
                                     emit(LlmStreamEvent.TextDelta(text))
+                                }
+                            }
+
+                            "thinking_delta" -> {
+                                val thinking = delta["thinking"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                                if (thinking.isNotEmpty()) {
+                                    reasoningBuilder.append(thinking)
+                                    emit(LlmStreamEvent.ReasoningDelta(thinking))
                                 }
                             }
 
@@ -213,6 +225,7 @@ class AnthropicNativeProvider(
                         usage = TokenUsage(inputTokens = inputTokens, outputTokens = outputTokens),
                         finishReason = finishReason,
                         modelId = responseModel,
+                        reasoningText = reasoningBuilder.toString(),
                     ),
                 ),
             )
@@ -448,12 +461,14 @@ class AnthropicNativeProvider(
 
         val contentBlocks = (root["content"] as? JsonArray).orEmpty()
         val textParts = mutableListOf<String>()
+        val reasoningParts = mutableListOf<String>()
         val toolCalls = mutableListOf<ToolCall>()
 
         for (blockElement in contentBlocks) {
             val block = blockElement as? JsonObject ?: continue
             when ((block["type"] as? JsonPrimitive)?.contentOrNull) {
                 "text" -> (block["text"] as? JsonPrimitive)?.contentOrNull?.let { textParts.add(it) }
+                "thinking" -> (block["thinking"] as? JsonPrimitive)?.contentOrNull?.let { reasoningParts.add(it) }
                 "tool_use" -> {
                     val id = (block["id"] as? JsonPrimitive)?.contentOrNull
                         ?: "toolu_${UUID.randomUUID().toString().take(8)}"
@@ -476,6 +491,7 @@ class AnthropicNativeProvider(
             usage = usage,
             finishReason = stopReason,
             modelId = modelId,
+            reasoningText = reasoningParts.joinToString("\n"),
         )
     }
 

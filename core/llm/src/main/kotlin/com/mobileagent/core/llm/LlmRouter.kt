@@ -81,7 +81,7 @@ class LlmRouter(
                 throw ce
             } catch (t: Throwable) {
                 if (!shouldRetry(t, attempt)) throw t
-                delayFn(retryDelayForAttempt(attempt))
+                delayFn(retryDelayForError(t, attempt))
                 attempt++
             }
         }
@@ -106,7 +106,7 @@ class LlmRouter(
                 throw ce
             } catch (t: Throwable) {
                 if (emittedAnyEvent || !shouldRetry(t, attempt)) throw t
-                delayFn(retryDelayForAttempt(attempt))
+                delayFn(retryDelayForError(t, attempt))
                 attempt++
             }
         }
@@ -134,8 +134,16 @@ class LlmRouter(
         return retryDelaysMs[attempt.coerceIn(0, retryDelaysMs.lastIndex)]
     }
 
+    private fun retryDelayForError(error: Throwable, attempt: Int): Long {
+        val baseDelay = retryDelayForAttempt(attempt)
+        val retryAfter = (error as? LlmException)?.retryAfterMs
+            ?.coerceIn(0L, MAX_RETRY_AFTER_MS)
+        return if (retryAfter != null) maxOf(baseDelay, retryAfter) else baseDelay
+    }
+
     companion object {
         const val DEFAULT_MAX_TRANSIENT_RETRIES = 2
+        const val MAX_RETRY_AFTER_MS = 15_000L
         val DEFAULT_RETRY_DELAYS_MS = longArrayOf(600L, 1_500L)
         private val RETRYABLE_HTTP_STATUSES = setOf(408, 429, 500, 502, 503, 504)
 

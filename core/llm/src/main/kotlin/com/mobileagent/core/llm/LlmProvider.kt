@@ -21,7 +21,18 @@ class LlmException(
     val httpStatus: Int? = null,
     val providerType: ProviderType? = null,
     cause: Throwable? = null,
+    val retryAfterMs: Long? = null,
 ) : Exception(message, cause)
+
+internal fun parseRetryAfterHeaderMs(
+    headerValue: String?,
+    maxMs: Long = 15_000L,
+): Long? {
+    val raw = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val seconds = raw.toDoubleOrNull() ?: return null
+    if (!seconds.isFinite() || seconds < 0.0) return null
+    return (seconds * 1_000.0).toLong().coerceIn(0L, maxMs.coerceAtLeast(0L))
+}
 
 interface LlmProvider {
     val providerType: ProviderType

@@ -72,6 +72,7 @@ class GeminiNativeProvider(
                 message = "Gemini 原生请求失败 (${response.status.value}): $safeBody",
                 httpStatus = response.status.value,
                 providerType = providerType,
+                retryAfterMs = parseRetryAfterHeaderMs(response.headers[HttpHeaders.RetryAfter]),
             )
         }
         return parseResponseChunk(rawBody, codec, config.profile.modelId)
@@ -86,6 +87,7 @@ class GeminiNativeProvider(
         val endpoint = validateEndpoint(resolveEndpoint(config.profile.baseUrl, config.profile.modelId, stream = true))
 
         val textBuilder = StringBuilder()
+        val reasoningBuilder = StringBuilder()
         val toolCalls = mutableListOf<ToolCall>()
         var usage = TokenUsage()
         var finishReason: String? = null
@@ -102,6 +104,7 @@ class GeminiNativeProvider(
                     message = "Gemini 流式请求失败 (${response.status.value}): $errBody",
                     httpStatus = response.status.value,
                     providerType = providerType,
+                    retryAfterMs = parseRetryAfterHeaderMs(response.headers[HttpHeaders.RetryAfter]),
                 )
             }
 
@@ -110,6 +113,7 @@ class GeminiNativeProvider(
                 !contentTypeHeader.contains("text/event-stream", ignoreCase = true)
             ) {
                 val parsed = parseResponseChunk(response.bodyAsText(), codec, config.profile.modelId)
+                if (parsed.reasoningText.isNotEmpty()) emit(LlmStreamEvent.ReasoningDelta(parsed.reasoningText))
                 if (parsed.text.isNotEmpty()) emit(LlmStreamEvent.TextDelta(parsed.text))
                 emit(LlmStreamEvent.Completed(parsed))
                 return@execute
@@ -136,6 +140,10 @@ class GeminiNativeProvider(
                     )
                 }
                 val parsed = runCatching { parseResponseChunk(data, codec, config.profile.modelId) }.getOrNull() ?: continue
+                if (parsed.reasoningText.isNotEmpty()) {
+                    reasoningBuilder.append(parsed.reasoningText)
+                    emit(LlmStreamEvent.ReasoningDelta(parsed.reasoningText))
+                }
                 if (parsed.text.isNotEmpty()) {
                     textBuilder.append(parsed.text)
                     emit(LlmStreamEvent.TextDelta(parsed.text))
@@ -157,6 +165,7 @@ class GeminiNativeProvider(
                         usage = usage,
                         finishReason = finishReason,
                         modelId = config.profile.modelId,
+                        reasoningText = reasoningBuilder.toString(),
                     ),
                 ),
             )
@@ -379,13 +388,15 @@ class GeminiNativeProvider(
         val parts = (contentObj?.get("parts") as? JsonArray).orEmpty()
 
         val textParts = mutableListOf<String>()
+        val reasoningParts = mutableListOf<String>()
         val toolCalls = mutableListOf<ToolCall>()
 
         for (partElement in parts) {
             val partObj = partElement as? JsonObject ?: continue
             val isThought = (partObj["thought"] as? JsonPrimitive)?.booleanOrNull == true
-            if (!isThought) {
-                (partObj["text"] as? JsonPrimitive)?.contentOrNull?.let { textParts.add(it) }
+            val partText = (partObj["text"] as? JsonPrimitive)?.contentOrNull
+            if (partText != null) {
+                if (isThought) reasoningParts.add(partText) else textParts.add(partText)
             }
             (partObj["functionCall"] as? JsonObject)?.let { fc ->
                 val wireName = (fc["name"] as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -408,6 +419,7 @@ class GeminiNativeProvider(
             usage = usage,
             finishReason = finishReason,
             modelId = modelId,
+            reasoningText = reasoningParts.joinToString(""),
         )
     }
 

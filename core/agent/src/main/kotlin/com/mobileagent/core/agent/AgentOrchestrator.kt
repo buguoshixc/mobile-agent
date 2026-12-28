@@ -51,6 +51,8 @@ data class AgentRunConfig(
     val memories: List<MemoryEntry> = emptyList(),
     val skills: List<SkillDefinition> = emptyList(),
     val maxRetainedImageSteps: Int = 2,
+    val maxRetainedFullScreenSteps: Int = ContextWindowCompactor.DEFAULT_MAX_RETAINED_FULL_SCREENS,
+    val maxToolResultChars: Int = ContextWindowCompactor.DEFAULT_MAX_TOOL_RESULT_CHARS,
     val stuckThreshold: Int = 3,
     val initialForegroundPackage: String? = null,
     val startingStepIndex: Int = 0,
@@ -72,6 +74,12 @@ sealed interface AgentRunEvent {
     ) : AgentRunEvent
 
     data class TextDelta(
+        val runId: String,
+        val stepIndex: Int,
+        val delta: String,
+    ) : AgentRunEvent
+
+    data class ReasoningDelta(
         val runId: String,
         val stepIndex: Int,
         val delta: String,
@@ -468,9 +476,17 @@ class AgentOrchestrator(
                 } else {
                     config.maxRetainedImageSteps
                 }
-                val trimmedMessages = ContextImageTrimmer.trimImages(
+                val resolvedContextTokens = if (preferVisionTurn && hasDedicatedVision) {
+                    visionConfig!!.profile.maxContextTokens
+                } else {
+                    routing.planner.profile.maxContextTokens
+                }
+                val trimmedMessages = ContextWindowCompactor.compact(
                     messages = workingMessages.toList(),
                     maxRetainedImageMessages = effectiveImageBudget,
+                    maxRetainedFullScreenToolResults = config.maxRetainedFullScreenSteps,
+                    maxToolResultChars = config.maxToolResultChars,
+                    maxContextTokens = resolvedContextTokens,
                 )
                 val llmStart = System.currentTimeMillis()
                 var completedResponse: LlmResponse? = null
@@ -489,6 +505,10 @@ class AgentOrchestrator(
                             emit(AgentRunEvent.TextDelta(runId, stepIndex, streamEvent.delta))
                         }
 
+                        is LlmStreamEvent.ReasoningDelta -> {
+                            emit(AgentRunEvent.ReasoningDelta(runId, stepIndex, streamEvent.delta))
+                        }
+
                         is LlmStreamEvent.Completed -> {
                             completedResponse = streamEvent.response
                         }
@@ -505,12 +525,16 @@ class AgentOrchestrator(
                 totalUsage += response.usage
 
                 if (response.toolCalls.isEmpty()) {
+                    val finalThought = formatStepThought(
+                        reasoning = response.reasoningText,
+                        primaryText = response.text,
+                    )
                     val finalStep = ExecutionStep(
                         id = UUID.randomUUID().toString(),
                         runId = runId,
                         stepIndex = stepIndex,
                         stepType = ExecutionStepType.FINAL_ANSWER,
-                        thoughtText = response.text,
+                        thoughtText = finalThought,
                         inputTokens = response.usage.inputTokens,
                         outputTokens = response.usage.outputTokens,
                         durationMs = llmDurationMs,
@@ -527,14 +551,18 @@ class AgentOrchestrator(
                 }
 
                 // Record LLM planning step that requested tools.
+                val planThought = formatStepThought(
+                    reasoning = response.reasoningText,
+                    primaryText = response.text.ifBlank {
+                        "计划调用工具：${response.toolCalls.joinToString(", ") { it.name }}"
+                    },
+                )
                 val planStep = ExecutionStep(
                     id = UUID.randomUUID().toString(),
                     runId = runId,
                     stepIndex = stepIndex,
                     stepType = ExecutionStepType.LLM_RESPONSE,
-                    thoughtText = response.text.ifBlank {
-                        "计划调用工具：${response.toolCalls.joinToString(", ") { it.name }}"
-                    },
+                    thoughtText = planThought,
                     inputTokens = response.usage.inputTokens,
                     outputTokens = response.usage.outputTokens,
                     durationMs = llmDurationMs,
@@ -542,7 +570,13 @@ class AgentOrchestrator(
                 emit(AgentRunEvent.StepRecorded(planStep))
                 stepIndex++
 
-                workingMessages.add(LlmMessage.assistant(response.text, response.toolCalls))
+                workingMessages.add(
+                    LlmMessage.assistant(
+                        text = response.text,
+                        toolCalls = response.toolCalls,
+                        reasoningContent = response.reasoningText.takeIf { it.isNotBlank() },
+                    ),
+                )
 
                 val appendSkippedAfterTakeover: (Int) -> Unit = { currentIdx ->
                     val skippedPayload = json.encodeToString(
@@ -967,6 +1001,16 @@ private fun JsonObject.intArgOrNull(name: String): Int? {
     if (!doubleVal.isFinite() || doubleVal < Int.MIN_VALUE || doubleVal > Int.MAX_VALUE) return null
     val rounded = kotlin.math.round(doubleVal)
     return if (kotlin.math.abs(doubleVal - rounded) < 1e-6) rounded.toInt() else null
+}
+
+private fun formatStepThought(reasoning: String, primaryText: String): String {
+    val cleanReasoning = reasoning.trim()
+    val cleanPrimary = primaryText.trim()
+    return when {
+        cleanReasoning.isEmpty() -> primaryText
+        cleanPrimary.isEmpty() -> "[思考过程]\n$cleanReasoning"
+        else -> "[思考过程]\n$cleanReasoning\n\n[结论]\n$cleanPrimary"
+    }
 }
 
 private fun JsonObject.stringArgOrNull(name: String): String? =

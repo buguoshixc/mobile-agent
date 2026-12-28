@@ -83,6 +83,7 @@ data class LlmMessage(
     val toolCalls: List<ToolCall> = emptyList(),
     val toolCallId: String? = null,
     val toolName: String? = null,
+    val reasoningContent: String? = null,
 ) {
     val textContent: String
         get() = parts.filterIsInstance<ContentPart.Text>().joinToString("\n") { it.text }
@@ -103,11 +104,16 @@ data class LlmMessage(
                 },
             )
 
-        fun assistant(text: String = "", toolCalls: List<ToolCall> = emptyList()): LlmMessage =
+        fun assistant(
+            text: String = "",
+            toolCalls: List<ToolCall> = emptyList(),
+            reasoningContent: String? = null,
+        ): LlmMessage =
             LlmMessage(
                 role = MessageRole.ASSISTANT,
                 parts = if (text.isNotEmpty()) listOf(ContentPart.Text(text)) else emptyList(),
                 toolCalls = toolCalls,
+                reasoningContent = reasoningContent?.takeIf { it.isNotBlank() },
             )
 
         fun toolResult(
@@ -153,10 +159,12 @@ data class LlmResponse(
     val usage: TokenUsage = TokenUsage(),
     val finishReason: String? = null,
     val modelId: String = "",
+    val reasoningText: String = "",
 )
 
 sealed interface LlmStreamEvent {
     data class TextDelta(val delta: String) : LlmStreamEvent
+    data class ReasoningDelta(val delta: String) : LlmStreamEvent
     data class Completed(val response: LlmResponse) : LlmStreamEvent
     data class Error(val message: String, val cause: Throwable? = null) : LlmStreamEvent
 }
