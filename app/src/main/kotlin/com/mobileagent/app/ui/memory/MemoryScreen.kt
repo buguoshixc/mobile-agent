@@ -77,6 +77,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobileagent.app.ui.common.MacroParameterInputDialog
 import com.mobileagent.app.ui.theme.AppEmptyStateCard
 import com.mobileagent.app.ui.theme.AppFabShape
 import com.mobileagent.app.ui.theme.appCardBorder
@@ -131,6 +132,7 @@ fun MemoryScreen(
     var editingSkillId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSkillEditor by rememberSaveable { mutableStateOf(false) }
     var showSkillImportDialog by rememberSaveable { mutableStateOf(false) }
+    var pendingParamMacroSkill by remember { mutableStateOf<SkillDefinition?>(null) }
 
     val editingHint = editingHintId?.let { id -> appHints.firstOrNull { it.id == id } }
     val editorPreset = editorPresetPackage?.let { pkg -> APP_HINT_PRESETS.firstOrNull { it.packageName == pkg } }
@@ -264,7 +266,13 @@ fun MemoryScreen(
                 items(skills, key = { it.id }) { skill ->
                     SkillCard(
                         skill = skill,
-                        onRun = { viewModel.runSkillMacro(skill) },
+                        onRun = {
+                            if (skill.macroPlan?.hasParameters == true) {
+                                pendingParamMacroSkill = skill
+                            } else {
+                                viewModel.runSkillMacro(skill)
+                            }
+                        },
                         onToggleEnabled = { enabled -> viewModel.toggleSkillEnabled(skill, enabled) },
                         onCopyJson = {
                             clipboard.setText(AnnotatedString(viewModel.exportSkillJson(skill)))
@@ -368,6 +376,17 @@ fun MemoryScreen(
                 }
             }
         }
+    }
+
+    pendingParamMacroSkill?.let { skill ->
+        MacroParameterInputDialog(
+            skill = skill,
+            onDismiss = { pendingParamMacroSkill = null },
+            onConfirm = { params ->
+                pendingParamMacroSkill = null
+                viewModel.runSkillMacro(skill, parameterValues = params)
+            },
+        )
     }
 
     if (showSkillEditor) {
@@ -558,8 +577,12 @@ private fun SkillCard(
                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                                 ) {
                                     Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(12.dp))
+                                    val paramCount = skill.macroPlan?.parameters?.size ?: 0
                                     Text(
-                                        text = "宏 ${skill.macroPlan?.steps?.size ?: 0} 步",
+                                        text = buildString {
+                                            append("宏 ${skill.macroPlan?.steps?.size ?: 0} 步")
+                                            if (paramCount > 0) append(" · $paramCount 参")
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                     )
                                 }

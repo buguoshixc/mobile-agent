@@ -34,7 +34,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.UUID
@@ -71,7 +74,9 @@ class MacroReplayEngine(
         takeoverHandler: HumanTakeoverHandler? = null,
         pauseController: RunPauseController? = null,
         deviceGateway: DeviceAutomationGateway? = null,
+        parameterValues: Map<String, String> = emptyMap(),
     ): Flow<AgentRunEvent> = flow {
+        val resolvedParamMap = resolveParameterMap(plan, parameterValues)
         val startedAt = System.currentTimeMillis()
         var stepIndex = 0
         val completedSummaries = mutableListOf<String>()
@@ -182,9 +187,11 @@ class MacroReplayEngine(
                 ),
             )
 
-            macroLoop@ for ((idx, macroStep) in plan.steps.withIndex()) {
+            macroLoop@ for ((idx, rawMacroStep) in plan.steps.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 awaitPauseIfNeeded()
+
+                val macroStep = applyParametersToStep(rawMacroStep, resolvedParamMap)
 
                 val isGuiStep = macroStep.actionType != MacroStepType.MCP_TOOL
                 if (isGuiStep && deviceGateway == null) {
@@ -539,6 +546,7 @@ class MacroReplayEngine(
                 failedStepIndex = failedMacroStepIdx,
                 failureReason = reason,
                 latestScreen = latestScreen,
+                resolvedParameters = resolvedParamMap,
             )
 
             handedOffToOrchestrator = true
@@ -731,6 +739,10 @@ class MacroReplayEngine(
             put("package_name", step.packageName.orEmpty())
         }
 
+        MacroStepType.OPEN_URL -> buildJsonObject {
+            put("url", step.url.orEmpty())
+        }
+
         MacroStepType.CLICK_NODE -> buildJsonObject {
             if (resolvedNode != null) {
                 put("node_id", resolvedNode.nodeId)
@@ -844,6 +856,7 @@ class MacroReplayEngine(
         val outcome: DeviceActionOutcome = try {
             when (macroStep.actionType) {
                 MacroStepType.OPEN_APP -> gateway.openApp(macroStep.packageName.orEmpty())
+                MacroStepType.OPEN_URL -> gateway.openUrl(macroStep.url.orEmpty())
                 MacroStepType.CLICK_NODE -> {
                     val targetId = resolvedNode?.nodeId
                         ?: return StepExecOutcome(false, "未找到目标节点", """{"success":false}""")
@@ -921,10 +934,16 @@ class MacroReplayEngine(
         failedStepIndex: Int,
         failureReason: String,
         latestScreen: ScreenState?,
+        resolvedParameters: Map<String, String> = emptyMap(),
     ): String = buildString {
         appendLine("【快捷宏自动交接（Macro Handoff）】")
         appendLine("用户原始目标：${userGoal.ifBlank { plan.originalGoal.ifBlank { plan.name } }}")
         appendLine("正在执行的快捷宏：「${plan.name}」（共 ${plan.steps.size} 步）")
+        if (resolvedParameters.isNotEmpty()) {
+            appendLine(
+                "本次运行参数：${resolvedParameters.entries.joinToString(", ") { "${it.key}=${it.value}" }}",
+            )
+        }
         appendLine()
         if (completedSummaries.isNotEmpty()) {
             appendLine("已确定性完成的步骤（请勿重复执行）：")
@@ -954,7 +973,73 @@ class MacroReplayEngine(
         append("请基于当前界面直接处理弹窗/异常并继续完成剩余目标；若需重新查看界面可调用 device.get_screen。")
     }
 
+    internal fun resolveParameterMap(
+        plan: MacroPlan,
+        overrides: Map<String, String>,
+    ): Map<String, String> {
+        if (plan.parameters.isEmpty() && overrides.isEmpty()) return emptyMap()
+        val resolved = LinkedHashMap<String, String>()
+        for (param in plan.parameters) {
+            val overrideValue = overrides[param.key]?.takeIf { it.isNotEmpty() }
+            resolved[param.key] = overrideValue ?: param.defaultValue
+        }
+        for ((k, v) in overrides) {
+            if (k.isNotBlank() && k !in resolved) {
+                resolved[k] = v
+            }
+        }
+        return resolved
+    }
+
+    internal fun substituteTemplateText(
+        template: String,
+        params: Map<String, String>,
+    ): String {
+        if (params.isEmpty() || !template.contains("{{")) return template
+        return TEMPLATE_PLACEHOLDER_REGEX.replace(template) { match ->
+            val key = match.groupValues[1].trim()
+            params[key] ?: match.value
+        }
+    }
+
+    internal fun substituteJsonTemplates(
+        rawJson: String,
+        params: Map<String, String>,
+    ): String {
+        if (params.isEmpty() || !rawJson.contains("{{")) return rawJson
+        val parsed = runCatching { json.parseToJsonElement(rawJson) }.getOrNull() ?: return rawJson
+        val replaced = substituteJsonElement(parsed, params)
+        return json.encodeToString(JsonElement.serializer(), replaced)
+    }
+
+    private fun substituteJsonElement(
+        element: JsonElement,
+        params: Map<String, String>,
+    ): JsonElement = when (element) {
+        is JsonObject -> JsonObject(element.mapValues { (_, v) -> substituteJsonElement(v, params) })
+        is JsonArray -> JsonArray(element.map { substituteJsonElement(it, params) })
+        is JsonPrimitive -> if (element.isString) {
+            JsonPrimitive(substituteTemplateText(element.content, params))
+        } else {
+            element
+        }
+    }
+
+    private fun applyParametersToStep(
+        step: MacroStep,
+        params: Map<String, String>,
+    ): MacroStep {
+        if (params.isEmpty()) return step
+        return step.copy(
+            description = substituteTemplateText(step.description, params),
+            textInput = step.textInput?.let { substituteTemplateText(it, params) },
+            url = step.url?.let { substituteTemplateText(it, params) },
+            mcpArgumentsJson = step.mcpArgumentsJson?.let { substituteJsonTemplates(it, params) },
+        )
+    }
+
     private companion object {
         const val MIN_HANDOFF_RECOVERY_STEPS = 6
+        val TEMPLATE_PLACEHOLDER_REGEX = Regex("""\{\{\s*([A-Za-z0-9_.\-\u4e00-\u9fa5]+)\s*}}""")
     }
 }

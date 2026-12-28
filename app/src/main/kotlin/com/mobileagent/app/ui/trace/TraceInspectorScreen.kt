@@ -58,6 +58,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -136,6 +137,7 @@ fun TraceInspectorScreen(
     var fullscreenScreenshotPath by remember { mutableStateOf<String?>(null) }
     var showSolidifyDialog by remember { mutableStateOf(false) }
     var extractedMacroPreview by remember { mutableStateOf<MacroPlan?>(null) }
+    var extractedParameterizedPreview by remember { mutableStateOf<MacroPlan?>(null) }
 
     val saveDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
@@ -261,13 +263,14 @@ fun TraceInspectorScreen(
                         summary = summary,
                         cacheStats = cacheStats,
                         onSolidifyMacro = {
-                            val plan = viewModel.previewExtractedMacro()
+                            val plan = viewModel.previewExtractedMacro(parameterizeInputs = false)
                             if (plan == null) {
                                 scope.launch {
                                     snackbarHostState.showSnackbar("当前轨迹不含可复用的操屏或 MCP 工具步骤，无法固化")
                                 }
                             } else {
                                 extractedMacroPreview = plan
+                                extractedParameterizedPreview = viewModel.previewExtractedMacro(parameterizeInputs = true)
                                 showSolidifyDialog = true
                             }
                         },
@@ -350,14 +353,22 @@ fun TraceInspectorScreen(
         if (preview != null) {
             SolidifyMacroDialog(
                 preview = preview,
+                parameterizedPreview = extractedParameterizedPreview,
                 onDismiss = { showSolidifyDialog = false },
-                onConfirm = { name, triggers, goal ->
+                onConfirm = { name, triggers, goal, parameterize ->
                     scope.launch {
-                        val result = viewModel.solidifyAsSkillMacro(name, triggers, goal)
+                        val result = viewModel.solidifyAsSkillMacro(
+                            name = name,
+                            triggersCsv = triggers,
+                            originalGoal = goal,
+                            parameterizeInputs = parameterize,
+                        )
                         showSolidifyDialog = false
                         result.onSuccess { skill ->
+                            val paramCount = skill.macroPlan?.parameters?.size ?: 0
+                            val paramHint = if (paramCount > 0) "，含 $paramCount 个动态参数" else ""
                             snackbarHostState.showSnackbar(
-                                "已固化为技能「${skill.name}」（${skill.macroPlan?.steps?.size ?: 0} 步），可在「记忆」页查看或直接触发",
+                                "已固化为技能「${skill.name}」（${skill.macroPlan?.steps?.size ?: 0} 步$paramHint），可在「记忆」页或对话快捷宏运行",
                             )
                         }.onFailure { err ->
                             snackbarHostState.showSnackbar("固化失败：${err.message ?: "未知错误"}")
@@ -372,12 +383,16 @@ fun TraceInspectorScreen(
 @Composable
 private fun SolidifyMacroDialog(
     preview: MacroPlan,
+    parameterizedPreview: MacroPlan?,
     onDismiss: () -> Unit,
-    onConfirm: (name: String, triggersCsv: String, originalGoal: String) -> Unit,
+    onConfirm: (name: String, triggersCsv: String, originalGoal: String, parameterizeInputs: Boolean) -> Unit,
 ) {
+    val detectableParams = parameterizedPreview?.parameters.orEmpty()
     var name by remember(preview.id) { mutableStateOf(preview.name) }
     var triggers by remember(preview.id) { mutableStateOf(preview.name) }
     var goal by remember(preview.id) { mutableStateOf(preview.originalGoal) }
+    var parameterizeInputs by remember(preview.id) { mutableStateOf(detectableParams.isNotEmpty()) }
+    val activePreview = if (parameterizeInputs && parameterizedPreview != null) parameterizedPreview else preview
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -389,7 +404,7 @@ private fun SolidifyMacroDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Text(
-                    text = "已从轨迹中提取 ${preview.steps.size} 步确定性操作。再次触发时将优先走零 Token 快路径重放，遇到弹窗或界面变动自动交回 LLM 接管纠偏。",
+                    text = "已从轨迹中提取 ${activePreview.steps.size} 步确定性操作。再次触发时将优先走零 Token 快路径重放，遇到弹窗或界面变动自动交回 LLM 接管纠偏。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -415,6 +430,32 @@ private fun SolidifyMacroDialog(
                     maxLines = 3,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (detectableParams.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "将文本输入转为可复用参数（${detectableParams.size} 个）",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Text(
+                                text = detectableParams.joinToString("、") { "{{${it.key}}}（默认：${it.defaultValue.take(12)}）" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Switch(
+                            checked = parameterizeInputs,
+                            onCheckedChange = { parameterizeInputs = it },
+                        )
+                    }
+                }
                 Surface(
                     shape = RoundedCornerShape(8.dp),
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
@@ -429,7 +470,7 @@ private fun SolidifyMacroDialog(
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
-                        preview.steps.take(6).forEachIndexed { idx, step ->
+                        activePreview.steps.take(6).forEachIndexed { idx, step ->
                             Text(
                                 text = "${idx + 1}. ${step.description.ifBlank { step.toolName }}",
                                 style = MaterialTheme.typography.labelSmall,
@@ -437,9 +478,9 @@ private fun SolidifyMacroDialog(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-                        if (preview.steps.size > 6) {
+                        if (activePreview.steps.size > 6) {
                             Text(
-                                text = "… 共 ${preview.steps.size} 步",
+                                text = "… 共 ${activePreview.steps.size} 步",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -450,7 +491,7 @@ private fun SolidifyMacroDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(name, triggers, goal) },
+                onClick = { onConfirm(name, triggers, goal, parameterizeInputs) },
                 enabled = name.isNotBlank(),
             ) {
                 Text("保存固化")

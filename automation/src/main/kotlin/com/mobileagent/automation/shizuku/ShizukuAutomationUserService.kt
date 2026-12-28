@@ -312,6 +312,46 @@ class ShizukuAutomationUserService() : IShizukuAutomationService.Stub() {
             !combined.contains("monkey aborted", ignoreCase = true)
     }
 
+    override fun openUrlOnDisplay(displayId: Int, url: String?): Boolean {
+        val cleanUrl = url?.trim().orEmpty()
+        if (cleanUrl.isEmpty() || cleanUrl.length > 2048 || cleanUrl.any { it.code < 0x20 || it.code == 0x7F }) {
+            return false
+        }
+        val colonIdx = cleanUrl.indexOf(':')
+        if (colonIdx <= 0) return false
+        val scheme = cleanUrl.substring(0, colonIdx).lowercase()
+        if (scheme in setOf("javascript", "vbscript", "file", "content", "intent", "data", "blob", "about")) {
+            return false
+        }
+        val cmd = if (displayId > DEFAULT_DISPLAY_ID) {
+            arrayOf(
+                "/system/bin/am",
+                "start",
+                "--display",
+                displayId.toString(),
+                "-f",
+                "0x10000000",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                cleanUrl,
+            )
+        } else {
+            arrayOf(
+                "/system/bin/am",
+                "start",
+                "-f",
+                "0x10000000",
+                "-a",
+                "android.intent.action.VIEW",
+                "-d",
+                cleanUrl,
+            )
+        }
+        val output = runCommand(APP_LAUNCH_TIMEOUT_MS, *cmd)
+        return output.exitCode == 0 && !containsAmError(output)
+    }
+
     override fun bringAppToMainDisplay(packageName: String?): Boolean {
         val pkg = packageName?.trim().orEmpty()
         if (!isValidPackageName(pkg)) return false

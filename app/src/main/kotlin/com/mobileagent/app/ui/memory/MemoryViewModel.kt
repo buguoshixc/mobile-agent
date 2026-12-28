@@ -139,13 +139,16 @@ class MemoryViewModel(
         }
     }
 
-    fun runSkillMacro(skill: SkillDefinition) {
+    fun runSkillMacro(
+        skill: SkillDefinition,
+        parameterValues: Map<String, String> = emptyMap(),
+    ) {
         if (coordinator.runtimeState.value.isRunning) {
             _statusMessage.value = "当前已有任务正在执行，请等待完成或先急停"
             return
         }
         if (skill.hasMacro) {
-            coordinator.startSkillMacro(skill)
+            coordinator.startSkillMacro(skill, parameterValues = parameterValues)
             _statusMessage.value = "已启动快捷宏「${skill.name}」（零 Token 快路径）"
         } else {
             val prompt = skill.triggerKeywords.firstOrNull()?.takeIf { it.isNotBlank() } ?: skill.name

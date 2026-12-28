@@ -110,6 +110,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mobileagent.app.service.AgentForegroundService
+import com.mobileagent.app.ui.common.MacroParameterInputDialog
 import com.mobileagent.app.voice.VoicePermissionBridge
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ChatMessage
@@ -147,6 +148,7 @@ fun ChatScreen(
     var inputText by rememberSaveable { mutableStateOf("") }
     var showSessionMenu by remember { mutableStateOf(false) }
     var showMacroMenu by remember { mutableStateOf(false) }
+    var pendingParamMacroSkill by remember { mutableStateOf<SkillDefinition?>(null) }
     var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
     var renameDraft by rememberSaveable { mutableStateOf("") }
     var overlayPermissionMessage by remember { mutableStateOf<String?>(null) }
@@ -287,6 +289,7 @@ fun ChatScreen(
                         ) {
                             macroSkills.forEach { skill ->
                                 val stepCount = skill.macroPlan?.steps?.size ?: 0
+                                val paramCount = skill.macroPlan?.parameters?.size ?: 0
                                 DropdownMenuItem(
                                     text = {
                                         Column {
@@ -297,7 +300,10 @@ fun ChatScreen(
                                                 fontWeight = FontWeight.Medium,
                                             )
                                             Text(
-                                                text = "零 Token 快路径 · $stepCount 步",
+                                                text = buildString {
+                                                    append("零 Token 快路径 · $stepCount 步")
+                                                    if (paramCount > 0) append(" · $paramCount 个参数")
+                                                },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             )
@@ -312,7 +318,11 @@ fun ChatScreen(
                                     },
                                     onClick = {
                                         showMacroMenu = false
-                                        viewModel.runMacroSkill(skill)
+                                        if (skill.macroPlan?.hasParameters == true) {
+                                            pendingParamMacroSkill = skill
+                                        } else {
+                                            viewModel.runMacroSkill(skill)
+                                        }
                                     },
                                 )
                             }
@@ -477,7 +487,13 @@ fun ChatScreen(
                         macroSkills = macroSkills,
                         onNavigateToModels = onNavigateToModels,
                         onPickSuggestion = { inputText = it },
-                        onRunMacroSkill = { viewModel.runMacroSkill(it) },
+                        onRunMacroSkill = { skill ->
+                            if (skill.macroPlan?.hasParameters == true) {
+                                pendingParamMacroSkill = skill
+                            } else {
+                                viewModel.runMacroSkill(skill)
+                            }
+                        },
                     )
                 }
             }
@@ -768,6 +784,17 @@ fun ChatScreen(
                 }
             }
         }
+    }
+
+    pendingParamMacroSkill?.let { skill ->
+        MacroParameterInputDialog(
+            skill = skill,
+            onDismiss = { pendingParamMacroSkill = null },
+            onConfirm = { params ->
+                pendingParamMacroSkill = null
+                viewModel.runMacroSkill(skill, parameterValues = params)
+            },
+        )
     }
 
     renamingSession?.let { target ->

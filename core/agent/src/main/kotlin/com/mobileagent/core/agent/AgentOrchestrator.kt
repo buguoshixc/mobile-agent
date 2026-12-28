@@ -106,6 +106,7 @@ sealed interface AgentRunEvent {
 private val screenProducingGuiToolNames = setOf(
     DeviceToolNames.GET_SCREEN,
     DeviceToolNames.OPEN_APP,
+    DeviceToolNames.OPEN_URL,
     DeviceToolNames.CLICK_NODE,
     DeviceToolNames.CLICK_POINT,
     DeviceToolNames.LONG_PRESS,
@@ -117,6 +118,7 @@ private val screenProducingGuiToolNames = setOf(
 
 private val mutatingGuiToolNames = setOf(
     DeviceToolNames.OPEN_APP,
+    DeviceToolNames.OPEN_URL,
     DeviceToolNames.CLICK_NODE,
     DeviceToolNames.CLICK_POINT,
     DeviceToolNames.LONG_PRESS,
@@ -962,7 +964,7 @@ class AgentOrchestrator(
             你是运行在 Android 手机端侧的个人智能助手（Mobile Agent）。
             请严格遵循以下执行原则：
             1. 工具优先策略（Tool/MCP First）：如果已连接的远程 MCP 工具（命名空间 mcp.<serverId>.<toolName>）能够直接查询信息或完成任务，必须优先调用 mcp.* 工具。
-            2. 操屏兜底策略（GUI Automation Fallback）：仅当没有对应 MCP 能力且任务必须操作手机端 App 时，才使用 device.* 操屏工具；先通过 device.get_screen / device.list_apps 理解当前界面，再执行点击、输入、滑动等操作。
+            2. 操屏兜底策略（GUI Automation Fallback）：仅当没有对应 MCP 能力且任务必须操作手机端 App 时，才使用 device.* 操屏工具；若目标可直接通过网页链接或应用 Deep Link 抵达，优先使用 device.open_url 一步直达；否则先通过 device.get_screen / device.list_apps 理解当前界面，再执行点击、输入、滑动等操作。
             3. 归一化坐标规则：UI 树括号内的 `(left,top,right,bottom)` 是屏幕像素坐标（参考头部 `Screen: WxH`）；点击已知元素优先直接调用 `device.click_node(node_id=...)`，仅当调用 `device.click_point` / `device.long_press` / `device.swipe` 坐标参数时使用 `[0, 1000]` 归一化坐标空间（左上角 `(0, 0)`，右下角 `(1000, 1000)`）。
             4. SoM 视觉定位规则：优先使用 UI 树中的 device.click_node(node_id=...) 点击目标；收到 Set-of-Mark（SoM）编号标注截图时，编号角标与 UI 树 node_id 一致，应优先按 node_id 操作，仅当目标不在任何标注框内时再使用 device.click_point(x, y) 归一化坐标。
             5. 安全与人工接管协作：支付、下单、发送、删除等高风险操作需要用户审批；遇到 FLAG_SECURE 安全界面、密码框、验证码/OTP、指纹/面容验证时系统会自动暂停等待人工接管，不得尝试绕过或重复执行；需要用户手动操作时调用 device.request_human_takeover 并提供清晰原因。高危工具调用被用户拒绝时，尊重用户决定，不得绕过安全确认重复强制执行，应向用户说明情况或提供替代方案；人工接管完成后基于重采屏幕状态继续规划。

@@ -26,6 +26,9 @@ interface DeviceAutomationGateway {
 
     suspend fun openApp(packageName: String): DeviceActionOutcome
 
+    suspend fun openUrl(url: String): DeviceActionOutcome =
+        DeviceActionOutcome(false, "当前网关不支持打开链接")
+
     suspend fun clickNode(nodeId: Int): DeviceActionOutcome
 
     suspend fun clickPoint(normX: Int, normY: Int): DeviceActionOutcome

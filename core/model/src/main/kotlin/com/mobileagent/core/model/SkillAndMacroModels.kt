@@ -43,6 +43,7 @@ data class SkillBundle(
 @Serializable
 enum class MacroStepType {
     OPEN_APP,
+    OPEN_URL,
     CLICK_NODE,
     CLICK_POINT,
     LONG_PRESS,
@@ -52,6 +53,18 @@ enum class MacroStepType {
     WAIT,
     MCP_TOOL,
 }
+
+/**
+ * Reusable template parameter for a parameterized [MacroPlan] (referenced via `{{key}}` inside
+ * `textInput`, `url`, or `mcpArgumentsJson`).
+ */
+@Serializable
+data class MacroParameter(
+    val key: String,
+    val label: String,
+    val defaultValue: String = "",
+    val description: String = "",
+)
 
 /**
  * Deterministic UI target selector extracted from an execution trace.
@@ -96,6 +109,7 @@ data class MacroStep(
     val toolName: String,
     val description: String = "",
     val packageName: String? = null,
+    val url: String? = null,
     val selector: MacroNodeSelector? = null,
     val textInput: String? = null,
     val submit: Boolean = false,
@@ -120,5 +134,9 @@ data class MacroPlan(
     val originalGoal: String = "",
     val targetPackageName: String? = null,
     val steps: List<MacroStep>,
+    val parameters: List<MacroParameter> = emptyList(),
     val createdAt: Long = System.currentTimeMillis(),
-)
+) {
+    val hasParameters: Boolean
+        get() = parameters.isNotEmpty()
+}

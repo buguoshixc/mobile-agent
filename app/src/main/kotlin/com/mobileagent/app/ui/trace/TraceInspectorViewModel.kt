@@ -152,12 +152,16 @@ class TraceInspectorViewModel(
         return "mobile_agent_trace_${shortId}_sanitized.json"
     }
 
-    fun previewExtractedMacro(defaultName: String = "快捷宏"): MacroPlan? {
+    fun previewExtractedMacro(
+        defaultName: String = "快捷宏",
+        parameterizeInputs: Boolean = false,
+    ): MacroPlan? {
         val currentRun = run.value ?: return null
         return MacroPlanExtractor.extractFromTrace(
             run = currentRun,
             steps = steps.value,
             name = defaultName,
+            parameterizeInputs = parameterizeInputs,
         )
     }
 
@@ -165,6 +169,7 @@ class TraceInspectorViewModel(
         name: String,
         triggersCsv: String,
         originalGoal: String,
+        parameterizeInputs: Boolean = false,
     ): Result<SkillDefinition> {
         val repo = skillRepository
             ?: return Result.failure(IllegalStateException("SkillRepository 未初始化"))
@@ -180,6 +185,7 @@ class TraceInspectorViewModel(
             name = name,
             triggerKeywords = triggers,
             originalGoal = originalGoal,
+            parameterizeInputs = parameterizeInputs,
         ) ?: return Result.failure(IllegalStateException("当前轨迹中没有可复用的操屏或 MCP 工具步骤"))
         return try {
             repo.upsert(skill)

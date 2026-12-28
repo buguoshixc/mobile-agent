@@ -870,6 +870,42 @@ class ShizukuDeviceController(
         return ActionResult.Failure("Shizuku 启动应用失败: $packageName")
     }
 
+    override suspend fun openUrl(url: String): ActionResult {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return ActionResult.Failure("URL 不能为空")
+        val displayId = targetDisplayId
+        if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID &&
+            activeAllocation?.displayId != displayId
+        ) {
+            return ActionResult.Failure("Shizuku 虚拟屏会话已失效")
+        }
+        val service = obtainUserService()
+        if (service != null) {
+            val opened = runCancellableIpc(false) {
+                service.openUrlOnDisplay(displayId, cleanUrl)
+            }
+            if (opened) {
+                waitForUiStable(minDelayMs = OPEN_APP_MIN_DELAY_MS)
+                return ActionResult.Success
+            }
+        }
+        if (displayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID) {
+            return ActionResult.Failure("Shizuku 虚拟屏打开链接失败: $cleanUrl")
+        }
+        val fallback = accessibilityFallback
+        if (fallback != null) {
+            val fallbackAvailable = try {
+                fallback.isAvailable()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+            if (fallbackAvailable) return fallback.openUrl(cleanUrl)
+        }
+        return ActionResult.Failure("Shizuku 打开链接失败: $cleanUrl")
+    }
+
     override suspend fun waitForUiStable(minDelayMs: Long, quietWindowMs: Long, maxTimeoutMs: Long) {
         if (targetDisplayId > VirtualDisplayCapableController.DEFAULT_DISPLAY_ID) {
             // Virtual display transitions do not always deliver main-screen accessibility timestamps.
@@ -1099,7 +1135,7 @@ class ShizukuDeviceController(
     // endregion
 
     companion object {
-        private const val USER_SERVICE_VERSION = 4
+        private const val USER_SERVICE_VERSION = 5
         private const val BIND_TIMEOUT_MS = 5_000L
         private const val DEFAULT_IPC_TIMEOUT_MS = 18_000L
         private const val SCREENSHOT_IPC_TIMEOUT_MS = 20_000L

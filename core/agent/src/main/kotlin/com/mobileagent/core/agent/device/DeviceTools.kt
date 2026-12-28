@@ -7,6 +7,8 @@ import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolExecutionResult
 import com.mobileagent.core.model.ToolRiskHint
 import com.mobileagent.core.model.ToolSource
+import com.mobileagent.core.safety.UrlRiskAssessment
+import com.mobileagent.core.safety.UrlSafetyPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -21,6 +23,7 @@ object DeviceToolNames {
     const val GET_SCREEN = "device.get_screen"
     const val LIST_APPS = "device.list_apps"
     const val OPEN_APP = "device.open_app"
+    const val OPEN_URL = "device.open_url"
     const val CLICK_NODE = "device.click_node"
     const val CLICK_POINT = "device.click_point"
     const val LONG_PRESS = "device.long_press"
@@ -34,6 +37,7 @@ object DeviceToolNames {
         GET_SCREEN,
         LIST_APPS,
         OPEN_APP,
+        OPEN_URL,
         CLICK_NODE,
         CLICK_POINT,
         LONG_PRESS,
@@ -50,6 +54,7 @@ object DeviceToolFactory {
         GetScreenTool(gateway),
         ListAppsTool(gateway),
         OpenAppTool(gateway),
+        OpenUrlTool(gateway),
         ClickNodeTool(gateway),
         ClickPointTool(gateway),
         LongPressTool(gateway),
@@ -275,6 +280,38 @@ private class OpenAppTool(gateway: DeviceAutomationGateway) : DeviceAgentTool(
         val outcome = gateway.openApp(packageName)
         return actionResult(callId, outcome) {
             put("packageName", packageName)
+        }
+    }
+}
+
+private class OpenUrlTool(gateway: DeviceAutomationGateway) : DeviceAgentTool(
+    definition = ToolDefinition(
+        name = DeviceToolNames.OPEN_URL,
+        description = "通过系统 ACTION_VIEW 直接打开 https:// 网页或应用深链（如 bilibili://、meituan://），一步直达目标页面，禁止危险协议。",
+        inputSchema = objectSchema(
+            properties = buildJsonObject {
+                put("url", stringProperty("要打开的完整 URL 或应用 Deep Link，例如 https://example.com"))
+            },
+            required = listOf("url"),
+        ),
+        riskHint = ToolRiskHint.MUTATING,
+        source = ToolSource.DEVICE,
+    ),
+    gateway = gateway,
+) {
+    override suspend fun executeDeviceTool(
+        callId: String,
+        arguments: JsonObject,
+    ): ToolExecutionResult {
+        val url = arguments.stringOrNull("url")?.trim()?.takeIf { it.isNotBlank() }
+            ?: return invalidArgs(callId, "缺少必填参数 url")
+        val risk = UrlSafetyPolicy.assess(url)
+        if (risk is UrlRiskAssessment.Blocked) {
+            return errorResult(callId, "URL_BLOCKED", risk.reason)
+        }
+        val outcome = gateway.openUrl(url)
+        return actionResult(callId, outcome) {
+            put("url", url)
         }
     }
 }

@@ -69,6 +69,35 @@ class SafetyGuard(
             ToolRiskOverride.AUTO -> Unit
         }
 
+        if (tool.source == ToolSource.DEVICE && tool.name == "device.open_url") {
+            val rawUrl = (request.arguments["url"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            when (val urlRisk = UrlSafetyPolicy.assess(rawUrl)) {
+                is UrlRiskAssessment.Blocked -> {
+                    return SafetyEvaluation(
+                        decision = SafetyDecision.CONFIRM_REQUIRED,
+                        effectiveRisk = ToolRiskHint.DESTRUCTIVE,
+                        reason = urlRisk.reason,
+                    )
+                }
+
+                is UrlRiskAssessment.ConfirmRequired -> {
+                    return SafetyEvaluation(
+                        decision = SafetyDecision.CONFIRM_REQUIRED,
+                        effectiveRisk = ToolRiskHint.DESTRUCTIVE,
+                        reason = urlRisk.reason,
+                    )
+                }
+
+                UrlRiskAssessment.Safe -> {
+                    return SafetyEvaluation(
+                        decision = SafetyDecision.SAFE,
+                        effectiveRisk = ToolRiskHint.MUTATING,
+                        reason = "常规网页/应用链接未命中高危策略，自动放行",
+                    )
+                }
+            }
+        }
+
         if (tool.source == ToolSource.DEVICE && tool.name in interactiveDeviceTools) {
             val guiKeywordHit = detectGuiHighRiskAction(guiContext, request.arguments)
             if (guiKeywordHit != null) {

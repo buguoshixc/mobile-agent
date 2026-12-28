@@ -766,6 +766,9 @@ class DeviceControllerRouter(
     override suspend fun openApp(packageName: String): ActionResult =
         executeActionWithFallback { it.openApp(packageName) }
 
+    override suspend fun openUrl(url: String): ActionResult =
+        executeActionWithFallback { it.openUrl(url) }
+
     override suspend fun waitForUiStable(minDelayMs: Long, quietWindowMs: Long, maxTimeoutMs: Long) {
         if (checkStrictVirtualDisplayBlock("Shizuku 虚拟屏会话失效") != null) {
             return

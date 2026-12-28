@@ -32,4 +32,7 @@ interface IShizukuAutomationService {
     boolean bringAppToMainDisplay(String packageName) = 23;
     String getLastVirtualDisplayError() = 24;
     ParcelFileDescriptor dumpUiHierarchyPfdForDisplay(int displayId) = 25;
+
+    // v0.3 Safe URL / Deep-link navigation routed by displayId
+    boolean openUrlOnDisplay(int displayId, String url) = 26;
 }

@@ -81,6 +81,7 @@ interface DeviceController {
     suspend fun inputText(text: String, targetNodeKey: String? = null, submit: Boolean = false): ActionResult
     suspend fun pressKey(key: SystemKey): ActionResult
     suspend fun openApp(packageName: String): ActionResult
+    suspend fun openUrl(url: String): ActionResult = ActionResult.Failure("当前操屏后端不支持打开 URL")
     suspend fun waitForUiStable(
         minDelayMs: Long = 400L,
         quietWindowMs: Long = 350L,
@@ -107,5 +108,6 @@ class NoOpDeviceController(
     override suspend fun inputText(text: String, targetNodeKey: String?, submit: Boolean): ActionResult = unavailable
     override suspend fun pressKey(key: SystemKey): ActionResult = unavailable
     override suspend fun openApp(packageName: String): ActionResult = unavailable
+    override suspend fun openUrl(url: String): ActionResult = unavailable
     override suspend fun waitForUiStable(minDelayMs: Long, quietWindowMs: Long, maxTimeoutMs: Long) = Unit
 }

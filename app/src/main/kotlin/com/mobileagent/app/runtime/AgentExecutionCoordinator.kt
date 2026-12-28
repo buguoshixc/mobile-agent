@@ -205,16 +205,26 @@ class AgentExecutionCoordinator internal constructor(
         skill: SkillDefinition,
         sessionId: String? = null,
         activeMcpServerIds: Set<String>? = null,
+        parameterValues: Map<String, String> = emptyMap(),
         onSessionResolved: (String) -> Unit = {},
     ): Boolean {
-        val prompt = skill.macroPlan?.originalGoal?.takeIf { it.isNotBlank() }
+        val basePrompt = skill.macroPlan?.originalGoal?.takeIf { it.isNotBlank() }
             ?: skill.triggerKeywords.firstOrNull()?.takeIf { it.isNotBlank() }
             ?: skill.name
+        val prompt = if (parameterValues.isEmpty()) {
+            basePrompt
+        } else {
+            val suffix = parameterValues.entries
+                .filter { it.value.isNotBlank() }
+                .joinToString(", ") { "${it.key}=${it.value}" }
+            if (suffix.isNotEmpty()) "$basePrompt ($suffix)" else basePrompt
+        }
         return startRunInternal(
             sessionId = sessionId,
             rawText = prompt,
             activeMcpServerIds = activeMcpServerIds,
             explicitMacroSkill = skill,
+            explicitMacroParameters = parameterValues,
             onSessionResolved = onSessionResolved,
         )
     }
@@ -230,6 +240,7 @@ class AgentExecutionCoordinator internal constructor(
             rawText = rawText,
             activeMcpServerIds = activeMcpServerIds,
             explicitMacroSkill = null,
+            explicitMacroParameters = emptyMap(),
             onSessionResolved = onSessionResolved,
         )
     }
@@ -239,6 +250,7 @@ class AgentExecutionCoordinator internal constructor(
         rawText: String,
         activeMcpServerIds: Set<String>?,
         explicitMacroSkill: SkillDefinition?,
+        explicitMacroParameters: Map<String, String> = emptyMap(),
         onSessionResolved: (String) -> Unit,
     ): Boolean {
         val text = rawText.trim()
@@ -290,8 +302,17 @@ class AgentExecutionCoordinator internal constructor(
 
             try {
                 val enabledSkills = skillRepository.getEnabledSkills()
-                val matchedMacroSkill = explicitMacroSkill?.takeIf { it.hasMacro }
-                    ?: SkillPromptInjector.findMatchingMacroSkill(enabledSkills, text)
+                val autoMacroMatch = if (explicitMacroSkill?.hasMacro == true) {
+                    null
+                } else {
+                    SkillPromptInjector.findMatchingMacroSkillWithParams(enabledSkills, text)
+                }
+                val matchedMacroSkill = explicitMacroSkill?.takeIf { it.hasMacro } ?: autoMacroMatch?.skill
+                val resolvedMacroParams = if (explicitMacroSkill?.hasMacro == true) {
+                    explicitMacroParameters
+                } else {
+                    autoMacroMatch?.extractedParameters.orEmpty()
+                }
 
                 val routing = modelProfileRepository.resolveRoutingConfig()
                 if (routing == null && matchedMacroSkill == null) {
@@ -412,6 +433,7 @@ class AgentExecutionCoordinator internal constructor(
                         takeoverHandler = takeoverHandler,
                         pauseController = pauseController,
                         deviceGateway = deviceGateway,
+                        parameterValues = resolvedMacroParams,
                     )
                 } else {
                     orchestrator.run(

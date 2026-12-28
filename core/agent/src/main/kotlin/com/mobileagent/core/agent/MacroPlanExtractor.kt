@@ -5,6 +5,7 @@ import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
 import com.mobileagent.core.model.ExecutionStepType
 import com.mobileagent.core.model.MacroNodeSelector
+import com.mobileagent.core.model.MacroParameter
 import com.mobileagent.core.model.MacroPlan
 import com.mobileagent.core.model.MacroScreenExpectation
 import com.mobileagent.core.model.MacroStep
@@ -116,6 +117,8 @@ object MacroPlanExtractor {
         steps: List<ExecutionStep>,
         name: String,
         originalGoal: String = "",
+        parameterizeInputs: Boolean = false,
+        parameterOverrides: Map<String, MacroParameter> = emptyMap(),
     ): MacroPlan? {
         val sortedSteps = steps.sortedWith(compareBy<ExecutionStep> { it.stepIndex }.thenBy { it.timestamp })
         val macroSteps = mutableListOf<MacroStep>()
@@ -156,13 +159,52 @@ object MacroPlanExtractor {
         }
 
         if (macroSteps.isEmpty()) return null
+
+        val parameters = mutableListOf<MacroParameter>()
+        val finalSteps = if (!parameterizeInputs) {
+            macroSteps
+        } else {
+            val inputStepIndices = macroSteps.indices.filter { idx ->
+                val s = macroSteps[idx]
+                s.actionType == MacroStepType.INPUT_TEXT && !s.textInput.isNullOrBlank()
+            }
+            val singleInput = inputStepIndices.size == 1
+            var paramOrdinal = 0
+            macroSteps.map { step ->
+                if (step.actionType == MacroStepType.INPUT_TEXT && !step.textInput.isNullOrBlank()) {
+                    paramOrdinal++
+                    val defaultKey = if (singleInput) "query" else "input_$paramOrdinal"
+                    val override = parameterOverrides[defaultKey]
+                    val key = override?.key?.trim()?.takeIf { it.isNotEmpty() } ?: defaultKey
+                    val defaultLabel = step.selector?.label?.trim()?.take(18)?.takeIf { it.isNotEmpty() }
+                        ?: if (singleInput) "输入内容" else "输入内容 #$paramOrdinal"
+                    val param = MacroParameter(
+                        key = key,
+                        label = override?.label?.trim()?.takeIf { it.isNotEmpty() } ?: defaultLabel,
+                        defaultValue = override?.defaultValue ?: step.textInput.orEmpty(),
+                        description = override?.description ?: "替换步骤 #${step.stepIndex + 1} 的输入文本",
+                    )
+                    if (parameters.none { it.key == param.key }) {
+                        parameters.add(param)
+                    }
+                    step.copy(
+                        textInput = "{{$key}}",
+                        description = "输入参数「${param.label}」" + if (step.submit) "并提交" else "",
+                    )
+                } else {
+                    step
+                }
+            }
+        }
+
         return MacroPlan(
             id = "macro_${UUID.randomUUID()}",
             name = name.trim().ifEmpty { "快捷宏 ${run.id.take(6)}" },
             sourceRunId = run.id,
             originalGoal = originalGoal.trim(),
             targetPackageName = firstTargetPackage,
-            steps = macroSteps,
+            steps = finalSteps,
+            parameters = parameters,
             createdAt = System.currentTimeMillis(),
         )
     }
@@ -173,8 +215,17 @@ object MacroPlanExtractor {
         name: String,
         triggerKeywords: List<String> = emptyList(),
         originalGoal: String = "",
+        parameterizeInputs: Boolean = false,
+        parameterOverrides: Map<String, MacroParameter> = emptyMap(),
     ): SkillDefinition? {
-        val plan = extractFromTrace(run, steps, name, originalGoal) ?: return null
+        val plan = extractFromTrace(
+            run = run,
+            steps = steps,
+            name = name,
+            originalGoal = originalGoal,
+            parameterizeInputs = parameterizeInputs,
+            parameterOverrides = parameterOverrides,
+        ) ?: return null
         val packages = buildList {
             plan.targetPackageName?.let(::add)
             plan.steps.forEach { s ->
@@ -261,6 +312,18 @@ object MacroPlanExtractor {
                     description = "打开应用 $pkg",
                     packageName = pkg,
                     postExpectation = MacroScreenExpectation(expectedPackageName = pkg),
+                )
+            }
+
+            toolName == DeviceToolNames.OPEN_URL -> {
+                val url = args.stringField("url") ?: return null
+                MacroStep(
+                    stepIndex = macroIndex,
+                    actionType = MacroStepType.OPEN_URL,
+                    toolName = toolName,
+                    description = "打开链接 ${url.take(48)}",
+                    url = url,
+                    postExpectation = postExpectation,
                 )
             }
 

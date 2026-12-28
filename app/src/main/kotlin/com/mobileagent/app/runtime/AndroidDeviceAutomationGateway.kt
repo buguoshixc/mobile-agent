@@ -79,6 +79,21 @@ class AndroidDeviceAutomationGateway(
         }
     }
 
+    override suspend fun openUrl(url: String): DeviceActionOutcome {
+        return when (val result = deviceController.openUrl(url)) {
+            is ActionResult.Success -> {
+                val screen = captureScreen(includeVisual = false)
+                DeviceActionOutcome(
+                    success = true,
+                    message = "已打开链接 $url",
+                    updatedScreen = screen,
+                )
+            }
+
+            is ActionResult.Failure -> DeviceActionOutcome(false, result.reason)
+        }
+    }
+
     override suspend fun clickNode(nodeId: Int): DeviceActionOutcome {
         if (latestScreen == null) {
             captureScreen(includeVisual = false)

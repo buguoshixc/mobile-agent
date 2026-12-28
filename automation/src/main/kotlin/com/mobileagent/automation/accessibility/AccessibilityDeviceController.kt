@@ -12,6 +12,7 @@ import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.Display
@@ -409,6 +410,37 @@ class AccessibilityDeviceController(
             throw ce
         } catch (t: Throwable) {
             ActionResult.Failure("启动应用失败: ${t.message ?: t.javaClass.simpleName}")
+        }
+    }
+
+    override suspend fun openUrl(url: String): ActionResult {
+        val cleanUrl = url.trim()
+        if (cleanUrl.isEmpty()) return ActionResult.Failure("URL 不能为空")
+        val uri = try {
+            Uri.parse(cleanUrl)
+        } catch (t: Throwable) {
+            return ActionResult.Failure("无法解析 URL: ${t.message ?: cleanUrl}")
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val fallbackIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            val targetIntent = if (intent.resolveActivity(context.packageManager) != null) {
+                intent
+            } else {
+                fallbackIntent
+            }
+            context.startActivity(targetIntent)
+            waitForUiStable(minDelayMs = OPEN_APP_SETTLE_DELAY_MS)
+            ActionResult.Success
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            ActionResult.Failure("打开链接失败: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 

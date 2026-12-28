@@ -210,12 +210,16 @@ class ChatViewModel(
         )
     }
 
-    fun runMacroSkill(skill: SkillDefinition): Boolean {
+    fun runMacroSkill(
+        skill: SkillDefinition,
+        parameterValues: Map<String, String> = emptyMap(),
+    ): Boolean {
         if (coordinator.runtimeState.value.isRunning) return false
         return coordinator.startSkillMacro(
             skill = skill,
             sessionId = _activeSessionId.value,
             activeMcpServerIds = selectedMcpServerIds.value,
+            parameterValues = parameterValues,
             onSessionResolved = { resolvedSessionId ->
                 updateActiveSessionId(resolvedSessionId)
             },
