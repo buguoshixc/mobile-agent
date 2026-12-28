@@ -1,5 +1,6 @@
 package com.mobileagent.app.ui.trace
 
+import android.content.ClipData
 import android.content.Intent
 import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -223,9 +224,13 @@ fun TraceInspectorScreen(
                                             type = "application/json"
                                             putExtra(Intent.EXTRA_STREAM, uri)
                                             putExtra(Intent.EXTRA_SUBJECT, "Mobile Agent 脱敏排错日志")
+                                            clipData = ClipData.newRawUri(file.name, uri)
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         }
-                                        context.startActivity(Intent.createChooser(shareIntent, "分享脱敏 JSON 日志"))
+                                        val chooserIntent = Intent.createChooser(shareIntent, "分享脱敏 JSON 日志").apply {
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(chooserIntent)
                                     }.onFailure { err ->
                                         snackbarHostState.showSnackbar("分享失败：${err.message ?: "无法启动分享"}")
                                     }

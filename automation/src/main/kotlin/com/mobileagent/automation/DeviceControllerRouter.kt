@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Routes every [DeviceController] call according to both:
@@ -41,7 +42,16 @@ class DeviceControllerRouter(
     private val _virtualDisplayPreviewFrame = MutableStateFlow<ByteArray?>(null)
     val virtualDisplayPreviewFrame: StateFlow<ByteArray?> = _virtualDisplayPreviewFrame.asStateFlow()
 
+    private data class MidFlightGuardState(
+        val virtualDisplayInterruptedReason: String? = null,
+        val awaitingMainScreenPerception: Boolean = false,
+        val degradedGeneration: Long = 0L,
+        val mainForegroundPerceived: Boolean = false,
+        val mainContentPerceived: Boolean = false,
+    )
+
     private val sessionGeneration = AtomicLong(0L)
+    private val midFlightGuard = AtomicReference(MidFlightGuardState())
 
     override val backendType: ControllerBackend
         get() = _preferredBackend.value
@@ -55,6 +65,7 @@ class DeviceControllerRouter(
         if (mode == ExecutionDisplayMode.MAIN_SCREEN) {
             val wasVirtual = isVirtualDisplaySessionActive()
             sessionGeneration.incrementAndGet()
+            clearMidFlightGuards()
             val vdController = shizukuController as? VirtualDisplayCapableController
             vdController?.resetTargetDisplayIdImmediate()
             if (wasVirtual) {
@@ -82,6 +93,7 @@ class DeviceControllerRouter(
     ): VirtualDisplaySessionState {
         if (requestedMode == ExecutionDisplayMode.MAIN_SCREEN) {
             sessionGeneration.incrementAndGet()
+            clearMidFlightGuards()
             resetVirtualTargetQuietly()
             val state = VirtualDisplaySessionState(
                 configuredMode = requestedMode,
@@ -121,6 +133,7 @@ class DeviceControllerRouter(
                 val alloc = result.allocation
                 runQuietly { vdController.setTargetDisplayId(alloc.displayId) }
                 sessionGeneration.incrementAndGet()
+                clearMidFlightGuards()
                 val state = VirtualDisplaySessionState(
                     configuredMode = requestedMode,
                     activeMode = ExecutionDisplayMode.VIRTUAL_DISPLAY,
@@ -145,6 +158,7 @@ class DeviceControllerRouter(
 
     suspend fun releaseVirtualDisplay() {
         sessionGeneration.incrementAndGet()
+        clearMidFlightGuards()
         _virtualDisplayPreviewFrame.value = null
         _displaySessionState.value = VirtualDisplaySessionState(
             configuredMode = _executionDisplayMode.value,
@@ -175,6 +189,7 @@ class DeviceControllerRouter(
         val pkg = packageName.trim()
         if (pkg.isEmpty()) return ActionResult.Failure("目标应用包名为空")
         val wasVirtual = isVirtualDisplaySessionActive()
+        val wasInterrupted = isVirtualDisplayInterrupted()
         val configuredMode = _displaySessionState.value.configuredMode
         val vdController = shizukuController as? VirtualDisplayCapableController
         if (vdController != null && safeIsAvailable(vdController)) {
@@ -186,10 +201,11 @@ class DeviceControllerRouter(
                 ActionResult.Failure(t.message ?: t.javaClass.simpleName)
             }
             if (moved is ActionResult.Success) {
-                if (wasVirtual) {
+                if (wasVirtual || wasInterrupted) {
                     degradeToMainScreen(
                         configuredMode = configuredMode,
                         reason = "已将 $pkg 切回主屏供人工接管，后续步骤将在主屏继续执行",
+                        requireMainScreenPerception = false,
                     )
                 }
                 return moved
@@ -197,10 +213,11 @@ class DeviceControllerRouter(
         }
         if (safeIsAvailable(accessibilityController)) {
             val opened = accessibilityController.openApp(pkg)
-            if (opened is ActionResult.Success && wasVirtual) {
+            if (opened is ActionResult.Success && (wasVirtual || wasInterrupted)) {
                 degradeToMainScreen(
                     configuredMode = configuredMode,
                     reason = "已将 $pkg 切回主屏供人工接管，后续步骤将在主屏继续执行",
+                    requireMainScreenPerception = false,
                 )
             }
             return opened
@@ -217,9 +234,9 @@ class DeviceControllerRouter(
         }
         val vdController = shizukuController as? VirtualDisplayCapableController ?: return null
         if (!isVirtualDisplayHealthy(vdController, session.displayId)) {
-            degradeToMainScreen(
+            handleMidFlightVirtualDisplayLoss(
                 configuredMode = session.configuredMode,
-                reason = "Shizuku 连接中断，后台虚拟屏已自动回退至主屏无障碍模式",
+                reason = "Shizuku 连接中断",
             )
             return null
         }
@@ -236,7 +253,56 @@ class DeviceControllerRouter(
         return frame
     }
 
-    suspend fun activeBackend(): ControllerBackend = resolveController().backendType
+    suspend fun activeBackend(): ControllerBackend {
+        if (isVirtualDisplayInterrupted()) return _preferredBackend.value
+        return resolveController().backendType
+    }
+
+    private fun clearMidFlightGuards() {
+        midFlightGuard.set(MidFlightGuardState())
+    }
+
+    private fun isVirtualDisplayInterrupted(): Boolean =
+        midFlightGuard.get().virtualDisplayInterruptedReason != null
+
+    private fun markMainForegroundPerceived(expectedDegradedGeneration: Long) {
+        midFlightGuard.updateAndGet { current ->
+            if (!current.awaitingMainScreenPerception || current.degradedGeneration != expectedDegradedGeneration) {
+                current
+            } else {
+                current.copy(
+                    mainForegroundPerceived = true,
+                    awaitingMainScreenPerception = !current.mainContentPerceived,
+                )
+            }
+        }
+    }
+
+    private fun markMainContentPerceived(expectedDegradedGeneration: Long) {
+        midFlightGuard.updateAndGet { current ->
+            if (!current.awaitingMainScreenPerception || current.degradedGeneration != expectedDegradedGeneration) {
+                current
+            } else {
+                current.copy(
+                    mainContentPerceived = true,
+                    awaitingMainScreenPerception = !current.mainForegroundPerceived,
+                )
+            }
+        }
+    }
+
+    private suspend fun checkStrictVirtualDisplayBlock(reason: String): String? {
+        midFlightGuard.get().virtualDisplayInterruptedReason?.let { return it }
+        val session = _displaySessionState.value
+        if (!session.isVirtualDisplayActive) return null
+        val vdController = shizukuController as? VirtualDisplayCapableController
+        if (isVirtualDisplayHealthy(vdController, session.displayId)) return null
+        handleMidFlightVirtualDisplayLoss(
+            configuredMode = session.configuredMode,
+            reason = reason,
+        )
+        return midFlightGuard.get().virtualDisplayInterruptedReason
+    }
 
     private fun isVirtualDisplaySessionActive(): Boolean =
         _displaySessionState.value.isVirtualDisplayActive
@@ -292,10 +358,24 @@ class DeviceControllerRouter(
     private suspend fun degradeToMainScreen(
         configuredMode: ExecutionDisplayMode,
         reason: String,
+        requireMainScreenPerception: Boolean = false,
     ): VirtualDisplaySessionState {
-        sessionGeneration.incrementAndGet()
+        val gen = sessionGeneration.incrementAndGet()
         resetVirtualTargetQuietly()
         _virtualDisplayPreviewFrame.value = null
+        if (requireMainScreenPerception) {
+            midFlightGuard.set(
+                MidFlightGuardState(
+                    virtualDisplayInterruptedReason = null,
+                    awaitingMainScreenPerception = true,
+                    degradedGeneration = gen,
+                    mainForegroundPerceived = false,
+                    mainContentPerceived = false,
+                ),
+            )
+        } else {
+            clearMidFlightGuards()
+        }
         val state = VirtualDisplaySessionState(
             configuredMode = configuredMode,
             activeMode = ExecutionDisplayMode.MAIN_SCREEN,
@@ -304,6 +384,38 @@ class DeviceControllerRouter(
         )
         _displaySessionState.value = state
         return state
+    }
+
+    private suspend fun handleMidFlightVirtualDisplayLoss(
+        configuredMode: ExecutionDisplayMode,
+        reason: String,
+    ): VirtualDisplaySessionState {
+        if (configuredMode == ExecutionDisplayMode.VIRTUAL_DISPLAY) {
+            val gen = sessionGeneration.incrementAndGet()
+            resetVirtualTargetQuietly()
+            _virtualDisplayPreviewFrame.value = null
+            val interruptReason = "$reason，虚拟屏会话已中断，严禁自动回退并误触物理主屏"
+            midFlightGuard.set(
+                MidFlightGuardState(
+                    virtualDisplayInterruptedReason = interruptReason,
+                    awaitingMainScreenPerception = false,
+                    degradedGeneration = gen,
+                ),
+            )
+            val state = VirtualDisplaySessionState(
+                configuredMode = configuredMode,
+                activeMode = ExecutionDisplayMode.MAIN_SCREEN,
+                displayId = VirtualDisplaySessionState.DEFAULT_DISPLAY_ID,
+                fallbackReason = interruptReason,
+            )
+            _displaySessionState.value = state
+            return state
+        }
+        return degradeToMainScreen(
+            configuredMode = configuredMode,
+            reason = "$reason，已自动降级至主屏无障碍模式（请先重新感知主屏后再执行操作）",
+            requireMainScreenPerception = true,
+        )
     }
 
     private fun controllerFor(backend: ControllerBackend): DeviceController = when (backend) {
@@ -325,9 +437,9 @@ class DeviceControllerRouter(
             return if (virtualHealthy) {
                 shizukuController to if (a11yOk) accessibilityController else null
             } else {
-                degradeToMainScreen(
+                handleMidFlightVirtualDisplayLoss(
                     configuredMode = session.configuredMode,
-                    reason = "Shizuku 虚拟屏会话失效，任务已平滑回退至主屏无障碍模式",
+                    reason = "Shizuku 虚拟屏会话失效",
                 )
                 accessibilityController to null
             }
@@ -357,16 +469,26 @@ class DeviceControllerRouter(
     private suspend fun executeActionWithFallback(
         action: suspend (DeviceController) -> ActionResult,
     ): ActionResult {
+        checkStrictVirtualDisplayBlock("Shizuku 虚拟屏会话已断开")?.let { blockReason ->
+            return ActionResult.Failure(blockReason)
+        }
+        if (midFlightGuard.get().awaitingMainScreenPerception) {
+            return ActionResult.Failure(
+                "Shizuku 虚拟屏已降级至主屏无障碍模式，请先重新感知主屏后再执行操作",
+            )
+        }
         val session = _displaySessionState.value
         if (session.isVirtualDisplayActive) {
             val vdController = shizukuController as? VirtualDisplayCapableController
             if (!isVirtualDisplayHealthy(vdController, session.displayId)) {
-                degradeToMainScreen(
+                handleMidFlightVirtualDisplayLoss(
                     configuredMode = session.configuredMode,
-                    reason = "Shizuku 虚拟屏会话已断开，已平滑回退至主屏无障碍模式",
+                    reason = "Shizuku 虚拟屏会话已断开",
                 )
+                val failureMessage = midFlightGuard.get().virtualDisplayInterruptedReason
+                    ?: "Shizuku 虚拟屏已断开并降级至主屏无障碍模式，请先重新感知主屏后再执行操作"
                 // Never replay stale VirtualDisplay-space coordinates/actions onto Display 0.
-                return ActionResult.Failure("Shizuku 虚拟屏已断开并回退至主屏无障碍模式，请重新感知主屏后再执行操作")
+                return ActionResult.Failure(failureMessage)
             }
             val primaryResult = try {
                 action(shizukuController)
@@ -380,9 +502,9 @@ class DeviceControllerRouter(
             }
             if (!isVirtualDisplayHealthy(vdController, session.displayId)) {
                 val failureDetail = (primaryResult as? ActionResult.Failure)?.reason ?: "连接断开"
-                degradeToMainScreen(
+                handleMidFlightVirtualDisplayLoss(
                     configuredMode = session.configuredMode,
-                    reason = "Shizuku 虚拟屏执行失败（$failureDetail），已自动回退至主屏无障碍模式",
+                    reason = "Shizuku 虚拟屏执行失败（$failureDetail）",
                 )
             }
             // Even on failure, never silently replay VirtualDisplay coordinates onto physical Display 0.
@@ -390,6 +512,14 @@ class DeviceControllerRouter(
         }
 
         val (primary, fallback) = resolveOrderedControllers()
+        midFlightGuard.get().virtualDisplayInterruptedReason?.let { blockReason ->
+            return ActionResult.Failure(blockReason)
+        }
+        if (midFlightGuard.get().awaitingMainScreenPerception) {
+            return ActionResult.Failure(
+                "Shizuku 虚拟屏已降级至主屏无障碍模式，请先重新感知主屏后再执行操作",
+            )
+        }
         val primaryResult = try {
             action(primary)
         } catch (ce: CancellationException) {
@@ -420,7 +550,12 @@ class DeviceControllerRouter(
     override suspend fun isAvailable(): Boolean =
         safeIsAvailable(accessibilityController) || safeIsAvailable(shizukuController)
 
-    override suspend fun getDisplaySize(): Pair<Int, Int> = resolveController().getDisplaySize()
+    override suspend fun getDisplaySize(): Pair<Int, Int> {
+        if (checkStrictVirtualDisplayBlock("Shizuku 虚拟屏会话失效") != null) {
+            return 0 to 0
+        }
+        return resolveController().getDisplaySize()
+    }
 
     override suspend fun getForegroundApp(): ForegroundAppInfo? =
         getForegroundApp(includeOwnApp = false)
@@ -428,28 +563,50 @@ class DeviceControllerRouter(
     override suspend fun getForegroundApp(includeOwnApp: Boolean): ForegroundAppInfo? {
         val session = _displaySessionState.value
         val wasVirtual = session.isVirtualDisplayActive
+        if (checkStrictVirtualDisplayBlock("Shizuku 虚拟屏会话失效") != null) {
+            return null
+        }
+        val guardBefore = midFlightGuard.get()
         val (primary, fallback) = resolveOrderedControllers()
+        if (isVirtualDisplayInterrupted()) {
+            return null
+        }
+        var primarySucceeded = false
         val first = try {
-            primary.getForegroundApp(includeOwnApp)
+            val result = primary.getForegroundApp(includeOwnApp)
+            primarySucceeded = true
+            result
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
             null
         }
-        if (first != null || fallback == null || !safeIsAvailable(fallback)) return first
+        if (first != null || fallback == null || !safeIsAvailable(fallback)) {
+            if (!wasVirtual && primarySucceeded && safeIsAvailable(primary)) {
+                markMainForegroundPerceived(guardBefore.degradedGeneration)
+            }
+            return first
+        }
         val vdController = shizukuController as? VirtualDisplayCapableController
         // When virtual display is healthy & active, don't leak main screen foreground app unless Shizuku died.
         if (wasVirtual && primary === shizukuController) {
             if (isVirtualDisplayHealthy(vdController, session.displayId)) {
                 return null
             }
-            degradeToMainScreen(
+            handleMidFlightVirtualDisplayLoss(
                 configuredMode = session.configuredMode,
-                reason = "Shizuku 虚拟屏会话失效，已自动回退至主屏无障碍模式",
+                reason = "Shizuku 虚拟屏会话失效",
             )
+            if (isVirtualDisplayInterrupted()) {
+                return null
+            }
         }
         return try {
-            fallback.getForegroundApp(includeOwnApp)
+            val second = fallback.getForegroundApp(includeOwnApp)
+            if (!wasVirtual) {
+                markMainForegroundPerceived(guardBefore.degradedGeneration)
+            }
+            second
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -457,8 +614,12 @@ class DeviceControllerRouter(
         }
     }
 
-    override suspend fun listInstalledApps(query: String?): List<InstalledAppInfo> =
-        resolveController().listInstalledApps(query)
+    override suspend fun listInstalledApps(query: String?): List<InstalledAppInfo> {
+        if (checkStrictVirtualDisplayBlock("Shizuku 虚拟屏会话失效") != null) {
+            return emptyList()
+        }
+        return resolveController().listInstalledApps(query)
+    }
 
     override suspend fun dumpUiNodes(): List<RawUiNode> =
         dumpUiNodes(includeOwnApp = false)
@@ -466,27 +627,49 @@ class DeviceControllerRouter(
     override suspend fun dumpUiNodes(includeOwnApp: Boolean): List<RawUiNode> {
         val session = _displaySessionState.value
         val wasVirtual = session.isVirtualDisplayActive
+        if (checkStrictVirtualDisplayBlock("Shizuku 虚拟屏会话失效") != null) {
+            return emptyList()
+        }
+        val guardBefore = midFlightGuard.get()
         val (primary, fallback) = resolveOrderedControllers()
+        if (isVirtualDisplayInterrupted()) {
+            return emptyList()
+        }
+        var primarySucceeded = false
         val first = try {
-            primary.dumpUiNodes(includeOwnApp)
+            val result = primary.dumpUiNodes(includeOwnApp)
+            primarySucceeded = true
+            result
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
             emptyList()
         }
-        if (first.isNotEmpty() || fallback == null || !safeIsAvailable(fallback)) return first
+        if (first.isNotEmpty() || fallback == null || !safeIsAvailable(fallback)) {
+            if (!wasVirtual && primarySucceeded && safeIsAvailable(primary)) {
+                markMainContentPerceived(guardBefore.degradedGeneration)
+            }
+            return first
+        }
         val vdController = shizukuController as? VirtualDisplayCapableController
         if (wasVirtual && primary === shizukuController) {
             if (isVirtualDisplayHealthy(vdController, session.displayId)) {
                 return emptyList()
             }
-            degradeToMainScreen(
+            handleMidFlightVirtualDisplayLoss(
                 configuredMode = session.configuredMode,
-                reason = "Shizuku 虚拟屏会话失效，已自动回退至主屏无障碍模式",
+                reason = "Shizuku 虚拟屏会话失效",
             )
+            if (isVirtualDisplayInterrupted()) {
+                return emptyList()
+            }
         }
         return try {
-            fallback.dumpUiNodes(includeOwnApp)
+            val second = fallback.dumpUiNodes(includeOwnApp)
+            if (!wasVirtual) {
+                markMainContentPerceived(guardBefore.degradedGeneration)
+            }
+            second
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
@@ -498,7 +681,16 @@ class DeviceControllerRouter(
         val gen = sessionGeneration.get()
         val session = _displaySessionState.value
         val wasVirtual = session.isVirtualDisplayActive
+        checkStrictVirtualDisplayBlock("Shizuku 截屏连接中断")?.let { blockReason ->
+            _virtualDisplayPreviewFrame.value = null
+            return ScreenshotResult.Error(blockReason)
+        }
+        val guardBefore = midFlightGuard.get()
         val (primary, fallback) = resolveOrderedControllers()
+        midFlightGuard.get().virtualDisplayInterruptedReason?.let { blockReason ->
+            _virtualDisplayPreviewFrame.value = null
+            return ScreenshotResult.Error(blockReason)
+        }
         val first = try {
             primary.takeScreenshot()
         } catch (ce: CancellationException) {
@@ -509,6 +701,8 @@ class DeviceControllerRouter(
         if (first is ScreenshotResult.Success) {
             if (wasVirtual && primary === shizukuController) {
                 commitVirtualPreviewIfCurrent(gen, session.displayId, first.imageBytes)
+            } else if (!wasVirtual) {
+                markMainContentPerceived(guardBefore.degradedGeneration)
             }
             return first
         }
@@ -519,10 +713,14 @@ class DeviceControllerRouter(
         val vdController = shizukuController as? VirtualDisplayCapableController
         if (wasVirtual && primary === shizukuController) {
             if (!isVirtualDisplayHealthy(vdController, session.displayId)) {
-                degradeToMainScreen(
+                handleMidFlightVirtualDisplayLoss(
                     configuredMode = session.configuredMode,
-                    reason = "Shizuku 截屏连接中断，已自动回退至主屏无障碍模式",
+                    reason = "Shizuku 截屏连接中断",
                 )
+                midFlightGuard.get().virtualDisplayInterruptedReason?.let { blockReason ->
+                    _virtualDisplayPreviewFrame.value = null
+                    return ScreenshotResult.Error(blockReason)
+                }
             } else {
                 // Virtual display is still alive; don't screenshot Display 0 into a virtual-display task.
                 return first
@@ -533,7 +731,12 @@ class DeviceControllerRouter(
         }
         return try {
             val second = fallback.takeScreenshot()
-            if (second is ScreenshotResult.Success || second is ScreenshotResult.SecureScreenBlocked) {
+            if (second is ScreenshotResult.Success) {
+                if (!wasVirtual) {
+                    markMainContentPerceived(guardBefore.degradedGeneration)
+                }
+                second
+            } else if (second is ScreenshotResult.SecureScreenBlocked) {
                 second
             } else {
                 first
@@ -564,6 +767,9 @@ class DeviceControllerRouter(
         executeActionWithFallback { it.openApp(packageName) }
 
     override suspend fun waitForUiStable(minDelayMs: Long, quietWindowMs: Long, maxTimeoutMs: Long) {
+        if (checkStrictVirtualDisplayBlock("Shizuku 虚拟屏会话失效") != null) {
+            return
+        }
         resolveController().waitForUiStable(minDelayMs, quietWindowMs, maxTimeoutMs)
     }
 }

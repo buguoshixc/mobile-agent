@@ -226,17 +226,17 @@ class VirtualDisplayRoutingTest {
     }
 
     @Test
-    fun degradesMidFlightToAccessibilityWhenShizukuDropsDuringVirtualDisplayRun() = runTest {
+    fun degradesMidFlightToAccessibilityWhenShizukuDropsDuringAutoVirtualDisplayRun() = runTest {
         val a11y = FakeAccessibilityController()
         val shizuku = FakeVirtualShizukuController()
         val router = DeviceControllerRouter(a11y, shizuku)
-        router.setExecutionDisplayMode(ExecutionDisplayMode.VIRTUAL_DISPLAY)
+        router.setExecutionDisplayMode(ExecutionDisplayMode.AUTO)
 
         val prepared = router.prepareDisplayForRun()
         assertTrue(prepared.isVirtualDisplayActive)
 
-        // Simulate Shizuku dying mid-run: must degrade cleanly WITHOUT replaying VirtualDisplay
-        // coordinates onto physical Display 0.
+        // Simulate Shizuku dying mid-run in AUTO mode: must degrade cleanly WITHOUT replaying
+        // VirtualDisplay coordinates onto physical Display 0.
         shizuku.available = false
         val firstResult = router.click(50, 50)
         assertTrue(firstResult is ActionResult.Failure)
@@ -244,7 +244,14 @@ class VirtualDisplayRoutingTest {
         assertFalse(router.displaySessionState.value.isVirtualDisplayActive)
         assertNotNull(router.displaySessionState.value.fallbackReason)
 
-        // Subsequent actions after degradation operate normally on main-screen Accessibility.
+        // Without re-perceiving the main screen, actions remain blocked by the perception barrier.
+        val blockedRetry = router.click(100, 200)
+        assertTrue(blockedRetry is ActionResult.Failure)
+        assertEquals(0, a11y.clickCalls)
+
+        // Once the caller re-perceives the main screen, actions operate normally on main-screen Accessibility.
+        assertEquals("com.main.app", router.getForegroundApp()?.packageName)
+        assertTrue(router.dumpUiNodes().isNotEmpty())
         val nextResult = router.click(100, 200)
         assertEquals(ActionResult.Success, nextResult)
         assertEquals(1, a11y.clickCalls)
