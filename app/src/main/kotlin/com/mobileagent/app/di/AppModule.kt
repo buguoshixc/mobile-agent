@@ -274,6 +274,7 @@ val appModule = module {
             toolRegistry = get<ToolRegistry>(),
             overlayPreferencesRepository = get<OverlayPreferencesRepository>(),
             traceAttachmentCacheManager = get<TraceAttachmentCacheManager>(),
+            chatRepository = get<ChatRepository>(),
         )
     }
 }

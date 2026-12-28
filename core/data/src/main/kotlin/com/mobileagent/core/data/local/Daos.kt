@@ -56,6 +56,9 @@ interface ExecutionRunDao {
     @Query("SELECT * FROM execution_runs WHERE sessionId = :sessionId ORDER BY startedAt DESC")
     fun observeBySession(sessionId: String): Flow<List<ExecutionRunEntity>>
 
+    @Query("SELECT * FROM execution_runs ORDER BY startedAt DESC LIMIT :limit")
+    fun observeRecentRuns(limit: Int = 500): Flow<List<ExecutionRunEntity>>
+
     @Query("SELECT * FROM execution_runs WHERE id = :runId")
     fun observeById(runId: String): Flow<ExecutionRunEntity?>
 

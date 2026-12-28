@@ -157,3 +157,99 @@ data class MemoryEntry(
     val enabled: Boolean = true,
     val updatedAt: Long = System.currentTimeMillis(),
 )
+
+/**
+ * Aggregated per-model token and execution statistics computed strictly from local Room runs.
+ */
+data class ModelTokenStat(
+    val modelId: String,
+    val runCount: Int,
+    val inputTokens: Long,
+    val outputTokens: Long,
+) {
+    val totalTokens: Long get() = inputTokens + outputTokens
+}
+
+/**
+ * Local-only execution and token consumption overview shown on the diagnostics/automation screen.
+ */
+data class RunUsageOverview(
+    val totalRuns: Int = 0,
+    val completedRuns: Int = 0,
+    val failedRuns: Int = 0,
+    val cancelledRuns: Int = 0,
+    val macroFastPathRuns: Int = 0,
+    val totalInputTokens: Long = 0L,
+    val totalOutputTokens: Long = 0L,
+    val modelBreakdown: List<ModelTokenStat> = emptyList(),
+) {
+    val totalTokens: Long get() = totalInputTokens + totalOutputTokens
+
+    val successRatePercent: Int
+        get() {
+            val finished = completedRuns + failedRuns
+            return if (finished <= 0) 0 else ((completedRuns * 100.0) / finished).toInt().coerceIn(0, 100)
+        }
+
+    companion object {
+        fun fromRuns(runs: List<ExecutionRun>): RunUsageOverview {
+            if (runs.isEmpty()) return RunUsageOverview()
+            var completed = 0
+            var failed = 0
+            var cancelled = 0
+            var macroRuns = 0
+            var inputSum = 0L
+            var outputSum = 0L
+
+            data class MutableAcc(var count: Int = 0, var input: Long = 0L, var output: Long = 0L)
+            val byModel = LinkedHashMap<String, MutableAcc>()
+
+            for (run in runs) {
+                when (run.status) {
+                    AgentState.COMPLETED -> completed++
+                    AgentState.FAILED -> failed++
+                    AgentState.CANCELLED -> cancelled++
+                    else -> Unit
+                }
+                val isMacroOnly = run.plannerModel.startsWith("macro:") &&
+                    run.totalInputTokens == 0 &&
+                    run.totalOutputTokens == 0
+                if (isMacroOnly) {
+                    macroRuns++
+                }
+                val inTok = run.totalInputTokens.coerceAtLeast(0).toLong()
+                val outTok = run.totalOutputTokens.coerceAtLeast(0).toLong()
+                inputSum += inTok
+                outputSum += outTok
+
+                val modelKey = run.plannerModel.trim().ifEmpty { "unknown" }
+                val acc = byModel.getOrPut(modelKey) { MutableAcc() }
+                acc.count++
+                acc.input += inTok
+                acc.output += outTok
+            }
+
+            val breakdown = byModel.entries
+                .map { (model, acc) ->
+                    ModelTokenStat(
+                        modelId = model,
+                        runCount = acc.count,
+                        inputTokens = acc.input,
+                        outputTokens = acc.output,
+                    )
+                }
+                .sortedWith(compareByDescending<ModelTokenStat> { it.totalTokens }.thenByDescending { it.runCount })
+
+            return RunUsageOverview(
+                totalRuns = runs.size,
+                completedRuns = completed,
+                failedRuns = failed,
+                cancelledRuns = cancelled,
+                macroFastPathRuns = macroRuns,
+                totalInputTokens = inputSum,
+                totalOutputTokens = outputSum,
+                modelBreakdown = breakdown,
+            )
+        }
+    }
+}

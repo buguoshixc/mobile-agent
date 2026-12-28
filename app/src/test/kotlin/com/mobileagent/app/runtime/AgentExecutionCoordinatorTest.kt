@@ -565,6 +565,9 @@ private class InMemoryExecutionRunDao : ExecutionRunDao {
     override fun observeBySession(sessionId: String): Flow<List<ExecutionRunEntity>> =
         state.map { list -> list.filter { it.sessionId == sessionId } }
 
+    override fun observeRecentRuns(limit: Int): Flow<List<ExecutionRunEntity>> =
+        state.map { list -> list.sortedByDescending { it.startedAt }.take(limit) }
+
     override fun observeById(runId: String): Flow<ExecutionRunEntity?> =
         state.map { list -> list.firstOrNull { it.id == runId } }
 

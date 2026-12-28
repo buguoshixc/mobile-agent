@@ -10,6 +10,7 @@ import com.mobileagent.core.model.ChatMessage
 import com.mobileagent.core.model.ChatSession
 import com.mobileagent.core.model.ExecutionRun
 import com.mobileagent.core.model.ExecutionStep
+import com.mobileagent.core.model.RunUsageOverview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.util.UUID
@@ -61,6 +62,11 @@ class ChatRepository(
 
     fun observeRunsBySession(sessionId: String): Flow<List<ExecutionRun>> =
         executionRunDao.observeBySession(sessionId).map { list -> list.map { it.toModel() } }
+
+    fun observeUsageOverview(limit: Int = 500): Flow<RunUsageOverview> =
+        executionRunDao.observeRecentRuns(limit).map { list ->
+            RunUsageOverview.fromRuns(list.map { it.toModel() })
+        }
 
     suspend fun upsertRun(run: ExecutionRun) {
         executionRunDao.upsert(run.toEntity())

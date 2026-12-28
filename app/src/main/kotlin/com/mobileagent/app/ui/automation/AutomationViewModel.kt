@@ -23,8 +23,10 @@ import com.mobileagent.automation.shizuku.ShizukuDeviceController
 import com.mobileagent.core.agent.ToolRegistry
 import com.mobileagent.core.agent.device.DeviceAutomationGateway
 import com.mobileagent.core.agent.device.DeviceToolFactory
+import com.mobileagent.core.data.repository.ChatRepository
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
 import com.mobileagent.core.model.ExecutionDisplayMode
+import com.mobileagent.core.model.RunUsageOverview
 import com.mobileagent.core.model.ScreenState
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolSource
@@ -72,6 +74,7 @@ data class AutomationUiState(
     val detectedRomFamily: RomFamily = RomFamily.GENERIC_ANDROID,
     val selectedRomFamily: RomFamily = RomFamily.GENERIC_ANDROID,
     val traceCacheStats: TraceCacheStats? = null,
+    val usageOverview: RunUsageOverview = RunUsageOverview(),
     val isCapturingScreen: Boolean = false,
     val diagnostic: ScreenDiagnostic? = null,
     val diagnosticError: String? = null,
@@ -100,6 +103,7 @@ class AutomationViewModel(
     private val toolRegistry: ToolRegistry,
     private val overlayPreferencesRepository: OverlayPreferencesRepository,
     private val traceAttachmentCacheManager: TraceAttachmentCacheManager,
+    private val chatRepository: ChatRepository? = null,
 ) : ViewModel() {
 
     private val appContext = context.applicationContext
@@ -164,6 +168,13 @@ class AutomationViewModel(
         viewModelScope.launch {
             deviceRouter.displaySessionState.collect { session ->
                 _uiState.update { it.copy(displaySession = session) }
+            }
+        }
+        chatRepository?.let { repo ->
+            viewModelScope.launch {
+                repo.observeUsageOverview().collect { overview ->
+                    _uiState.update { it.copy(usageOverview = overview) }
+                }
             }
         }
     }

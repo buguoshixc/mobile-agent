@@ -44,9 +44,13 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.Forum
 import androidx.compose.material.icons.filled.Info
@@ -54,6 +58,9 @@ import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
@@ -102,7 +109,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -144,9 +153,11 @@ fun ChatScreen(
     val floatingBallEnabled by viewModel.floatingBallEnabled.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
 
     var inputText by rememberSaveable { mutableStateOf("") }
     var showSessionMenu by remember { mutableStateOf(false) }
+    var sessionSearchQuery by rememberSaveable { mutableStateOf("") }
     var showMacroMenu by remember { mutableStateOf(false) }
     var pendingParamMacroSkill by remember { mutableStateOf<SkillDefinition?>(null) }
     var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
@@ -362,17 +373,44 @@ fun ChatScreen(
                     }
                     DropdownMenu(
                         expanded = showSessionMenu,
-                        onDismissRequest = { showSessionMenu = false },
+                        onDismissRequest = {
+                            showSessionMenu = false
+                            sessionSearchQuery = ""
+                        },
                     ) {
                         DropdownMenuItem(
                             text = { Text("新建对话") },
                             leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
                             onClick = {
                                 showSessionMenu = false
+                                sessionSearchQuery = ""
                                 viewModel.createNewSession()
                             },
                         )
-                        sessions.forEach { session ->
+                        if (sessions.size > 3) {
+                            OutlinedTextField(
+                                value = sessionSearchQuery,
+                                onValueChange = { sessionSearchQuery = it },
+                                placeholder = { Text("搜索会话…", style = MaterialTheme.typography.bodySmall) },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Search,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier
+                                    .widthIn(min = 220.dp, max = 260.dp)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                        val filteredSessions = remember(sessions, sessionSearchQuery) {
+                            val q = sessionSearchQuery.trim()
+                            if (q.isEmpty()) sessions else sessions.filter { it.title.contains(q, ignoreCase = true) }
+                        }
+                        filteredSessions.forEach { session ->
                             DropdownMenuItem(
                                 text = {
                                     Text(
@@ -387,6 +425,7 @@ fun ChatScreen(
                                         IconButton(
                                             onClick = {
                                                 showSessionMenu = false
+                                                sessionSearchQuery = ""
                                                 renamingSession = session
                                                 renameDraft = session.title
                                             },
@@ -414,6 +453,7 @@ fun ChatScreen(
                                 },
                                 onClick = {
                                     showSessionMenu = false
+                                    sessionSearchQuery = ""
                                     viewModel.selectSession(session.id)
                                 },
                             )
@@ -501,6 +541,20 @@ fun ChatScreen(
             items(messages, key = { it.id }) { message ->
                 ChatMessageBubble(
                     message = message,
+                    isRunning = runState.isRunning,
+                    onCopy = { text ->
+                        clipboard.setText(AnnotatedString(text))
+                    },
+                    onResend = { text ->
+                        if (!runState.isRunning) {
+                            viewModel.sendMessage(text)
+                        }
+                    },
+                    onEditReuse = { text ->
+                        if (!runState.isRunning) {
+                            inputText = text
+                        }
+                    },
                     onOpenTrace = onOpenTrace,
                 )
             }
@@ -1190,10 +1244,21 @@ private fun CapabilityPill(icon: ImageVector, label: String) {
 @Composable
 private fun ChatMessageBubble(
     message: ChatMessage,
+    isRunning: Boolean,
+    onCopy: (String) -> Unit,
+    onResend: (String) -> Unit,
+    onEditReuse: (String) -> Unit,
     onOpenTrace: (String) -> Unit,
 ) {
     val isUser = message.role == MessageRole.USER
     val colors = MaterialTheme.colorScheme
+    var copiedFeedback by remember(message.id) { mutableStateOf(false) }
+    LaunchedEffect(copiedFeedback) {
+        if (copiedFeedback) {
+            kotlinx.coroutines.delay(1500)
+            copiedFeedback = false
+        }
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
@@ -1248,25 +1313,84 @@ private fun ChatMessageBubble(
                     }
                 }
             }
-            if (!isUser && !message.runId.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (!isUser && !message.runId.isNullOrBlank()) {
+                    Surface(
+                        onClick = { onOpenTrace(message.runId!!) },
+                        shape = CircleShape,
+                        color = colors.primaryContainer.copy(alpha = 0.6f),
+                        contentColor = colors.onPrimaryContainer,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Default.Timeline,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("查看执行轨迹", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+                if (isUser && !isRunning) {
+                    Surface(
+                        onClick = { onResend(message.content) },
+                        shape = CircleShape,
+                        color = colors.surfaceContainerHigh,
+                        contentColor = colors.onSurfaceVariant,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Default.Replay, contentDescription = null, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("重发", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    Surface(
+                        onClick = { onEditReuse(message.content) },
+                        shape = CircleShape,
+                        color = colors.surfaceContainerHigh,
+                        contentColor = colors.onSurfaceVariant,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(13.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("填入", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
                 Surface(
-                    onClick = { onOpenTrace(message.runId!!) },
+                    onClick = {
+                        onCopy(message.content)
+                        copiedFeedback = true
+                    },
                     shape = CircleShape,
-                    color = colors.primaryContainer.copy(alpha = 0.6f),
-                    contentColor = colors.onPrimaryContainer,
+                    color = colors.surfaceContainerHigh,
+                    contentColor = if (copiedFeedback) colors.primary else colors.onSurfaceVariant,
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
-                            Icons.Default.Timeline,
+                            imageVector = if (copiedFeedback) Icons.Default.Check else Icons.Default.ContentCopy,
                             contentDescription = null,
-                            modifier = Modifier.size(14.dp),
+                            modifier = Modifier.size(13.dp),
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("查看执行轨迹", style = MaterialTheme.typography.labelSmall)
+                        Text(if (copiedFeedback) "已复制" else "复制", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -1282,6 +1406,7 @@ private fun LiveRunCard(
     onOpenTrace: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    var reasoningExpanded by remember(runState.activeRunId) { mutableStateOf(false) }
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
@@ -1329,6 +1454,28 @@ private fun LiveRunCard(
                 }
             }
 
+            runState.activeMacroName?.takeIf { it.isNotBlank() }?.let { macroName ->
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = CircleShape,
+                    color = colors.secondaryContainer.copy(alpha = 0.7f),
+                    contentColor = colors.onSecondaryContainer,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "零 Token 快捷宏 · $macroName",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+
             if (runState.liveSteps.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(10.dp))
                 val latest = runState.liveSteps.last()
@@ -1347,6 +1494,61 @@ private fun LiveRunCard(
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                     )
+                }
+            }
+
+            if (runState.streamingReasoning.isNotBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    onClick = { reasoningExpanded = !reasoningExpanded },
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.tertiaryContainer.copy(alpha = 0.45f),
+                    contentColor = colors.onTertiaryContainer,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Default.Psychology,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "深度思考（${runState.streamingReasoning.length} 字）",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                            }
+                            Icon(
+                                imageVector = if (reasoningExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (reasoningExpanded) "收起思考过程" else "展开思考过程",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                        if (reasoningExpanded) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = runState.streamingReasoning,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                        } else {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = runState.streamingReasoning.trim().replace("\n", " "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
 

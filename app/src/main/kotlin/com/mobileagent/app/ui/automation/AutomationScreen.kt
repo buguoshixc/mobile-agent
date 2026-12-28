@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -94,6 +95,7 @@ import com.mobileagent.app.ui.trace.formatByteSize
 import com.mobileagent.automation.ControllerBackend
 import com.mobileagent.core.data.repository.OverlayPreferencesRepository
 import com.mobileagent.core.model.ExecutionDisplayMode
+import com.mobileagent.core.model.RunUsageOverview
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolRiskHint
 import com.mobileagent.core.model.TraceCacheStats
@@ -261,6 +263,9 @@ fun AutomationScreen(
                     onCleanup = viewModel::cleanupTraceCache,
                     onClearAll = viewModel::clearAllTraceCache,
                 )
+            }
+            item(key = "usage-analytics") {
+                LocalUsageAnalyticsCard(overview = uiState.usageOverview)
             }
             item(key = "shizuku") {
                 ShizukuBackendCard(
@@ -1153,4 +1158,133 @@ private fun tryLaunchSettings(context: Context, intent: Intent): Boolean {
     } catch (_: Throwable) {
         false
     }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LocalUsageAnalyticsCard(overview: RunUsageOverview) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = appCardColors(),
+        border = appCardBorder(),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Analytics,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "本地执行与 Token 统计",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "纯本机 Room 统计（最近 500 次运行），无云端上报",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            if (overview.totalRuns == 0) {
+                Text(
+                    text = "暂无历史执行记录。发起对话或运行快捷宏后，这里会自动统计成功率、零 Token 宏次数与各模型 Token 消耗。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    UsageMetricChip("总运行 ${overview.totalRuns} 次")
+                    UsageMetricChip("成功率 ${overview.successRatePercent}%")
+                    if (overview.macroFastPathRuns > 0) {
+                        UsageMetricChip("零 Token 宏 ${overview.macroFastPathRuns} 次")
+                    }
+                    UsageMetricChip("总 Token ${formatTokenCount(overview.totalTokens)}")
+                }
+
+                Text(
+                    text = "输入 ${formatTokenCount(overview.totalInputTokens)} · 输出 ${formatTokenCount(overview.totalOutputTokens)}（完成 ${overview.completedRuns} / 失败 ${overview.failedRuns} / 取消 ${overview.cancelledRuns}）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                val topModels = overview.modelBreakdown.take(4)
+                val maxTokens = topModels.maxOfOrNull { it.totalTokens }?.coerceAtLeast(1L) ?: 1L
+                if (topModels.isNotEmpty()) {
+                    HorizontalDivider()
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "按模型 / 宏分布",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        topModels.forEach { stat ->
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = stat.modelId,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = "${stat.runCount} 次 · ${formatTokenCount(stat.totalTokens)} tok",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                LinearProgressIndicator(
+                                    progress = { (stat.totalTokens.toFloat() / maxTokens.toFloat()).coerceIn(0.03f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(999.dp)),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UsageMetricChip(label: String) {
+    Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+private fun formatTokenCount(count: Long): String = when {
+    count >= 1_000_000L -> String.format(java.util.Locale.US, "%.2fM", count / 1_000_000.0)
+    count >= 1_000L -> String.format(java.util.Locale.US, "%.1fK", count / 1_000.0)
+    else -> count.toString()
 }
