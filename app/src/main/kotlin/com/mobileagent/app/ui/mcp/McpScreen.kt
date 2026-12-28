@@ -98,6 +98,7 @@ import com.mobileagent.core.model.McpConnectionTestResult
 import com.mobileagent.core.model.McpServerConfig
 import com.mobileagent.core.model.McpToolConfig
 import com.mobileagent.core.model.McpTransportType
+import com.mobileagent.core.model.PhoneMcpBindMode
 import com.mobileagent.core.model.PhoneMcpServerConfig
 import com.mobileagent.core.model.PhoneMcpServerStatus
 import com.mobileagent.core.model.ToolDefinition
@@ -247,9 +248,14 @@ fun McpScreen(
                         busy = uiState.phoneServerBusy,
                         onToggleServer = viewModel::togglePhoneMcpServer,
                         onEmergencyDisconnect = viewModel::emergencyDisconnectPhoneServer,
+                        onChangeBindMode = viewModel::updatePhoneServerBindMode,
                         onUpdatePort = viewModel::updatePhoneServerPort,
                         onToggleMdns = viewModel::togglePhoneServerMdns,
                         onToggleVirtualDisplay = viewModel::togglePhoneServerVirtualDisplay,
+                        onCopyAdbCommand = { cmd ->
+                            copySensitiveToClipboard(context, "ADB Forward Command", cmd)
+                            viewModel.notifyBanner("已复制 USB 端口转发命令：$cmd")
+                        },
                     )
                 }
                 item(key = "phone-mcp-auth") {
@@ -313,11 +319,21 @@ private fun PhoneMcpServerControlCard(
     busy: Boolean,
     onToggleServer: (Boolean) -> Unit,
     onEmergencyDisconnect: () -> Unit,
+    onChangeBindMode: (PhoneMcpBindMode) -> Unit,
     onUpdatePort: (Int) -> Unit,
     onToggleMdns: (Boolean) -> Unit,
     onToggleVirtualDisplay: (Boolean) -> Unit,
+    onCopyAdbCommand: (String) -> Unit,
 ) {
     var portInput by remember(config.port) { mutableStateOf(config.port.toString()) }
+    val activeBindMode = if (status.isRunning) status.bindMode else config.bindMode
+    val activePort = if (status.isRunning) status.port else config.port
+    val adbCommand = status.adbForwardCommand
+        ?: if (activeBindMode == PhoneMcpBindMode.USB_LOOPBACK) {
+            "adb forward tcp:$activePort tcp:$activePort"
+        } else {
+            null
+        }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -347,12 +363,12 @@ private fun PhoneMcpServerControlCard(
                 Spacer(modifier = Modifier.width(8.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "手机 MCP Server 模式（局域网）",
+                        text = "手机 MCP Server 模式（局域网 / USB）",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "默认关闭。开启后在局域网暴露标准 Streamable HTTP（/mcp），供桌面端 Agent（Claude Code / Cursor / Antigravity）直接操控真机。",
+                        text = "默认关闭。暴露标准 Streamable HTTP（/mcp），强制 Bearer Token 与 Origin/Host 防 DNS 重绑定校验，供 Claude Code / Cursor / Antigravity 直接操控真机。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -431,6 +447,66 @@ private fun PhoneMcpServerControlCard(
 
             HorizontalDivider()
 
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("连接绑定模式", style = MaterialTheme.typography.labelLarge)
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    PhoneMcpBindMode.entries.forEachIndexed { index, mode ->
+                        SegmentedButton(
+                            selected = config.bindMode == mode,
+                            onClick = { if (!busy && config.bindMode != mode) onChangeBindMode(mode) },
+                            colors = appSegmentedButtonColors(),
+                            shape = SegmentedButtonDefaults.itemShape(
+                                index = index,
+                                count = PhoneMcpBindMode.entries.size,
+                            ),
+                            label = { Text(mode.displayName(), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        )
+                    }
+                }
+                Text(
+                    text = when (config.bindMode) {
+                        PhoneMcpBindMode.LAN_IPV4 -> "仅绑定 Wi-Fi/以太网局域网 IPv4（跳过蜂窝网络），适合同局域网无线连接。"
+                        PhoneMcpBindMode.USB_LOOPBACK -> "仅绑定本机 127.0.0.1 回环，零局域网暴露面，连接数据线后执行 adb forward 即可直连。"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (adbCommand != null) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "电脑端先执行端口转发：",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = adbCommand,
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        IconButton(onClick = { onCopyAdbCommand(adbCommand) }, modifier = Modifier.size(32.dp)) {
+                            Icon(
+                                Icons.Default.ContentCopy,
+                                contentDescription = "复制 adb forward 命令",
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -465,12 +541,20 @@ private fun PhoneMcpServerControlCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("mDNS / NSD 局域网自动发现", style = MaterialTheme.typography.bodyMedium)
                     Text(
-                        text = "可选注册 _mcp._tcp. 服务供同局域网客户端发现",
+                        text = if (config.bindMode == PhoneMcpBindMode.USB_LOOPBACK) {
+                            "USB 回环模式下自动停用局域网广播"
+                        } else {
+                            "可选注册 _mcp._tcp. 服务供同局域网客户端发现"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Switch(checked = config.mdnsEnabled, onCheckedChange = onToggleMdns)
+                Switch(
+                    checked = config.mdnsEnabled && config.bindMode == PhoneMcpBindMode.LAN_IPV4,
+                    enabled = config.bindMode == PhoneMcpBindMode.LAN_IPV4,
+                    onCheckedChange = onToggleMdns,
+                )
             }
 
             Row(
@@ -510,7 +594,12 @@ private fun PhoneMcpAuthAndClientConfigCard(
             else -> "${token.take(4)}••••••••••••${token.takeLast(4)}"
         }
     }
-    val displayIp = status.lanIp ?: "192.168.1.100"
+    val activeBindMode = if (status.isRunning) status.bindMode else config.bindMode
+    val displayIp = if (activeBindMode == PhoneMcpBindMode.USB_LOOPBACK) {
+        PhoneMcpServerConfig.LOOPBACK_HOST
+    } else {
+        status.lanIp ?: "192.168.1.100"
+    }
     val displayPort = if (status.isRunning) status.port else config.port
 
     Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {

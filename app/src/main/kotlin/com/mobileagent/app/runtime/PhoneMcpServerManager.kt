@@ -19,6 +19,7 @@ import com.mobileagent.core.mcp.server.PhoneMcpToolCallResult
 import com.mobileagent.core.mcp.server.PhoneMcpToolHandler
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ExecutionDisplayMode
+import com.mobileagent.core.model.PhoneMcpBindMode
 import com.mobileagent.core.model.PhoneMcpServerConfig
 import com.mobileagent.core.model.PhoneMcpServerStatus
 import com.mobileagent.core.model.SafetyDecision
@@ -95,7 +96,17 @@ class PhoneMcpServerManager(
 
     val config: StateFlow<PhoneMcpServerConfig> = repository.config
 
-    private val _status = MutableStateFlow(PhoneMcpServerStatus(port = repository.config.value.port))
+    private val _status = MutableStateFlow(
+        PhoneMcpServerStatus(
+            bindMode = repository.config.value.bindMode,
+            port = repository.config.value.port,
+            adbForwardCommand = if (repository.config.value.bindMode == PhoneMcpBindMode.USB_LOOPBACK) {
+                McpClientConfigGenerator.adbForwardCommand(repository.config.value.port)
+            } else {
+                null
+            },
+        ),
+    )
     val status: StateFlow<PhoneMcpServerStatus> = _status.asStateFlow()
 
     private val _bearerToken = MutableStateFlow("")
@@ -129,10 +140,16 @@ class PhoneMcpServerManager(
     suspend fun buildClientConfigJson(): String {
         val token = ensureTokenLoaded()
         val current = _status.value
-        val ip = current.lanIp ?: resolveLanIpv4Address() ?: "192.168.1.100"
-        val port = if (current.isRunning) current.port else repository.config.value.port
+        val cfg = repository.config.value
+        val activeBindMode = if (current.isRunning) current.bindMode else cfg.bindMode
+        val host = if (activeBindMode == PhoneMcpBindMode.USB_LOOPBACK) {
+            PhoneMcpServerConfig.LOOPBACK_HOST
+        } else {
+            current.lanIp ?: resolveLanIpv4Address() ?: "192.168.1.100"
+        }
+        val port = if (current.isRunning) current.port else cfg.port
         return McpClientConfigGenerator.generateClientConfigJson(
-            lanIp = ip,
+            lanIp = host,
             port = port,
             bearerToken = token,
         )
@@ -175,6 +192,7 @@ class PhoneMcpServerManager(
         mdnsEnabled: Boolean? = null,
         useVirtualDisplay: Boolean? = null,
         serviceName: String? = null,
+        bindMode: PhoneMcpBindMode? = null,
     ): Result<Unit> = lifecycleMutex.withLock {
         withContext(Dispatchers.IO) {
             val updated = repository.updateConfig { old ->
@@ -183,10 +201,22 @@ class PhoneMcpServerManager(
                     mdnsEnabled = mdnsEnabled ?: old.mdnsEnabled,
                     useVirtualDisplay = useVirtualDisplay ?: old.useVirtualDisplay,
                     serviceName = serviceName ?: old.serviceName,
+                    bindMode = bindMode ?: old.bindMode,
                 )
             }
             if (!_status.value.isRunning) {
-                _status.update { it.copy(port = updated.port, lanIp = resolveLanIpv4Address()) }
+                _status.update {
+                    it.copy(
+                        bindMode = updated.bindMode,
+                        port = updated.port,
+                        lanIp = resolveLanIpv4Address(),
+                        adbForwardCommand = if (updated.bindMode == PhoneMcpBindMode.USB_LOOPBACK) {
+                            McpClientConfigGenerator.adbForwardCommand(updated.port)
+                        } else {
+                            null
+                        },
+                    )
+                }
                 return@withContext Result.success(Unit)
             }
             if (localRunActiveProvider()) {
@@ -281,7 +311,11 @@ class PhoneMcpServerManager(
         ensureTokenLoaded()
 
         val lanIp = resolveLanIpv4Address()
-            ?: error("未检测到局域网 Wi-Fi/以太网 IPv4 地址，请先连接局域网后再开启手机 MCP Server")
+        val bindHost = when (cfg.bindMode) {
+            PhoneMcpBindMode.USB_LOOPBACK -> PhoneMcpServerConfig.LOOPBACK_HOST
+            PhoneMcpBindMode.LAN_IPV4 -> lanIp
+                ?: error("未检测到局域网 Wi-Fi/以太网 IPv4 地址，请连接 Wi-Fi 或切换至「USB 调试 (adb)」模式")
+        }
 
         if (cfg.useVirtualDisplay && !localRunActiveProvider()) {
             val vdState = deviceRouter.prepareDisplayForRun(ExecutionDisplayMode.VIRTUAL_DISPLAY)
@@ -296,30 +330,41 @@ class PhoneMcpServerManager(
         val ktorServer = KtorPhoneMcpServer(
             rpcHandler = rpcHandler,
             tokenProvider = { cachedBearerToken },
-            host = lanIp,
+            host = bindHost,
             port = cfg.port,
         )
         val boundPort = ktorServer.start()
         server = ktorServer
 
         repository.updateConfig { it.copy(enabled = true, port = boundPort) }
-        val endpoint = "http://$lanIp:$boundPort${KtorPhoneMcpServer.MCP_PATH}"
+        val endpoint = "http://$bindHost:$boundPort${KtorPhoneMcpServer.MCP_PATH}"
+        val adbCmd = if (cfg.bindMode == PhoneMcpBindMode.USB_LOOPBACK) {
+            McpClientConfigGenerator.adbForwardCommand(boundPort)
+        } else {
+            null
+        }
         val runningStatus = PhoneMcpServerStatus(
             isRunning = true,
-            bindHost = lanIp,
+            bindMode = cfg.bindMode,
+            bindHost = bindHost,
             lanIp = lanIp,
             port = boundPort,
             endpointUrl = endpoint,
+            adbForwardCommand = adbCmd,
             mdnsRegistered = false,
             mdnsServiceName = null,
             activeToolCall = null,
-            lastCallSummary = "等待局域网 MCP 客户端连接...",
+            lastCallSummary = if (cfg.bindMode == PhoneMcpBindMode.USB_LOOPBACK) {
+                "USB 回环已就绪，请在电脑端执行 $adbCmd"
+            } else {
+                "等待局域网 MCP 客户端连接..."
+            },
             totalCalls = callCounter.get(),
             lastError = null,
         )
         _status.value = runningStatus
 
-        if (cfg.mdnsEnabled) {
+        if (cfg.mdnsEnabled && cfg.bindMode == PhoneMcpBindMode.LAN_IPV4) {
             registerMdnsService(cfg.serviceName, boundPort)
         }
         AgentForegroundService.onPhoneMcpServerStarted(appContext)

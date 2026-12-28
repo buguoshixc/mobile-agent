@@ -11,6 +11,7 @@ import com.mobileagent.core.model.McpConnectionTestResult
 import com.mobileagent.core.model.McpServerConfig
 import com.mobileagent.core.model.McpToolConfig
 import com.mobileagent.core.model.McpTransportType
+import com.mobileagent.core.model.PhoneMcpBindMode
 import com.mobileagent.core.model.PhoneMcpServerConfig
 import com.mobileagent.core.model.PhoneMcpServerStatus
 import com.mobileagent.core.model.ToolDefinition
@@ -88,6 +89,36 @@ class McpViewModel(
             } catch (e: Exception) {
                 val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
                 _uiState.update { it.copy(statusBanner = "操作手机 MCP Server 失败：$msg") }
+            } finally {
+                _uiState.update { it.copy(phoneServerBusy = false) }
+            }
+        }
+    }
+
+    fun updatePhoneServerBindMode(bindMode: PhoneMcpBindMode) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(phoneServerBusy = true) }
+            try {
+                val result = phoneMcpServerManager.updateConfig(bindMode = bindMode)
+                _uiState.update {
+                    it.copy(
+                        statusBanner = result.fold(
+                            onSuccess = {
+                                when (bindMode) {
+                                    PhoneMcpBindMode.LAN_IPV4 -> "已切换为 Wi-Fi 局域网监听模式"
+                                    PhoneMcpBindMode.USB_LOOPBACK ->
+                                        "已切换为 USB 回环模式（127.0.0.1），配合 adb forward 无需 Wi-Fi"
+                                }
+                            },
+                            onFailure = { err -> "切换监听模式并重启失败：${err.message ?: "未知错误"}" },
+                        ),
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val msg = TraceSanitizer.sanitizeText(e.message ?: e.javaClass.simpleName)
+                _uiState.update { it.copy(statusBanner = "切换监听模式失败：$msg") }
             } finally {
                 _uiState.update { it.copy(phoneServerBusy = false) }
             }

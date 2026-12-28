@@ -12,6 +12,8 @@ import kotlinx.serialization.json.put
 object McpClientConfigGenerator {
     private val prettyJson = Json { prettyPrint = true }
 
+    fun adbForwardCommand(port: Int): String = "adb forward tcp:$port tcp:$port"
+
     fun generateClientConfigJson(
         lanIp: String,
         port: Int,

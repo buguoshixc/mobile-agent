@@ -308,4 +308,61 @@ class PhoneMcpServerTest {
         assertEquals(0, handler.activeSessionCount())
         assertEquals(404, handler.handlePost("""{"jsonrpc":"2.0","id":7,"method":"tools/list"}""", s3).statusCode)
     }
+
+    @Test
+    fun originGuardBlocksUntrustedOriginsAndRebindingHosts() {
+        // Native non-browser clients (no Origin) are allowed
+        assertTrue(PhoneMcpOriginGuard.isOriginAllowed(null, "192.168.1.42"))
+        assertTrue(PhoneMcpOriginGuard.isOriginAllowed("", "127.0.0.1"))
+        // Loopback & exact bound LAN host origins are allowed
+        assertTrue(PhoneMcpOriginGuard.isOriginAllowed("http://127.0.0.1:8765", "127.0.0.1"))
+        assertTrue(PhoneMcpOriginGuard.isOriginAllowed("http://localhost:3000", "127.0.0.1"))
+        assertTrue(PhoneMcpOriginGuard.isOriginAllowed("http://192.168.1.42:8765", "192.168.1.42"))
+        // Cross-origin & null origins are blocked
+        assertFalse(PhoneMcpOriginGuard.isOriginAllowed("https://evil.example.com", "127.0.0.1"))
+        assertFalse(PhoneMcpOriginGuard.isOriginAllowed("http://192.168.1.99:8765", "192.168.1.42"))
+        assertFalse(PhoneMcpOriginGuard.isOriginAllowed("null", "127.0.0.1"))
+        // Host header DNS rebinding defense
+        assertTrue(PhoneMcpOriginGuard.isHostHeaderAllowed("127.0.0.1:8765", "127.0.0.1"))
+        assertTrue(PhoneMcpOriginGuard.isHostHeaderAllowed("localhost:8765", "127.0.0.1"))
+        assertTrue(PhoneMcpOriginGuard.isHostHeaderAllowed("192.168.1.42:8765", "192.168.1.42"))
+        assertFalse(PhoneMcpOriginGuard.isHostHeaderAllowed("evil.rebind.attacker:8765", "127.0.0.1"))
+    }
+
+    @Test
+    fun embeddedKtorServerRejectsUntrustedOriginWith403AndSupportsAdbForwardConfig() = runTest {
+        val secretToken = PhoneMcpBearerAuth.generateSecureToken()
+        val server = KtorPhoneMcpServer(
+            rpcHandler = PhoneMcpJsonRpcHandler(fakeToolHandler()),
+            tokenProvider = { secretToken },
+            host = "127.0.0.1",
+            port = 0,
+        )
+        val client = HttpClient(OkHttp)
+        try {
+            val port = server.start()
+            val endpoint = "http://127.0.0.1:$port/mcp"
+
+            val crossOriginResp = client.post(endpoint) {
+                header(HttpHeaders.Origin, "https://attacker.example.com")
+                header(HttpHeaders.Authorization, "Bearer $secretToken")
+                contentType(ContentType.Application.Json)
+                setBody("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""")
+            }
+            assertEquals(HttpStatusCode.Forbidden, crossOriginResp.status)
+
+            val localOriginResp = client.post(endpoint) {
+                header(HttpHeaders.Origin, "http://127.0.0.1:$port")
+                header(HttpHeaders.Authorization, "Bearer $secretToken")
+                contentType(ContentType.Application.Json)
+                setBody("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""")
+            }
+            assertEquals(HttpStatusCode.OK, localOriginResp.status)
+
+            assertEquals("adb forward tcp:$port tcp:$port", McpClientConfigGenerator.adbForwardCommand(port))
+        } finally {
+            client.close()
+            server.stop()
+        }
+    }
 }

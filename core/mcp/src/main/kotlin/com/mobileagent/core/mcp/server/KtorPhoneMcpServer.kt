@@ -3,6 +3,7 @@ package com.mobileagent.core.mcp.server
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.cio.CIO
 import io.ktor.server.cio.CIOApplicationEngine
 import io.ktor.server.engine.EmbeddedServer
@@ -43,6 +44,7 @@ class KtorPhoneMcpServer(
         val server = embeddedServer(CIO, host = host, port = port) {
             routing {
                 post(MCP_PATH) {
+                    if (!verifyRequestOriginAndHost(call)) return@post
                     val authHeader = call.request.header(HttpHeaders.Authorization)
                     if (!PhoneMcpBearerAuth.verifyAuthorizationHeader(authHeader, tokenProvider())) {
                         call.response.header(HttpHeaders.WWWAuthenticate, WWW_AUTH_CHALLENGE)
@@ -78,6 +80,7 @@ class KtorPhoneMcpServer(
                 }
 
                 get(MCP_PATH) {
+                    if (!verifyRequestOriginAndHost(call)) return@get
                     val authHeader = call.request.header(HttpHeaders.Authorization)
                     if (!PhoneMcpBearerAuth.verifyAuthorizationHeader(authHeader, tokenProvider())) {
                         call.response.header(HttpHeaders.WWWAuthenticate, WWW_AUTH_CHALLENGE)
@@ -93,6 +96,7 @@ class KtorPhoneMcpServer(
                 }
 
                 delete(MCP_PATH) {
+                    if (!verifyRequestOriginAndHost(call)) return@delete
                     val authHeader = call.request.header(HttpHeaders.Authorization)
                     if (!PhoneMcpBearerAuth.verifyAuthorizationHeader(authHeader, tokenProvider())) {
                         call.response.header(HttpHeaders.WWWAuthenticate, WWW_AUTH_CHALLENGE)
@@ -131,11 +135,29 @@ class KtorPhoneMcpServer(
         }
     }
 
+    private suspend fun verifyRequestOriginAndHost(call: ApplicationCall): Boolean {
+        val origin = call.request.header(HttpHeaders.Origin)
+        val requestHost = call.request.header(HttpHeaders.Host)
+        if (!PhoneMcpOriginGuard.isOriginAllowed(origin, host) ||
+            !PhoneMcpOriginGuard.isHostHeaderAllowed(requestHost, host)
+        ) {
+            call.respondText(
+                text = FORBIDDEN_ORIGIN_JSON,
+                contentType = ContentType.Application.Json,
+                status = HttpStatusCode.Forbidden,
+            )
+            return false
+        }
+        return true
+    }
+
     companion object {
         const val MCP_PATH = "/mcp"
         const val HEADER_MCP_SESSION_ID = "Mcp-Session-Id"
         private const val WWW_AUTH_CHALLENGE = """Bearer realm="mobile-agent-mcp""""
         private const val UNAUTHORIZED_JSON =
             """{"jsonrpc":"2.0","error":{"code":-32000,"message":"Unauthorized: missing or invalid Bearer token"}}"""
+        private const val FORBIDDEN_ORIGIN_JSON =
+            """{"jsonrpc":"2.0","error":{"code":-32003,"message":"Forbidden: untrusted Origin or Host header"}}"""
     }
 }

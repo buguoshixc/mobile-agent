@@ -1,6 +1,7 @@
 package com.mobileagent.core.data.repository
 
 import android.content.Context
+import com.mobileagent.core.model.PhoneMcpBindMode
 import com.mobileagent.core.model.PhoneMcpServerConfig
 import com.mobileagent.core.model.SecretStore
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,6 +39,7 @@ class PhoneMcpServerRepository(
             .putBoolean(KEY_MDNS_ENABLED, next.mdnsEnabled)
             .putBoolean(KEY_USE_VIRTUAL_DISPLAY, next.useVirtualDisplay)
             .putString(KEY_SERVICE_NAME, next.serviceName)
+            .putString(KEY_BIND_MODE, next.bindMode.name)
             .apply()
         _config.value = next
         return next
@@ -57,16 +59,22 @@ class PhoneMcpServerRepository(
         fresh
     }
 
-    private fun loadConfig(): PhoneMcpServerConfig = normalizeConfig(
-        PhoneMcpServerConfig(
-            enabled = prefs.getBoolean(KEY_ENABLED, false),
-            port = prefs.getInt(KEY_PORT, PhoneMcpServerConfig.DEFAULT_PORT),
-            mdnsEnabled = prefs.getBoolean(KEY_MDNS_ENABLED, false),
-            useVirtualDisplay = prefs.getBoolean(KEY_USE_VIRTUAL_DISPLAY, false),
-            serviceName = prefs.getString(KEY_SERVICE_NAME, PhoneMcpServerConfig.DEFAULT_SERVICE_NAME)
-                ?: PhoneMcpServerConfig.DEFAULT_SERVICE_NAME,
-        ),
-    )
+    private fun loadConfig(): PhoneMcpServerConfig {
+        val rawBindMode = prefs.getString(KEY_BIND_MODE, PhoneMcpBindMode.LAN_IPV4.name)
+        val bindMode = runCatching { PhoneMcpBindMode.valueOf(rawBindMode.orEmpty()) }
+            .getOrDefault(PhoneMcpBindMode.LAN_IPV4)
+        return normalizeConfig(
+            PhoneMcpServerConfig(
+                enabled = prefs.getBoolean(KEY_ENABLED, false),
+                port = prefs.getInt(KEY_PORT, PhoneMcpServerConfig.DEFAULT_PORT),
+                mdnsEnabled = prefs.getBoolean(KEY_MDNS_ENABLED, false),
+                useVirtualDisplay = prefs.getBoolean(KEY_USE_VIRTUAL_DISPLAY, false),
+                serviceName = prefs.getString(KEY_SERVICE_NAME, PhoneMcpServerConfig.DEFAULT_SERVICE_NAME)
+                    ?: PhoneMcpServerConfig.DEFAULT_SERVICE_NAME,
+                bindMode = bindMode,
+            ),
+        )
+    }
 
     private fun normalizeConfig(config: PhoneMcpServerConfig): PhoneMcpServerConfig = config.copy(
         port = config.port.coerceIn(PhoneMcpServerConfig.MIN_PORT, PhoneMcpServerConfig.MAX_PORT),
@@ -80,6 +88,7 @@ class PhoneMcpServerRepository(
         private const val KEY_MDNS_ENABLED = "mdnsEnabled"
         private const val KEY_USE_VIRTUAL_DISPLAY = "useVirtualDisplay"
         private const val KEY_SERVICE_NAME = "serviceName"
+        private const val KEY_BIND_MODE = "bindMode"
         const val SECRET_KEY_BEARER_TOKEN = "phone_mcp_server_bearer_token"
     }
 }
