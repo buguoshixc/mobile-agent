@@ -74,6 +74,7 @@ data class ToolCall(
     val id: String,
     val name: String,
     val arguments: JsonObject,
+    val thoughtSignature: String? = null,
 )
 
 @Serializable
@@ -133,12 +134,14 @@ data class LlmMessage(
 data class TokenUsage(
     val inputTokens: Int = 0,
     val outputTokens: Int = 0,
+    val cachedInputTokens: Int = 0,
 ) {
     val totalTokens: Int get() = inputTokens + outputTokens
 
     operator fun plus(other: TokenUsage): TokenUsage = TokenUsage(
         inputTokens = inputTokens + other.inputTokens,
         outputTokens = outputTokens + other.outputTokens,
+        cachedInputTokens = cachedInputTokens + other.cachedInputTokens,
     )
 }
 

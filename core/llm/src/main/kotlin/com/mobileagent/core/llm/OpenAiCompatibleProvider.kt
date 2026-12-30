@@ -184,9 +184,11 @@ class OpenAiCompatibleProvider(
                 chunk["model"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.contentOrNull?.let { responseModel = it }
 
                 chunk["usage"]?.takeIf { it is JsonObject }?.jsonObject?.let { usageObj ->
+                    val cached = extractCachedPromptTokens(usageObj)
                     usage = TokenUsage(
                         inputTokens = usageObj["prompt_tokens"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.intOrNull ?: usage.inputTokens,
                         outputTokens = usageObj["completion_tokens"]?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.intOrNull ?: usage.outputTokens,
+                        cachedInputTokens = cached ?: usage.cachedInputTokens,
                     )
                 }
 
@@ -429,6 +431,7 @@ class OpenAiCompatibleProvider(
         val usage = TokenUsage(
             inputTokens = (usageObj?.get("prompt_tokens") as? JsonPrimitive)?.intOrNull ?: 0,
             outputTokens = (usageObj?.get("completion_tokens") as? JsonPrimitive)?.intOrNull ?: 0,
+            cachedInputTokens = usageObj?.let(::extractCachedPromptTokens) ?: 0,
         )
         val choice = (root["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
             ?: throw LlmException("OpenAI-Compatible 响应缺少 choices 字段", providerType = providerType)
@@ -477,6 +480,14 @@ class OpenAiCompatibleProvider(
     private fun parseArgumentsObject(raw: String): JsonObject =
         runCatching { json.parseToJsonElement(raw).jsonObject }
             .getOrElse { buildJsonObject { put("_raw", raw) } }
+
+    private fun extractCachedPromptTokens(usageObj: JsonObject): Int? {
+        val details = usageObj["prompt_tokens_details"] as? JsonObject
+        val fromDetails = (details?.get("cached_tokens") as? JsonPrimitive)?.intOrNull
+        if (fromDetails != null) return fromDetails.coerceAtLeast(0)
+        // DeepSeek / compatible gateways expose top-level prompt_cache_hit_tokens
+        return (usageObj["prompt_cache_hit_tokens"] as? JsonPrimitive)?.intOrNull?.coerceAtLeast(0)
+    }
 
     private fun validateEndpoint(endpoint: String): String =
         EndpointSecurityPolicy.validateEndpointUrl(endpoint).getOrElse { err ->

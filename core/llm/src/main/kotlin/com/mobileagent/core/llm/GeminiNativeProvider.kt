@@ -363,6 +363,9 @@ class GeminiNativeProvider(
                             put("name", codec.toWire(call.name))
                             put("args", call.arguments)
                         })
+                        call.thoughtSignature?.takeIf { it.isNotBlank() }?.let { sig ->
+                            put("thoughtSignature", sig)
+                        }
                     },
                 )
             }
@@ -380,6 +383,7 @@ class GeminiNativeProvider(
         val usage = TokenUsage(
             inputTokens = (usageMeta?.get("promptTokenCount") as? JsonPrimitive)?.intOrNull ?: 0,
             outputTokens = (usageMeta?.get("candidatesTokenCount") as? JsonPrimitive)?.intOrNull ?: 0,
+            cachedInputTokens = (usageMeta?.get("cachedContentTokenCount") as? JsonPrimitive)?.intOrNull ?: 0,
         )
 
         val candidate = (root["candidates"] as? JsonArray)?.firstOrNull() as? JsonObject
@@ -403,11 +407,16 @@ class GeminiNativeProvider(
                 val args = fc["args"] as? JsonObject ?: buildJsonObject {}
                 val id = (fc["id"] as? JsonPrimitive)?.contentOrNull
                     ?: "gemini_call_${UUID.randomUUID().toString().take(8)}"
+                val thoughtSig = (partObj["thoughtSignature"] as? JsonPrimitive)?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }
+                    ?: (fc["thoughtSignature"] as? JsonPrimitive)?.contentOrNull
+                        ?.takeIf { it.isNotBlank() }
                 toolCalls.add(
                     ToolCall(
                         id = id,
                         name = codec.toCanonical(wireName),
                         arguments = args,
+                        thoughtSignature = thoughtSig,
                     ),
                 )
             }

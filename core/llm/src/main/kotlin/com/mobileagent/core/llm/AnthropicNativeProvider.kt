@@ -91,6 +91,7 @@ class AnthropicNativeProvider(
         val toolAccumulators = sortedMapOf<Int, MutableToolUseBlock>()
         var inputTokens = 0
         var outputTokens = 0
+        var cachedInputTokens = 0
         var finishReason: String? = null
         var responseModel = config.profile.modelId
 
@@ -136,8 +137,14 @@ class AnthropicNativeProvider(
                         val msg = eventObj["message"]?.takeIf { it is JsonObject }?.jsonObject
                         msg?.get("model")?.jsonPrimitive?.contentOrNull?.let { responseModel = it }
                         val usage = msg?.get("usage")?.takeIf { it is JsonObject }?.jsonObject
-                        usage?.get("input_tokens")?.jsonPrimitive?.intOrNull?.let { inputTokens = it }
-                        usage?.get("output_tokens")?.jsonPrimitive?.intOrNull?.let { outputTokens = it }
+                        val uncachedIn = usage?.get("input_tokens")?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.intOrNull
+                        val cacheRead = usage?.get("cache_read_input_tokens")?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.intOrNull ?: 0
+                        val cacheCreate = usage?.get("cache_creation_input_tokens")?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.intOrNull ?: 0
+                        if (uncachedIn != null || cacheRead > 0 || cacheCreate > 0) {
+                            inputTokens = (uncachedIn ?: 0) + cacheRead + cacheCreate
+                            cachedInputTokens = cacheRead.coerceAtLeast(0)
+                        }
+                        usage?.get("output_tokens")?.takeIf { it is JsonPrimitive }?.jsonPrimitive?.intOrNull?.let { outputTokens = it }
                     }
 
                     "content_block_start" -> {
@@ -222,7 +229,11 @@ class AnthropicNativeProvider(
                     LlmResponse(
                         text = textBuilder.toString(),
                         toolCalls = toolCalls,
-                        usage = TokenUsage(inputTokens = inputTokens, outputTokens = outputTokens),
+                        usage = TokenUsage(
+                            inputTokens = inputTokens,
+                            outputTokens = outputTokens,
+                            cachedInputTokens = cachedInputTokens,
+                        ),
                         finishReason = finishReason,
                         modelId = responseModel,
                         reasoningText = reasoningBuilder.toString(),
@@ -454,9 +465,13 @@ class AnthropicNativeProvider(
         val modelId = (root["model"] as? JsonPrimitive)?.contentOrNull ?: fallbackModelId
         val stopReason = (root["stop_reason"] as? JsonPrimitive)?.contentOrNull
         val usageObj = root["usage"] as? JsonObject
+        val uncachedIn = (usageObj?.get("input_tokens") as? JsonPrimitive)?.intOrNull ?: 0
+        val cacheRead = (usageObj?.get("cache_read_input_tokens") as? JsonPrimitive)?.intOrNull ?: 0
+        val cacheCreate = (usageObj?.get("cache_creation_input_tokens") as? JsonPrimitive)?.intOrNull ?: 0
         val usage = TokenUsage(
-            inputTokens = (usageObj?.get("input_tokens") as? JsonPrimitive)?.intOrNull ?: 0,
+            inputTokens = uncachedIn + cacheRead + cacheCreate,
             outputTokens = (usageObj?.get("output_tokens") as? JsonPrimitive)?.intOrNull ?: 0,
+            cachedInputTokens = cacheRead.coerceAtLeast(0),
         )
 
         val contentBlocks = (root["content"] as? JsonArray).orEmpty()
