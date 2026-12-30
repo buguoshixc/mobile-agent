@@ -1,6 +1,6 @@
 # Mobile Agent 架构设计文档
 
-> **文档状态**：v0.3.0（含后台虚拟屏、参数化快捷宏、智能上下文压缩、三协议推理流、安全深链与双向 MCP USB/LAN 加固架构）  
+> **文档状态**：v0.4.0（含硬拦截安全引擎、多信号防震荡检测、`device.scroll_to_text`、Gemini `thoughtSignature`、手机 MCP Resources 与 Android 系统深度融合架构）  
 > **目标平台**：Android 11+（`minSdk = 30`）  
 > **技术栈**：Kotlin + Jetpack Compose + Coroutines/Flow + Room + Ktor Client & Server (CIO)/OkHttp + Shizuku
 
@@ -199,6 +199,7 @@ data class ToolDefinition(
 | `device.long_press` | 长按指定节点或坐标 | 经 SafetyGuard 动态判定 |
 | `device.input_text` | 向指定节点或当前焦点输入文本（可选 `submit: Boolean`） | 经 SafetyGuard 动态判定 |
 | `device.swipe` | 滑动屏幕（支持语义方向 `up/down/left/right` 或精确起止坐标） | `MUTATING` |
+| `device.scroll_to_text` | 端侧零 Token 自动循环滚动查找目标文本（到达边界或遇 `FLAG_SECURE` 自动早停），支持宏固化与参数化重放 | `MUTATING` |
 | `device.navigate` | 系统导航键：`back` / `home` / `recents` | `MUTATING` |
 | `device.wait` | 显式等待 `seconds`（1~10s）等待页面加载 | `READ_ONLY` |
 | `device.request_human_takeover` | 主动暂停并请求用户人工接管（需提供给用户的清晰原因说明） | `HUMAN_TAKEOVER` |
@@ -588,3 +589,29 @@ flowchart LR
 ### 9.4 本地执行与 Token 统计看板（`RunUsageOverview`）
 
 - 完全基于本机 Room `execution_runs` 表聚合最近 500 次运行的总任务数、成功率、零 Token 快捷宏次数、总输入/输出 Token 以及按模型分布的消耗排行，全程离线统计无云端上报。
+
+---
+
+## 10. v0.4.0 硬拦截自治、MCP Resources 与系统融合架构
+
+### 10.1 不可绕过的硬拦截策略（`SafetyDecision.BLOCKED`）与多信号循环防护
+
+- **硬拦截决策**：在 `SafetyGuard` 中对 `UrlSafetyPolicy` 判定的危险协议（`javascript:`、`file:`、`content:`、`intent:`、`data:` 等）先于 `ToolRiskOverride.ALWAYS_ALLOW` 执行不可绕过的 `SafetyDecision.BLOCKED` 硬拒绝；`AgentOrchestrator`、`MacroReplayEngine` 与 `PhoneMcpServerManager` 均直接阻断且绝不弹出用户确认框，同时写入 `SAFETY_CHECK / BLOCKED` 审计记录。
+- **多信号防循环（`StuckDetector`）**：在原有连续静态屏幕签名检测基础上，新增 `A -> B -> A -> B` 双状态震荡检测（首次升级 SoM、再次注入定向跳出提示）以及连续相同工具+参数重复调用检测。
+- **端侧零 Token `device.scroll_to_text`**：在设备端按 `max_swipes`（1..8）本地循环滚动并比对精简 UI 树，命中即返回 `matchedNodeId`，遇列表边界（连续签名不变）或 `FLAG_SECURE` 立即早停，避免多轮 LLM 盲滑浪费 Token，并完整支持 `MacroPlanExtractor` / `MacroReplayEngine` 固化重放。
+
+### 10.2 Gemini 2.5/3 `thoughtSignature` 透传与三协议 Cache Token 统计
+
+- `ToolCall` 新增向后兼容字段 `thoughtSignature`，`GeminiNativeProvider` 在流式与非流式响应中解析 `thoughtSignature` 并在后续多轮工具调用中完整回传，全面兼容 Gemini 2.5/3 思考模型多轮工具链。
+- `TokenUsage` 新增 `cachedInputTokens`，统一解析 OpenAI（`prompt_tokens_details.cached_tokens`）、DeepSeek（`prompt_cache_hit_tokens`）、Gemini（`cachedContentTokenCount`）与 Anthropic（`cache_read_input_tokens` / `cache_creation_input_tokens`）。
+
+### 10.3 手机 MCP Server v2（MCP Resources + 实时审计日志）
+
+- `PhoneMcpJsonRpcHandler` 扩展 `PhoneMcpResourceHandler`，在 `initialize` 中宣告 `capabilities.resources` 并支持受 `Mcp-Session-Id` 保护的 `resources/list` 与 `resources/read`，暴露 `mobile://screen/current`（遇 `FLAG_SECURE` 自动脱敏阻断）、`mobile://apps/installed` 与 `mobile://skills/catalog`。
+- `PhoneMcpServerManager` 实时记录最近 30 条远程工具与资源调用的 `PhoneMcpCallRecord`（含脱敏摘要、安全判定与耗时），在「MCP -> 手机 MCP Server」页以可折叠审计日志卡片直观展示。
+
+### 10.4 Android 系统级入口与脱敏对话 Markdown 导出
+
+- **系统快捷开关（`MobileAgentTileService`）**：下拉通知栏快捷设置一键切换贴边悬浮球，状态与前台运行态实时同步。
+- **系统分享面板接收（`ACTION_SEND` `text/plain`）与桌面快捷方式（`shortcuts.xml`）**：`MainActivity`（`singleTop`）经 `ShareIntentParser` 与 `AppLaunchCommandBus` 将任意 App 分享的链接/正文直接预填至对话输入框，桌面长按图标支持「新建对话」与「切换悬浮球」。
+- **脱敏对话导出（`ChatSessionExporter`）**：基于 `TraceSanitizer` 将任意对话会话导出为脱敏 GitHub-Flavored Markdown，并复用 `FileProvider` 与 `TraceExportCacheCleaner` 安全分享与定时清理。

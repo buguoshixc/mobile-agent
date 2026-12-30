@@ -37,8 +37,9 @@
 | **工具优先 + 操屏兜底** | 原生集成远程 **MCP 客户端**（首选 **Streamable HTTP + `Mcp-Session-Id`**，自动兼容回退 **Legacy HTTP + SSE**）；仅在无对应 API 时回退至 `device.*` 跨 App 操屏。 |
 | **Accessibility + Shizuku 双后端 & 后台虚拟屏** | 默认开箱使用 Android **无障碍服务**，可选 **Shizuku UserService** 增强后端，并支持 **Headless Virtual Display 后台虚拟屏操屏**（主屏正常使用手机、悬浮条实时小预览、遇安全页一键切回主屏接管，ROM 受限或掉线自动平滑降级）。 |
 | **Skills 技能包 + 参数化零 Token 快捷宏** | 支持结构化 **Skills**（触发词/包名按需注入、JSON & Markdown 一键导入导出），并可在 Trace 回放页将成功任务固化为支持 `{{query}}` 动态变量的确定性 **MacroPlan**——支持弹窗填参或对话传参（如 `美团搜索 霸王茶姬`）走零 Token 快路径重放（全程受安全审批/急停约束），遇广告弹窗或界面变化自动无缝交回 LLM 纠偏。 |
-| **双向 MCP（局域网 + USB 回环）** | 除作为远程 MCP 客户端调用外部服务外，还支持按需开启轻量嵌入式 Ktor **手机 MCP Server（`/mcp`）**，提供 **Wi-Fi 局域网** 与 **USB `adb forward`（`127.0.0.1` 零局域网暴露）** 双绑定模式，强制 Keystore 随机 Bearer Token、Origin/Host 防 DNS 重绑定校验与本机安全审批，让桌面端 Claude Code / Cursor / Antigravity 安全操控真机。 |
-| **智能上下文压缩与三协议深度思考流** | 内置四阶段 `ContextWindowCompactor`（自动折叠历史 UI 树、裁剪旧截图、头尾截断超大工具输出、按模型上下文预算原子滑窗），大幅降低长链路操屏 Token 成本；原生支持 DeepSeek-R1 / Gemini / Claude 实时可折叠深度思考流与 `Retry-After` 限流退避。 |
+| **双向 MCP（局域网 + USB 回环 + Resources）** | 除作为远程 MCP 客户端调用外部服务外，还支持按需开启轻量嵌入式 Ktor **手机 MCP Server（`/mcp`）**，提供 **Wi-Fi 局域网** 与 **USB `adb forward`（`127.0.0.1` 零局域网暴露）** 双绑定模式，强制 Keystore 随机 Bearer Token、Origin/Host 防 DNS 重绑定校验、标准只读 **MCP Resources**（当前屏幕 / 已装应用 / 技能目录）、实时远程调用审计日志与本机安全审批，让桌面端 Claude Code / Cursor / Antigravity 安全操控真机。 |
+| **智能上下文压缩、思考流与防震荡循环检测** | 内置四阶段 `ContextWindowCompactor` 与端侧零 Token `device.scroll_to_text` 查找原语，大幅降低长链路操屏 Token 成本；原生支持 DeepSeek-R1 / Gemini（含 Gemini 2.5/3 `thoughtSignature` 透传回环）/ Claude 实时深度思考流、三协议 Prompt Cache Token 统计、`Retry-After` 限流退避以及静态卡死 + A-B-A-B 震荡 + 重复工具调用多信号防循环检测。 |
+| **Android 系统级深度融合** | 内置系统下拉 **快捷开关磁贴（Quick Settings Tile）** 一键切换悬浮球、支持从任意 App 通过 **系统分享面板（`ACTION_SEND`）** 直传链接/文本至对话输入框、桌面图标长按 **快捷方式（App Shortcuts）** 及一键导出经 `TraceSanitizer` 脱敏的 **对话 Markdown**。 |
 | **混合屏幕感知与 SoM 标注** | 默认使用裁剪扁平化的精简 UI 树（低延迟、省 Token）；遇到 WebView / Flutter / 节点缺失或连续卡死时按需升级为编号 **Set-of-Mark（SoM）标注截图**，并自动裁剪历史图片防 Token 爆炸。 |
 | **分级安全护栏与人工接管（HITL）** | 对支付、下单、发送、删除及高危 MCP 工具弹出审批确认卡；遇到 `FLAG_SECURE` 隐私页、密码框、验证码/OTP 或模型主动求助时自动暂停等待人工接管，完成后一键重采屏幕继续。 |
 | **可视化 Trace 与脱敏排错导出** | 按步骤类型筛选查看思考过程、格式化 MCP 报文、可过滤 UI 树、双指缩放 SoM 截图与耗时/Token 统计，支持一键复制/保存/分享经 `TraceSanitizer` 自动脱敏的 JSON 日志。 |
@@ -100,6 +101,7 @@
 - [x] **v0.1.1 开源体验打磨**：打通 GitHub Release 正式签名 APK 发布链路、内置 10 组主流供应商与 GUI 专精模型一键预设与弹窗测连、中英文双语门面与矢量视觉资产
 - [x] **v0.2.0 核心差异化升级**：Shizuku 后台虚拟屏操屏模式（实时预览窗 / 切回主屏接管 / 平滑降级）、结构化 Skills 技能包与轨迹固化宏重放（零 Token 快路径 + 失败无缝交回 LLM）、可选局域网「手机 MCP Server 模式」（Ktor Streamable HTTP + Keystore Bearer Token + NSD + 本机安全审批）
 - [x] **v0.3.0 生产级效能、安全与交互升级**：四阶段上下文智能压缩（历史 UI 树折叠 + 原子滑窗）与三协议实时深度思考流（DeepSeek-R1 / Gemini / Claude）、参数化零 Token 快捷宏（模板变量 + 内联传参 + 填参弹窗）、受 `UrlSafetyPolicy` 保护的 `device.open_url` 深链直达（含虚拟屏支持）、手机 MCP Server Origin/Host 防 DNS 重绑定与 USB `adb forward` 回环模式、对话消息快捷操作/会话搜索与本地运行/Token 统计看板
+- [x] **v0.4.0 硬拦截自治引擎、MCP Resources 与系统深度融合**：新增不可绕过的 `SafetyDecision.BLOCKED` 危险协议硬拦截、升级 `StuckDetector`（A-B-A-B 震荡与重复工具调用检测）、新增端侧零 Token `device.scroll_to_text` 滚动查找原语并打通宏固化重放、支持 Gemini 2.5/3 `thoughtSignature` 多轮透传与三协议 Cache Token 统计、手机 MCP Server v2（`resources/list`、`resources/read` 与实时审计日志卡片）、系统快捷开关磁贴（`TileService`）、系统分享接收（`ACTION_SEND`）、桌面快捷方式与脱敏对话 Markdown 一键导出
 
 完整架构设计文档请参阅：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 
