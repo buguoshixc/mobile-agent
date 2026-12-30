@@ -2,4 +2,9 @@
     <string name="app_name">Mobile Agent</string>
     <string name="accessibility_service_label">Mobile Agent 操屏助手</string>
     <string name="accessibility_service_description">用于读取屏幕界面结构、执行模拟点击/滑动/输入操作及按需截图。仅在主动运行任务时生效，遇到安全页面、密码框或验证码时自动暂停并交由人工接管。</string>
+    <string name="qs_tile_label">Mobile Agent</string>
+    <string name="shortcut_new_chat_short">新建对话</string>
+    <string name="shortcut_new_chat_long">在 Mobile Agent 中新建对话</string>
+    <string name="shortcut_toggle_ball_short">切换悬浮球</string>
+    <string name="shortcut_toggle_ball_long">开启或关闭 Mobile Agent 贴边悬浮球</string>
 </resources>

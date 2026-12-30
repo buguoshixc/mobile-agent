@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="shortcut_new_chat"
+        android:enabled="true"
+        android:icon="@drawable/ic_notification_agent"
+        android:shortcutShortLabel="@string/shortcut_new_chat_short"
+        android:shortcutLongLabel="@string/shortcut_new_chat_long">
+        <intent
+            android:action="com.mobileagent.app.action.NEW_CHAT"
+            android:targetPackage="com.mobileagent.app"
+            android:targetClass="com.mobileagent.app.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="shortcut_toggle_ball"
+        android:enabled="true"
+        android:icon="@drawable/ic_notification_agent"
+        android:shortcutShortLabel="@string/shortcut_toggle_ball_short"
+        android:shortcutLongLabel="@string/shortcut_toggle_ball_long">
+        <intent
+            android:action="com.mobileagent.app.action.TOGGLE_FLOATING_BALL"
+            android:targetPackage="com.mobileagent.app"
+            android:targetClass="com.mobileagent.app.MainActivity" />
+    </shortcut>
+</shortcuts>

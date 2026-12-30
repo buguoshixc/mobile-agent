@@ -686,6 +686,7 @@ class AgentForegroundService : LifecycleService() {
                     .get<OverlayPreferencesRepository>()
                     .setFloatingBallEnabled(enabled)
             }
+            MobileAgentTileService.requestTileRefresh(context)
         }
     }
 }

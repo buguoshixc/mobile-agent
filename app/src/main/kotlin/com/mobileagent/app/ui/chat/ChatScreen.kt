@@ -1,9 +1,11 @@
 package com.mobileagent.app.ui.chat
 
 import android.Manifest
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import androidx.core.content.FileProvider
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -62,6 +64,7 @@ import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Timeline
@@ -98,6 +101,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -118,19 +122,27 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.mobileagent.app.runtime.AppLaunchCommand
+import com.mobileagent.app.runtime.AppLaunchCommandBus
 import com.mobileagent.app.service.AgentForegroundService
 import com.mobileagent.app.ui.common.MacroParameterInputDialog
+import com.mobileagent.app.ui.trace.TraceExportCacheCleaner
 import com.mobileagent.app.voice.VoicePermissionBridge
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ChatMessage
 import com.mobileagent.core.model.ChatSession
+import com.mobileagent.core.model.ChatSessionExporter
 import com.mobileagent.core.model.MessageRole
 import com.mobileagent.core.model.SkillDefinition
 import com.mobileagent.core.model.TakeoverRequest
 import com.mobileagent.core.model.TakeoverTriggerType
 import com.mobileagent.core.model.VoiceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import java.io.File
 
 private val PrettyJson = Json { prettyPrint = true }
 
@@ -152,8 +164,10 @@ fun ChatScreen(
     val macroSkills by viewModel.macroSkills.collectAsStateWithLifecycle()
     val floatingBallEnabled by viewModel.floatingBallEnabled.collectAsStateWithLifecycle()
     val voiceState by viewModel.voiceState.collectAsStateWithLifecycle()
+    val pendingLaunchCommand by AppLaunchCommandBus.pendingCommand.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val exportScope = rememberCoroutineScope()
 
     var inputText by rememberSaveable { mutableStateOf("") }
     var showSessionMenu by remember { mutableStateOf(false) }
@@ -202,6 +216,26 @@ fun ChatScreen(
             }
             voiceReadyHint = null
             viewModel.clearVoiceState()
+        }
+    }
+
+    LaunchedEffect(pendingLaunchCommand) {
+        when (val cmd = pendingLaunchCommand) {
+            is AppLaunchCommand.PrefillSharedText -> {
+                inputText = if (inputText.isBlank()) {
+                    cmd.prompt
+                } else {
+                    inputText.trimEnd() + "\n" + cmd.prompt
+                }
+                AppLaunchCommandBus.consume(cmd)
+            }
+
+            AppLaunchCommand.NewChatSession -> {
+                viewModel.createNewSession()
+                AppLaunchCommandBus.consume(cmd)
+            }
+
+            null -> Unit
         }
     }
 
@@ -387,6 +421,63 @@ fun ChatScreen(
                                 viewModel.createNewSession()
                             },
                         )
+                        if (activeSession != null && messages.isNotEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text("导出当前对话 (Markdown)") },
+                                leadingIcon = { Icon(Icons.Default.Share, contentDescription = null) },
+                                onClick = {
+                                    val sessionToExport = activeSession
+                                    val messagesToExport = messages
+                                    showSessionMenu = false
+                                    sessionSearchQuery = ""
+                                    exportScope.launch {
+                                        val fileResult = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                TraceExportCacheCleaner.prune(context.cacheDir)
+                                                val exportDir = File(
+                                                    context.cacheDir,
+                                                    TraceExportCacheCleaner.EXPORTS_DIR_NAME,
+                                                ).apply { mkdirs() }
+                                                val file = File(
+                                                    exportDir,
+                                                    ChatSessionExporter.suggestedFileName(sessionToExport),
+                                                )
+                                                val markdown = ChatSessionExporter.toSanitizedMarkdown(
+                                                    session = sessionToExport,
+                                                    messages = messagesToExport,
+                                                )
+                                                file.writeText(markdown, Charsets.UTF_8)
+                                                file
+                                            }
+                                        }
+                                        fileResult.onSuccess { file ->
+                                            runCatching {
+                                                val uri = FileProvider.getUriForFile(
+                                                    context,
+                                                    "${context.packageName}.fileprovider",
+                                                    file,
+                                                )
+                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/markdown"
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    putExtra(Intent.EXTRA_SUBJECT, sessionToExport.title)
+                                                    clipData = ClipData.newRawUri(file.name, uri)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                val chooser = Intent.createChooser(shareIntent, "导出脱敏对话 Markdown").apply {
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                context.startActivity(chooser)
+                                            }.onFailure { err ->
+                                                overlayPermissionMessage = "导出分享失败：${err.message ?: "无法启动分享"}"
+                                            }
+                                        }.onFailure { err ->
+                                            overlayPermissionMessage = "导出对话失败：${err.message ?: "未知错误"}"
+                                        }
+                                    }
+                                },
+                            )
+                        }
                         if (sessions.size > 3) {
                             OutlinedTextField(
                                 value = sessionSearchQuery,

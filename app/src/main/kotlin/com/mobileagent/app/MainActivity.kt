@@ -1,5 +1,7 @@
 package com.mobileagent.app
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -34,6 +36,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -51,6 +54,9 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.mobileagent.app.overlay.InAppDialogHostTracker
 import com.mobileagent.app.runtime.AgentExecutionCoordinator
+import com.mobileagent.app.runtime.AppLaunchCommand
+import com.mobileagent.app.runtime.AppLaunchCommandBus
+import com.mobileagent.app.runtime.ShareIntentParser
 import com.mobileagent.app.service.AgentForegroundService
 import com.mobileagent.app.ui.automation.AutomationScreen
 import com.mobileagent.app.ui.automation.AutomationViewModel
@@ -84,6 +90,9 @@ class MainActivity : ComponentActivity() {
         ) {
             AgentForegroundService.enableFloatingBall(this)
         }
+        if (savedInstanceState == null) {
+            handleLaunchIntent(intent)
+        }
         enableEdgeToEdge()
         window.decorView.isForceDarkAllowed = false
         setContent {
@@ -91,6 +100,54 @@ class MainActivity : ComponentActivity() {
                 MobileAgentAppRoot()
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                if (intent.type?.startsWith("text/") == true) {
+                    val formatted = ShareIntentParser.formatSharedPrompt(
+                        subject = intent.getStringExtra(Intent.EXTRA_SUBJECT),
+                        text = intent.getStringExtra(Intent.EXTRA_TEXT),
+                    )
+                    if (formatted != null) {
+                        AppLaunchCommandBus.emit(AppLaunchCommand.PrefillSharedText(formatted))
+                    }
+                }
+            }
+
+            ACTION_NEW_CHAT -> {
+                AppLaunchCommandBus.emit(AppLaunchCommand.NewChatSession)
+            }
+
+            ACTION_TOGGLE_FLOATING_BALL -> {
+                if (overlayPreferencesRepository.floatingBallEnabled.value) {
+                    AgentForegroundService.disableFloatingBall(this)
+                } else if (Settings.canDrawOverlays(this)) {
+                    AgentForegroundService.enableFloatingBall(this)
+                } else {
+                    val settingsIntent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName"),
+                    )
+                    runCatching { startActivity(settingsIntent) }.onFailure {
+                        runCatching { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)) }
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val ACTION_NEW_CHAT = "com.mobileagent.app.action.NEW_CHAT"
+        const val ACTION_TOGGLE_FLOATING_BALL = "com.mobileagent.app.action.TOGGLE_FLOATING_BALL"
     }
 }
 
@@ -160,7 +217,18 @@ private fun MobileAgentAppRoot() {
 
     val coordinator: AgentExecutionCoordinator = koinInject()
     val runtimeState by coordinator.runtimeState.collectAsStateWithLifecycle()
+    val pendingLaunchCommand by AppLaunchCommandBus.pendingCommand.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
+
+    LaunchedEffect(pendingLaunchCommand, currentRoute) {
+        if (pendingLaunchCommand != null && currentRoute != TopDestination.CHAT.route) {
+            navController.navigate(TopDestination.CHAT.route) {
+                popUpTo(TopDestination.CHAT.route) { saveState = true }
+                launchSingleTop = true
+                restoreState = true
+            }
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val isResumedNow = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
