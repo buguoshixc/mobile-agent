@@ -99,8 +99,10 @@ import com.mobileagent.core.model.McpServerConfig
 import com.mobileagent.core.model.McpToolConfig
 import com.mobileagent.core.model.McpTransportType
 import com.mobileagent.core.model.PhoneMcpBindMode
+import com.mobileagent.core.model.PhoneMcpCallRecord
 import com.mobileagent.core.model.PhoneMcpServerConfig
 import com.mobileagent.core.model.PhoneMcpServerStatus
+import com.mobileagent.core.model.SafetyDecision
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolNamespace
 import com.mobileagent.core.model.ToolRiskHint
@@ -281,6 +283,11 @@ fun McpScreen(
                 }
                 item(key = "phone-mcp-tools") {
                     ExposedPhoneToolsCard(tools = exposedPhoneTools)
+                }
+                if (phoneStatus.recentCalls.isNotEmpty()) {
+                    item(key = "phone-mcp-audit") {
+                        PhoneMcpAuditLogCard(records = phoneStatus.recentCalls)
+                    }
                 }
             }
         }
@@ -704,12 +711,12 @@ private fun ExposedPhoneToolsCard(tools: List<ToolDefinition>) {
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "本机暴露的标准 MCP 工具集（${tools.size} 个）",
+                        text = "本机暴露的标准 MCP 工具与资源（${tools.size} 工具 · 3 资源）",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "封装 DeviceController 与 HybridScreenPerceptor（精简 UI 树 + SoM 截图）",
+                        text = "含 DeviceController / SoM 截图工具，以及 mobile://screen/current、apps/installed、skills/catalog 只读资源",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -740,6 +747,97 @@ private fun ExposedPhoneToolsCard(tools: List<ToolDefinition>) {
                                 )
                                 Text(
                                     text = tool.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneMcpAuditLogCard(records: List<PhoneMcpCallRecord>) {
+    var expanded by remember { mutableStateOf(true) }
+    val timeFormat = remember { java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()) }
+
+    Card(modifier = Modifier.fillMaxWidth(), colors = appCardColors(), border = appCardBorder()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "远程 MCP 调用审计日志（最近 ${records.size} 条）",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = "实时记录桌面端每一次工具执行与资源读取的安全判定、耗时与结果",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                )
+            }
+            if (expanded) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    records.take(15).forEach { record ->
+                        val statusColor = when {
+                            record.isError ||
+                                record.safetyDecision == SafetyDecision.DENIED ||
+                                record.safetyDecision == SafetyDecision.BLOCKED -> MaterialTheme.colorScheme.errorContainer
+                            record.safetyDecision == SafetyDecision.APPROVED -> MaterialTheme.colorScheme.tertiaryContainer
+                            else -> MaterialTheme.colorScheme.secondaryContainer
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "#${record.id} ${record.target}",
+                                        fontFamily = FontFamily.Monospace,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Surface(color = statusColor, shape = RoundedCornerShape(6.dp)) {
+                                        Text(
+                                            text = buildString {
+                                                append(record.safetyDecision?.name ?: if (record.isError) "ERR" else "OK")
+                                                append(" · ${record.durationMs}ms")
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "${timeFormat.format(java.util.Date(record.timestampMs))} · ${record.summary}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )

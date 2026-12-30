@@ -10,21 +10,27 @@ import com.mobileagent.core.agent.device.DeviceAutomationGateway
 import com.mobileagent.core.agent.device.DeviceToolFactory
 import com.mobileagent.core.agent.device.DeviceToolNames
 import com.mobileagent.core.data.repository.PhoneMcpServerRepository
+import com.mobileagent.core.data.repository.SkillRepository
 import com.mobileagent.core.mcp.server.KtorPhoneMcpServer
 import com.mobileagent.core.mcp.server.McpClientConfigGenerator
 import com.mobileagent.core.mcp.server.PhoneMcpBearerAuth
 import com.mobileagent.core.mcp.server.PhoneMcpImageContent
 import com.mobileagent.core.mcp.server.PhoneMcpJsonRpcHandler
+import com.mobileagent.core.mcp.server.PhoneMcpResourceContent
+import com.mobileagent.core.mcp.server.PhoneMcpResourceDescriptor
+import com.mobileagent.core.mcp.server.PhoneMcpResourceHandler
 import com.mobileagent.core.mcp.server.PhoneMcpToolCallResult
 import com.mobileagent.core.mcp.server.PhoneMcpToolHandler
 import com.mobileagent.core.model.ApprovalRequest
 import com.mobileagent.core.model.ExecutionDisplayMode
 import com.mobileagent.core.model.PhoneMcpBindMode
+import com.mobileagent.core.model.PhoneMcpCallRecord
 import com.mobileagent.core.model.PhoneMcpServerConfig
 import com.mobileagent.core.model.PhoneMcpServerStatus
 import com.mobileagent.core.model.SafetyDecision
 import com.mobileagent.core.model.ToolCallRequest
 import com.mobileagent.core.model.ToolDefinition
+import com.mobileagent.core.model.TraceSanitizer
 import com.mobileagent.core.safety.GuiSafetyContext
 import com.mobileagent.core.safety.SafetyGuard
 import kotlinx.coroutines.CancellationException
@@ -42,9 +48,13 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.UUID
@@ -67,12 +77,14 @@ class PhoneMcpServerManager(
     private val deviceRouter: DeviceControllerRouter,
     private val safetyGuard: SafetyGuard,
     private val approvalHandler: FlowApprovalHandler,
+    private val skillRepository: SkillRepository? = null,
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lifecycleMutex = Mutex()
     private val callMutex = Mutex()
     private val callCounter = AtomicInteger(0)
+    private val resourceJson = Json { encodeDefaults = true }
 
     private val exposedToolsByName: Map<String, com.mobileagent.core.agent.AgentTool> by lazy {
         DeviceToolFactory.createAll(deviceGateway)
@@ -326,6 +338,7 @@ class PhoneMcpServerManager(
 
         val rpcHandler = PhoneMcpJsonRpcHandler(
             toolHandler = createToolHandler(),
+            resourceHandler = createResourceHandler(),
         )
         val ktorServer = KtorPhoneMcpServer(
             rpcHandler = rpcHandler,
@@ -440,6 +453,7 @@ class PhoneMcpServerManager(
             val job = kotlinx.coroutines.currentCoroutineContext()[Job]
             inFlightCallJob = job
             val callIndex = callCounter.incrementAndGet()
+            val startedMs = System.currentTimeMillis()
             _status.update {
                 it.copy(
                     activeToolCall = name,
@@ -447,6 +461,9 @@ class PhoneMcpServerManager(
                     lastCallSummary = "远程调用 #$callIndex: $name",
                 )
             }
+            var recordedSafetyDecision: SafetyDecision? = null
+            var recordedError = false
+            var recordedSummary = "远程调用 #$callIndex ($name)"
             try {
                 // Evaluate SafetyGuard on every remote MCP tool call.
                 val latestScreen = deviceGateway.getLatestScreenState()
@@ -469,9 +486,20 @@ class PhoneMcpServerManager(
                     request = ToolCallRequest("remote_mcp_$callIndex", name, arguments),
                     guiContext = guiCtx,
                 )
+                recordedSafetyDecision = evaluation.decision
 
                 if (evaluation.decision == SafetyDecision.HUMAN_TAKEOVER) {
                     val msg = "安全护栏已拦截远程调用（需要本机人工接管）：${evaluation.reason}"
+                    recordedError = true
+                    recordedSummary = msg
+                    _status.update { it.copy(lastCallSummary = msg) }
+                    return@withLock PhoneMcpToolCallResult(msg, isError = true)
+                }
+
+                if (evaluation.decision == SafetyDecision.BLOCKED) {
+                    val msg = "安全策略已硬拦截远程调用（不可放行）：${evaluation.reason}"
+                    recordedError = true
+                    recordedSummary = msg
                     _status.update { it.copy(lastCallSummary = msg) }
                     return@withLock PhoneMcpToolCallResult(msg, isError = true)
                 }
@@ -495,15 +523,22 @@ class PhoneMcpServerManager(
                     }
                     if (resp == null) {
                         val timeoutMsg = "本机审批超时（${REMOTE_APPROVAL_TIMEOUT_MS / 1000}s 未确认），已自动拒绝远程 MCP 高危操作：$name"
+                        recordedSafetyDecision = SafetyDecision.DENIED
+                        recordedError = true
+                        recordedSummary = timeoutMsg
                         _status.update { it.copy(lastCallSummary = timeoutMsg) }
                         return@withLock PhoneMcpToolCallResult(timeoutMsg, isError = true)
                     }
                     if (!resp.approved) {
                         val denyMsg = resp.reason?.takeIf { it.isNotBlank() }
                             ?: "本机用户已拒绝远程 MCP 高危操作：$name"
+                        recordedSafetyDecision = SafetyDecision.DENIED
+                        recordedError = true
+                        recordedSummary = denyMsg
                         _status.update { it.copy(lastCallSummary = denyMsg) }
                         return@withLock PhoneMcpToolCallResult(denyMsg, isError = true)
                     }
+                    recordedSafetyDecision = SafetyDecision.APPROVED
                 }
 
                 val execResult = tool.execute("remote_mcp_$callIndex", arguments)
@@ -523,15 +558,13 @@ class PhoneMcpServerManager(
                 } else {
                     emptyList()
                 }
-                _status.update {
-                    it.copy(
-                        lastCallSummary = if (execResult.isError) {
-                            "远程调用 #$callIndex ($name) 失败"
-                        } else {
-                            "远程调用 #$callIndex ($name) 已完成"
-                        },
-                    )
+                recordedError = execResult.isError
+                recordedSummary = if (execResult.isError) {
+                    "远程调用 #$callIndex ($name) 失败"
+                } else {
+                    "远程调用 #$callIndex ($name) 已完成"
                 }
+                _status.update { it.copy(lastCallSummary = recordedSummary) }
                 PhoneMcpToolCallResult(
                     textContent = execResult.content,
                     isError = execResult.isError,
@@ -541,8 +574,197 @@ class PhoneMcpServerManager(
                 if (inFlightCallJob === job) {
                     inFlightCallJob = null
                 }
+                val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+                recordAuditCall(
+                    id = callIndex,
+                    target = name,
+                    summary = recordedSummary,
+                    safetyDecision = recordedSafetyDecision,
+                    isError = recordedError,
+                    durationMs = durationMs,
+                )
                 _status.update { it.copy(activeToolCall = null) }
             }
+        }
+    }
+
+    private fun createResourceHandler(): PhoneMcpResourceHandler = object : PhoneMcpResourceHandler {
+        override fun listResources(): List<PhoneMcpResourceDescriptor> = listOf(
+            PhoneMcpResourceDescriptor(
+                uri = RESOURCE_SCREEN_CURRENT,
+                name = "Current Android Screen UI Tree",
+                description = "Live pruned Android UI hierarchy of the active display (redacted on FLAG_SECURE screens).",
+                mimeType = "text/plain",
+            ),
+            PhoneMcpResourceDescriptor(
+                uri = RESOURCE_APPS_INSTALLED,
+                name = "Installed Launchable Android Apps",
+                description = "JSON list of installed launchable apps (packageName + appName).",
+                mimeType = "application/json",
+            ),
+            PhoneMcpResourceDescriptor(
+                uri = RESOURCE_SKILLS_CATALOG,
+                name = "Enabled Mobile Agent Skills & Macros",
+                description = "JSON catalog of enabled local skills, trigger keywords, and macro parameter schemas.",
+                mimeType = "application/json",
+            ),
+        )
+
+        override suspend fun readResource(
+            uri: String,
+            sessionId: String?,
+        ): PhoneMcpResourceContent? = callMutex.withLock {
+            val startedMs = System.currentTimeMillis()
+            val callIndex = callCounter.incrementAndGet()
+            var isError = false
+            var summary = "读取资源 $uri"
+            try {
+                when (uri) {
+                    RESOURCE_SCREEN_CURRENT -> {
+                        if (localRunActiveProvider()) {
+                            isError = true
+                            summary = "本地任务运行中，拒绝读取实时屏幕资源"
+                            error(summary)
+                        }
+                        val screen = deviceGateway.captureScreen(includeVisual = false)
+                        val text = if (screen.isSecureScreen) {
+                            "[FLAG_SECURE] 当前屏幕受系统安全保护，已阻断远程资源读取。"
+                        } else {
+                            screen.compactTreeText.ifBlank { "(empty screen tree)" }
+                        }
+                        summary = "读取屏幕资源（${screen.compactNodes.size} 个节点）"
+                        PhoneMcpResourceContent(
+                            uri = uri,
+                            mimeType = "text/plain",
+                            text = text,
+                        )
+                    }
+
+                    RESOURCE_APPS_INSTALLED -> {
+                        val apps = deviceGateway.listApps(null)
+                        val payload = buildJsonObject {
+                            put("count", apps.size)
+                            put(
+                                "apps",
+                                buildJsonArray {
+                                    apps.forEach { app ->
+                                        add(
+                                            buildJsonObject {
+                                                put("packageName", app.packageName)
+                                                put("appName", app.appName)
+                                            },
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                        summary = "读取已安装应用列表（${apps.size} 个）"
+                        PhoneMcpResourceContent(
+                            uri = uri,
+                            mimeType = "application/json",
+                            text = resourceJson.encodeToString(JsonObject.serializer(), payload),
+                        )
+                    }
+
+                    RESOURCE_SKILLS_CATALOG -> {
+                        val skills = skillRepository?.getEnabledSkills().orEmpty()
+                        val payload = buildJsonObject {
+                            put("count", skills.size)
+                            put(
+                                "skills",
+                                buildJsonArray {
+                                    skills.forEach { skill ->
+                                        add(
+                                            buildJsonObject {
+                                                put("id", skill.id)
+                                                put("name", skill.name)
+                                                put("description", skill.description)
+                                                put("hasMacro", skill.hasMacro)
+                                                put(
+                                                    "triggerKeywords",
+                                                    buildJsonArray {
+                                                        skill.triggerKeywords.forEach { add(JsonPrimitive(it)) }
+                                                    },
+                                                )
+                                                put(
+                                                    "packageNames",
+                                                    buildJsonArray {
+                                                        skill.packageNames.forEach { add(JsonPrimitive(it)) }
+                                                    },
+                                                )
+                                                skill.macroPlan?.let { macro ->
+                                                    put("macroStepCount", macro.steps.size)
+                                                    put(
+                                                        "parameters",
+                                                        buildJsonArray {
+                                                            macro.parameters.forEach { p ->
+                                                                add(
+                                                                    buildJsonObject {
+                                                                        put("key", p.key)
+                                                                        put("label", p.label)
+                                                                        put("defaultValue", p.defaultValue)
+                                                                    },
+                                                                )
+                                                            }
+                                                        },
+                                                    )
+                                                }
+                                            },
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                        summary = "读取本地技能目录（${skills.size} 项）"
+                        PhoneMcpResourceContent(
+                            uri = uri,
+                            mimeType = "application/json",
+                            text = resourceJson.encodeToString(JsonObject.serializer(), payload),
+                        )
+                    }
+
+                    else -> {
+                        isError = true
+                        summary = "未知资源 URI：$uri"
+                        null
+                    }
+                }
+            } finally {
+                val durationMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+                recordAuditCall(
+                    id = callIndex,
+                    target = "resource:$uri",
+                    summary = summary,
+                    safetyDecision = SafetyDecision.SAFE,
+                    isError = isError,
+                    durationMs = durationMs,
+                )
+            }
+        }
+    }
+
+    private fun recordAuditCall(
+        id: Int,
+        target: String,
+        summary: String,
+        safetyDecision: SafetyDecision?,
+        isError: Boolean,
+        durationMs: Long,
+    ) {
+        val record = PhoneMcpCallRecord(
+            id = id,
+            target = target,
+            summary = TraceSanitizer.sanitizeText(summary).take(160),
+            safetyDecision = safetyDecision,
+            isError = isError,
+            durationMs = durationMs,
+            timestampMs = System.currentTimeMillis(),
+        )
+        _status.update { current ->
+            current.copy(
+                totalCalls = maxOf(current.totalCalls, id),
+                recentCalls = (listOf(record) + current.recentCalls).take(MAX_RECENT_AUDIT_CALLS),
+            )
         }
     }
 
@@ -629,5 +851,9 @@ class PhoneMcpServerManager(
     companion object {
         private const val MDNS_SERVICE_TYPE = "_mcp._tcp."
         private const val REMOTE_APPROVAL_TIMEOUT_MS = 120_000L
+        private const val MAX_RECENT_AUDIT_CALLS = 30
+        const val RESOURCE_SCREEN_CURRENT = "mobile://screen/current"
+        const val RESOURCE_APPS_INSTALLED = "mobile://apps/installed"
+        const val RESOURCE_SKILLS_CATALOG = "mobile://skills/catalog"
     }
 }

@@ -28,12 +28,14 @@ data class PhoneMcpHttpOutcome(
 
 /**
  * Pure-Kotlin Streamable HTTP JSON-RPC 2.0 handler for the on-device Phone MCP Server.
- * Exposes `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call`.
+ * Exposes `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`,
+ * and (when configured) `resources/list` and `resources/read`.
  */
 class PhoneMcpJsonRpcHandler(
     private val toolHandler: PhoneMcpToolHandler,
+    private val resourceHandler: PhoneMcpResourceHandler? = null,
     private val serverName: String = "mobile-agent-phone",
-    private val serverVersion: String = "0.3.0",
+    private val serverVersion: String = "0.4.0",
     private val protocolVersion: String = "2025-03-26",
     private val json: Json = DefaultMcpJson,
     private val sessionTtlMs: Long = DEFAULT_SESSION_TTL_MS,
@@ -107,7 +109,10 @@ class PhoneMcpJsonRpcHandler(
             return handleInitialize(idElement, params)
         }
 
-        val requireSession = method == "tools/list" || method == "tools/call"
+        val requireSession = method == "tools/list" ||
+            method == "tools/call" ||
+            method == "resources/list" ||
+            method == "resources/read"
         val verifiedSessionId = when (val check = validateSession(incomingSessionId, requireSession = requireSession)) {
             is SessionCheck.Valid -> check.sessionId
             SessionCheck.Missing -> return PhoneMcpHttpOutcome(
@@ -136,6 +141,8 @@ class PhoneMcpJsonRpcHandler(
 
             "tools/list" -> handleToolsList(idElement, verifiedSessionId)
             "tools/call" -> handleToolsCall(idElement, params, verifiedSessionId)
+            "resources/list" -> handleResourcesList(idElement, verifiedSessionId)
+            "resources/read" -> handleResourcesRead(idElement, params, verifiedSessionId)
             else -> PhoneMcpHttpOutcome(
                 statusCode = 200,
                 bodyJson = encodeError(idElement, METHOD_NOT_FOUND, "Unsupported MCP method: $method"),
@@ -178,6 +185,15 @@ class PhoneMcpJsonRpcHandler(
                             put("listChanged", false)
                         },
                     )
+                    if (resourceHandler != null) {
+                        put(
+                            "resources",
+                            buildJsonObject {
+                                put("subscribe", false)
+                                put("listChanged", false)
+                            },
+                        )
+                    }
                 },
             )
             put(
@@ -301,6 +317,104 @@ class PhoneMcpJsonRpcHandler(
         )
     }
 
+    private fun handleResourcesList(
+        id: JsonElement,
+        sessionId: String?,
+    ): PhoneMcpHttpOutcome {
+        val resources = resourceHandler?.listResources().orEmpty()
+        val result = buildJsonObject {
+            put(
+                "resources",
+                buildJsonArray {
+                    resources.forEach { res ->
+                        add(
+                            buildJsonObject {
+                                put("uri", res.uri)
+                                put("name", res.name)
+                                put("description", res.description)
+                                put("mimeType", res.mimeType)
+                            },
+                        )
+                    }
+                },
+            )
+        }
+        return PhoneMcpHttpOutcome(
+            statusCode = 200,
+            bodyJson = encodeResult(id, result),
+            sessionId = sessionId,
+        )
+    }
+
+    private suspend fun handleResourcesRead(
+        id: JsonElement,
+        params: JsonObject,
+        sessionId: String?,
+    ): PhoneMcpHttpOutcome {
+        val uri = (params["uri"] as? JsonPrimitive)?.contentOrNull?.trim()
+        if (uri.isNullOrEmpty()) {
+            return PhoneMcpHttpOutcome(
+                statusCode = 200,
+                bodyJson = encodeError(id, INVALID_PARAMS, "Missing required parameter: uri"),
+                sessionId = sessionId,
+            )
+        }
+        val handler = resourceHandler
+            ?: return PhoneMcpHttpOutcome(
+                statusCode = 200,
+                bodyJson = encodeError(id, RESOURCE_NOT_FOUND, "Resources are not enabled on this server"),
+                sessionId = sessionId,
+            )
+        val content = try {
+            handler.readResource(uri, sessionId)
+        } catch (ce: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            return PhoneMcpHttpOutcome(
+                statusCode = 200,
+                bodyJson = encodeError(
+                    id,
+                    SERVER_CANCELLED_ERROR,
+                    ce.message?.takeIf { it.isNotBlank() } ?: "Resource read was cancelled",
+                ),
+                sessionId = sessionId,
+            )
+        } catch (t: Throwable) {
+            return PhoneMcpHttpOutcome(
+                statusCode = 200,
+                bodyJson = encodeError(
+                    id,
+                    RESOURCE_NOT_FOUND,
+                    "Failed to read resource '$uri': ${t.message ?: t.javaClass.simpleName}",
+                ),
+                sessionId = sessionId,
+            )
+        } ?: return PhoneMcpHttpOutcome(
+            statusCode = 200,
+            bodyJson = encodeError(id, RESOURCE_NOT_FOUND, "Resource not found: $uri"),
+            sessionId = sessionId,
+        )
+
+        val result = buildJsonObject {
+            put(
+                "contents",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("uri", content.uri)
+                            put("mimeType", content.mimeType)
+                            put("text", content.text)
+                        },
+                    )
+                },
+            )
+        }
+        return PhoneMcpHttpOutcome(
+            statusCode = 200,
+            bodyJson = encodeResult(id, result),
+            sessionId = sessionId,
+        )
+    }
+
     private fun serializeToolDefinition(tool: ToolDefinition): JsonObject = buildJsonObject {
         put("name", tool.name)
         put("description", tool.description)
@@ -365,6 +479,7 @@ class PhoneMcpJsonRpcHandler(
         const val INVALID_PARAMS = -32602
         const val SESSION_NOT_FOUND = -32000
         const val SERVER_CANCELLED_ERROR = -32001
+        const val RESOURCE_NOT_FOUND = -32002
         const val DEFAULT_SESSION_TTL_MS = 2L * 60L * 60L * 1000L
         const val DEFAULT_MAX_ACTIVE_SESSIONS = 64
     }

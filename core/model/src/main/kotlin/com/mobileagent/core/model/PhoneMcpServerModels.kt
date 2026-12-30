@@ -44,6 +44,19 @@ data class PhoneMcpServerConfig(
 }
 
 /**
+ * Compact audit record of a remote MCP tool or resource invocation handled by the Phone MCP Server.
+ */
+data class PhoneMcpCallRecord(
+    val id: Int,
+    val target: String,
+    val summary: String,
+    val safetyDecision: SafetyDecision? = null,
+    val isError: Boolean = false,
+    val durationMs: Long = 0L,
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+/**
  * Live runtime status of the on-device Phone MCP Server exposed over Streamable HTTP.
  */
 data class PhoneMcpServerStatus(
@@ -60,4 +73,5 @@ data class PhoneMcpServerStatus(
     val lastCallSummary: String? = null,
     val totalCalls: Int = 0,
     val lastError: String? = null,
+    val recentCalls: List<PhoneMcpCallRecord> = emptyList(),
 )

@@ -176,6 +176,7 @@ val appModule = module {
             deviceRouter = get<DeviceControllerRouter>(),
             safetyGuard = get<SafetyGuard>(),
             approvalHandler = get<FlowApprovalHandler>(),
+            skillRepository = get<SkillRepository>(),
         )
     }
 
