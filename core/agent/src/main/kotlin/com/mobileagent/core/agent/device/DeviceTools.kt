@@ -29,6 +29,7 @@ object DeviceToolNames {
     const val LONG_PRESS = "device.long_press"
     const val INPUT_TEXT = "device.input_text"
     const val SWIPE = "device.swipe"
+    const val SCROLL_TO_TEXT = "device.scroll_to_text"
     const val NAVIGATE = "device.navigate"
     const val WAIT = "device.wait"
     const val REQUEST_HUMAN_TAKEOVER = "device.request_human_takeover"
@@ -43,6 +44,7 @@ object DeviceToolNames {
         LONG_PRESS,
         INPUT_TEXT,
         SWIPE,
+        SCROLL_TO_TEXT,
         NAVIGATE,
         WAIT,
         REQUEST_HUMAN_TAKEOVER,
@@ -60,6 +62,7 @@ object DeviceToolFactory {
         LongPressTool(gateway),
         InputTextTool(gateway),
         SwipeTool(gateway),
+        ScrollToTextTool(gateway),
         NavigateTool(gateway),
         WaitTool(gateway),
         RequestHumanTakeoverTool(gateway),
@@ -533,6 +536,82 @@ private class SwipeTool(gateway: DeviceAutomationGateway) : DeviceAgentTool(
 
     private companion object {
         val swipeDirections = setOf("up", "down", "left", "right")
+    }
+}
+
+private class ScrollToTextTool(gateway: DeviceAutomationGateway) : DeviceAgentTool(
+    definition = ToolDefinition(
+        name = DeviceToolNames.SCROLL_TO_TEXT,
+        description = "端侧自动循环滚动列表直到目标文本出现在屏幕中（或到达列表边界），显著减少多轮 LLM 滚动交互。",
+        inputSchema = objectSchema(
+            properties = buildJsonObject {
+                put("text", stringProperty("要在屏幕上查找的目标文本（不区分大小写子串匹配）"))
+                put(
+                    "direction",
+                    stringProperty(
+                        description = "滚动方向（默认 up 表示手指上滑以向下浏览列表）",
+                        enumValues = listOf("up", "down", "left", "right"),
+                    ),
+                )
+                put(
+                    "max_swipes",
+                    integerProperty("最大滚动次数，范围 1..8，默认 5", minimum = 1, maximum = 8, default = 5),
+                )
+            },
+            required = listOf("text"),
+        ),
+        riskHint = ToolRiskHint.MUTATING,
+        source = ToolSource.DEVICE,
+    ),
+    gateway = gateway,
+) {
+    override suspend fun executeDeviceTool(
+        callId: String,
+        arguments: JsonObject,
+    ): ToolExecutionResult {
+        val text = arguments.stringOrNull("text")?.trim()?.takeIf { it.isNotBlank() }
+            ?: return invalidArgs(callId, "缺少必填非空参数 text")
+        val direction = arguments.stringOrNull("direction")?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+            ?: "up"
+        if (direction !in allowedDirections) {
+            return invalidArgs(callId, "direction 必须是 up/down/left/right 之一")
+        }
+        val maxSwipes = arguments.intOrNull("max_swipes") ?: 5
+        if (maxSwipes !in 1..8) {
+            return invalidArgs(callId, "max_swipes 必须在 1..8 范围内")
+        }
+        val outcome = gateway.scrollToText(
+            text = text,
+            direction = direction,
+            maxSwipes = maxSwipes,
+        )
+        val payload = buildJsonObject {
+            put("success", outcome.success)
+            put("found", outcome.found)
+            put("text", text)
+            put("direction", direction)
+            put("swipesPerformed", outcome.swipesPerformed)
+            put("reachedEdge", outcome.reachedEdge)
+            put("message", outcome.message)
+            outcome.matchedNodeId?.let { put("matchedNodeId", it) }
+            outcome.matchedLabel?.let { put("matchedLabel", it) }
+            outcome.updatedScreen?.let { screen ->
+                put("updatedScreen", buildScreenSummary(screen))
+            }
+        }
+        val metadata = outcome.updatedScreen?.let { screen ->
+            mapOf(
+                "screenSignature" to screen.screenSignature,
+                "foregroundPackage" to (screen.foregroundApp?.packageName ?: ""),
+                "isSecureScreen" to screen.isSecureScreen.toString(),
+                "found" to outcome.found.toString(),
+            )
+        } ?: mapOf("found" to outcome.found.toString())
+        return successResult(callId, payload, metadata).copy(isError = !outcome.success)
+    }
+
+    private companion object {
+        val allowedDirections = setOf("up", "down", "left", "right")
     }
 }
 

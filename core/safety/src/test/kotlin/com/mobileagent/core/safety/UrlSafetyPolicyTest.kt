@@ -4,6 +4,7 @@ import com.mobileagent.core.model.SafetyDecision
 import com.mobileagent.core.model.ToolCallRequest
 import com.mobileagent.core.model.ToolDefinition
 import com.mobileagent.core.model.ToolRiskHint
+import com.mobileagent.core.model.ToolRiskOverride
 import com.mobileagent.core.model.ToolSource
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -64,5 +65,18 @@ class UrlSafetyPolicyTest {
             request = ToolCallRequest("2", "device.open_url", buildJsonObject { put("url", "alipays://platformapi/startapp") }),
         )
         assertEquals(SafetyDecision.CONFIRM_REQUIRED, payEval.decision)
+
+        val blockedEval = guard.evaluate(
+            tool = tool,
+            request = ToolCallRequest("3", "device.open_url", buildJsonObject { put("url", "javascript:alert(1)") }),
+        )
+        assertEquals(SafetyDecision.BLOCKED, blockedEval.decision)
+
+        val alwaysAllowTool = tool.copy(riskOverride = ToolRiskOverride.ALWAYS_ALLOW)
+        val blockedDespiteAlwaysAllow = guard.evaluate(
+            tool = alwaysAllowTool,
+            request = ToolCallRequest("4", "device.open_url", buildJsonObject { put("url", "file:///etc/passwd") }),
+        )
+        assertEquals(SafetyDecision.BLOCKED, blockedDespiteAlwaysAllow.decision)
     }
 }

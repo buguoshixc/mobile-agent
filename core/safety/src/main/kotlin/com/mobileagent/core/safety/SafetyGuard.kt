@@ -49,6 +49,18 @@ class SafetyGuard(
             }
         }
 
+        if (tool.source == ToolSource.DEVICE && tool.name == "device.open_url") {
+            val rawUrl = (request.arguments["url"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val urlRisk = UrlSafetyPolicy.assess(rawUrl)
+            if (urlRisk is UrlRiskAssessment.Blocked) {
+                return SafetyEvaluation(
+                    decision = SafetyDecision.BLOCKED,
+                    effectiveRisk = ToolRiskHint.DESTRUCTIVE,
+                    reason = urlRisk.reason,
+                )
+            }
+        }
+
         when (tool.riskOverride) {
             ToolRiskOverride.ALWAYS_CONFIRM -> {
                 return SafetyEvaluation(
@@ -74,7 +86,7 @@ class SafetyGuard(
             when (val urlRisk = UrlSafetyPolicy.assess(rawUrl)) {
                 is UrlRiskAssessment.Blocked -> {
                     return SafetyEvaluation(
-                        decision = SafetyDecision.CONFIRM_REQUIRED,
+                        decision = SafetyDecision.BLOCKED,
                         effectiveRisk = ToolRiskHint.DESTRUCTIVE,
                         reason = urlRisk.reason,
                     )

@@ -763,7 +763,7 @@ private fun StepTraceCard(
                 step.safetyDecision?.let { decision ->
                     val bgColor = when (decision) {
                         SafetyDecision.SAFE, SafetyDecision.APPROVED -> MaterialTheme.colorScheme.secondaryContainer
-                        SafetyDecision.DENIED, SafetyDecision.CONFIRM_REQUIRED -> MaterialTheme.colorScheme.errorContainer
+                        SafetyDecision.DENIED, SafetyDecision.CONFIRM_REQUIRED, SafetyDecision.BLOCKED -> MaterialTheme.colorScheme.errorContainer
                         SafetyDecision.HUMAN_TAKEOVER -> MaterialTheme.colorScheme.tertiaryContainer
                     }
                     Surface(

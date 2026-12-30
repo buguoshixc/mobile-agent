@@ -54,6 +54,7 @@ object TraceStepClassifier {
             step.safetyDecision == SafetyDecision.CONFIRM_REQUIRED ||
             step.safetyDecision == SafetyDecision.APPROVED ||
             step.safetyDecision == SafetyDecision.DENIED ||
+            step.safetyDecision == SafetyDecision.BLOCKED ||
             step.safetyDecision == SafetyDecision.HUMAN_TAKEOVER
 
         TraceStepFilter.ERROR -> step.stepType == ExecutionStepType.ERROR

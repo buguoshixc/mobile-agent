@@ -351,7 +351,7 @@ class DeviceToolsAndStateMachineTest {
         )
         val gateway = FakeDeviceAutomationGateway(initialScreen)
         val tools = DeviceToolFactory.createAll(gateway)
-        assertEquals(12, tools.size)
+        assertEquals(13, tools.size)
         assertEquals(DeviceToolNames.ALL, tools.map { it.definition.name }.toSet())
         tools.forEach { tool ->
             assertEquals(ToolSource.DEVICE, tool.definition.source)

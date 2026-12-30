@@ -307,6 +307,46 @@ class MacroReplayEngine(
                     continue@macroLoop
                 }
 
+                if (safetyEval.decision == SafetyDecision.BLOCKED) {
+                    emit(
+                        AgentRunEvent.StepRecorded(
+                            ExecutionStep(
+                                id = UUID.randomUUID().toString(),
+                                runId = runId,
+                                stepIndex = stepIndex,
+                                stepType = ExecutionStepType.SAFETY_CHECK,
+                                foregroundPackage = latestScreen?.foregroundApp?.packageName,
+                                uiTreeSnapshot = latestScreen?.buildAuditTreeSnapshot(),
+                                screenshotPath = latestScreen?.screenshotPath,
+                                toolName = toolDef.name,
+                                toolArgsJson = argsJson,
+                                toolResultJson = json.encodeToString(
+                                    JsonObject.serializer(),
+                                    buildJsonObject {
+                                        put("status", "blocked_by_safety_policy")
+                                        put("reason", safetyEval.reason)
+                                    },
+                                ),
+                                thoughtText = "快捷宏步骤被安全策略硬拦截：${safetyEval.reason}",
+                                safetyDecision = SafetyDecision.BLOCKED,
+                            ),
+                        ),
+                    )
+                    val blockedAnswer = "已中止快捷宏「${plan.name}」：安全策略拦截了第 ${idx + 1} 步（${safetyEval.reason}）"
+                    emit(AgentRunEvent.StateChanged(runId, AgentState.FAILED, blockedAnswer))
+                    emit(
+                        AgentRunEvent.RunFinished(
+                            run = buildMacroRun(
+                                status = AgentState.FAILED,
+                                errorMessage = safetyEval.reason,
+                                finishedAt = System.currentTimeMillis(),
+                            ),
+                            finalAnswer = blockedAnswer,
+                        ),
+                    )
+                    return@flow
+                }
+
                 var effectiveSafetyDecision = SafetyDecision.SAFE
                 if (safetyEval.decision == SafetyDecision.CONFIRM_REQUIRED) {
                     val approvalReq = ApprovalRequest(
@@ -781,6 +821,12 @@ class MacroReplayEngine(
             put("duration_ms", step.durationMs ?: 350L)
         }
 
+        MacroStepType.SCROLL_TO_TEXT -> buildJsonObject {
+            put("text", step.targetText.orEmpty())
+            put("direction", step.swipeDirection ?: "up")
+            put("max_swipes", step.maxSwipes ?: 5)
+        }
+
         MacroStepType.NAVIGATE -> buildJsonObject {
             put("action", step.navigateAction ?: "back")
         }
@@ -889,6 +935,19 @@ class MacroReplayEngine(
                     endY = macroStep.swipeEndY,
                     durationMs = macroStep.durationMs ?: 350L,
                 )
+
+                MacroStepType.SCROLL_TO_TEXT -> {
+                    val scrollOutcome = gateway.scrollToText(
+                        text = macroStep.targetText.orEmpty(),
+                        direction = macroStep.swipeDirection ?: "up",
+                        maxSwipes = macroStep.maxSwipes ?: 5,
+                    )
+                    DeviceActionOutcome(
+                        success = scrollOutcome.success && scrollOutcome.found,
+                        message = scrollOutcome.message,
+                        updatedScreen = scrollOutcome.updatedScreen,
+                    )
+                }
 
                 MacroStepType.NAVIGATE -> gateway.navigate(macroStep.navigateAction ?: "back")
                 MacroStepType.WAIT -> gateway.waitSeconds(macroStep.waitSeconds ?: 1.0)
@@ -1033,6 +1092,7 @@ class MacroReplayEngine(
         return step.copy(
             description = substituteTemplateText(step.description, params),
             textInput = step.textInput?.let { substituteTemplateText(it, params) },
+            targetText = step.targetText?.let { substituteTemplateText(it, params) },
             url = step.url?.let { substituteTemplateText(it, params) },
             mcpArgumentsJson = step.mcpArgumentsJson?.let { substituteJsonTemplates(it, params) },
         )

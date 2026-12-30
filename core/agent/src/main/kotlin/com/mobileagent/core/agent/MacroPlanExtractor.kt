@@ -131,6 +131,7 @@ object MacroPlanExtractor {
 
             if (step.stepType == ExecutionStepType.TOOL_CALL &&
                 step.safetyDecision != SafetyDecision.DENIED &&
+                step.safetyDecision != SafetyDecision.BLOCKED &&
                 !isErrorResult(step.toolResultJson)
             ) {
                 val toolName = step.toolName.orEmpty()
@@ -417,6 +418,23 @@ object MacroPlanExtractor {
                     swipeEndY = ey,
                     durationMs = args.longField("duration_ms") ?: 350L,
                     preCondition = preExpectation,
+                )
+            }
+
+            toolName == DeviceToolNames.SCROLL_TO_TEXT -> {
+                val targetText = args.stringField("text") ?: return null
+                val direction = args.stringField("direction") ?: "up"
+                val maxSwipes = args.intField("max_swipes") ?: 5
+                MacroStep(
+                    stepIndex = macroIndex,
+                    actionType = MacroStepType.SCROLL_TO_TEXT,
+                    toolName = toolName,
+                    description = "滚动查找「${targetText.take(20)}」",
+                    swipeDirection = direction,
+                    targetText = targetText,
+                    maxSwipes = maxSwipes,
+                    preCondition = preExpectation,
+                    postExpectation = postExpectation,
                 )
             }
 
